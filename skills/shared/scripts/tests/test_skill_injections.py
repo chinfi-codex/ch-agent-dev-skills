@@ -100,8 +100,6 @@ class SkillInjectionTest(unittest.TestCase):
         ps1 = (REPO / "sync.ps1").read_text(encoding="utf-8")
         self.assertIn('gen-skill-docs.ts" --check', sh)
         self.assertIn('gen-skill-docs.ts") --check', ps1)
-        self.assertIn("dsh-progress-panel", sh)
-        self.assertIn("dsh-progress-panel", ps1)
         self.assertIn("POSIX-only", ps1)
         self.assertIn("__pycache__", sh)
         self.assertIn("__pycache__", ps1)

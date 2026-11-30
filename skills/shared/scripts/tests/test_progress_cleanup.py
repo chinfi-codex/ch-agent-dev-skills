@@ -742,12 +742,5 @@ integration-runtime:
         self.assertEqual(applied.returncode, 0, applied.stderr + applied.stdout)
         self.assertEqual(json.loads(applied.stdout)["state"], "completed")
 
-class DSHProgressHTTPTest(unittest.TestCase):
-    def test_v2_routes_stale_protected_and_legacy_404(self):
-        script = SCRIPT_DIR.parent / "dsh-progress-panel" / "test_progress_panel_http.mjs"
-        result = subprocess.run(["node", "--test", str(script)], capture_output=True, text=True, timeout=60)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-
 if __name__ == "__main__":
     unittest.main()

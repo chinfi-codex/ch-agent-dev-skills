@@ -27,7 +27,7 @@ try:
 except ImportError:  # 允许作为包外的独立脚本由测试加载
     parse_yaml_subset = None
 
-HOSTS = ("claude", "codex", "zcode", "deepseek")
+HOSTS = ("claude", "codex", "zcode")
 STATE_VERSION = 2
 ISSUE_TITLES = {
     "proposed": "待确认",
@@ -85,6 +85,7 @@ def host_root(host):
     override = os.environ.get("SESSION_TITLE_HOST_ROOT")
     if override:
         return Path(override).expanduser().resolve()
+    # 保留旧 DSH 绑定状态路径，供 host_adapters 清理历史会话绑定。
     names = {"claude": ".claude", "codex": ".codex", "zcode": ".zcode", "deepseek": ".dsh"}
     return Path.home() / names[host]
 
@@ -717,20 +718,6 @@ def zcode_rename(event, title, last_title, unchanged=False):
         return title, "written"
 
 
-def deepseek_rename(event, title, last_title, unchanged=False, override_manual=False):
-    """只决定待写标题；原生 Harness 插件 rename 后用 ack 确认。"""
-    current_title = event.get("session_title")
-    source = event.get("title_source")
-    if not override_manual:
-        if last_title and current_title is not None and current_title != last_title:
-            return None, "paused"
-        if not last_title and source == "user" and current_title:
-            return None, "paused"
-    if unchanged:
-        return title, "unchanged"
-    return title, "pending"
-
-
 def claude_rename(event, title, last_title, unchanged=False, override_manual=False):
     current_title = event.get("session_title")
     if not override_manual:
@@ -756,8 +743,6 @@ def rename(host, event, title, last_title, unchanged=False, override_manual=Fals
         return codex_rename(event, title, last_title, unchanged)
     if host == "zcode":
         return zcode_rename(event, title, last_title, unchanged)
-    if host == "deepseek":
-        return deepseek_rename(event, title, last_title, unchanged, override_manual)
     raise SessionTitleError("不支持的宿主")
 
 
@@ -827,17 +812,6 @@ def refresh(host, event, force=False):
     return {"status": outcome, "title": title}
 
 
-def acknowledge(host, session_id, accepted_title):
-    accepted_title = str(accepted_title or "").strip()
-    if not accepted_title:
-        raise SessionTitleError("accepted title 不能为空")
-    def accept(binding):
-        binding["last_title"] = accepted_title
-        binding.pop("paused", None)
-    update_binding(host, session_id, accept)
-    return {"status": "written", "title": accepted_title}
-
-
 def desktop_title_context(title):
     params = json.dumps({"session_id": "self", "title": title}, ensure_ascii=False)
     return (
@@ -850,8 +824,6 @@ def desktop_title_context(title):
 
 
 def hook_output(host, event_name, result):
-    if host == "deepseek" and result.get("status") == "pending":
-        return {"action": "rename", "title": result["title"]}
     if host == "claude" and result.get("status") == "native" and event_name in NATIVE_TITLE_EVENTS:
         return {"hookSpecificOutput": {
             "hookEventName": event_name,
@@ -888,10 +860,6 @@ def main(argv=None):
     title_target.add_argument("--feature")
     title_target.add_argument("--issue")
     title.add_argument("--role", choices=("supervisor", "review", "implementation", "requirement"))
-    ack = sub.add_parser("ack", help="原生宿主改名成功后保存实际接受的标题")
-    ack.add_argument("--host", choices=HOSTS, required=True)
-    ack.add_argument("--session-id", required=True)
-    ack.add_argument("--title", required=True)
     release = sub.add_parser("release", help="解绑会话但保留 transcript 与绑定历史")
     release.add_argument("--host", choices=HOSTS, required=True)
     release.add_argument("--session-id", required=True)
@@ -908,9 +876,6 @@ def main(argv=None):
         if args.command == "title":
             binding = normalize_binding(args.repo, feature=args.feature, issue=args.issue, role=args.role)
             print(compute_title(binding))
-            return 0
-        if args.command == "ack":
-            print(json.dumps(acknowledge(args.host, args.session_id, args.title), ensure_ascii=False))
             return 0
         if args.command == "release":
             print(json.dumps(release_binding(args.host, args.session_id), ensure_ascii=False))

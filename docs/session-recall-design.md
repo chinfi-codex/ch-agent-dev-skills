@@ -80,7 +80,7 @@ progress.py recall [--since 日期|auto] [--topic 关键词] [--detail 指针]
 ### 4.4 宿主自适应注入（P1）
 
 - CC / ZCode / Codex：已有 SessionStart hook 面（install_host_hooks.py:16-18，现仅会话命名）→ 扩同链路输出 recall 索引（CC `additionalContext` / ZCode SessionStart / Codex 同理）。**续跑不重复注入**（保 prompt cache）；compact 后补注入一次（对齐 claude-mem 的 Codex post-compact pending-marker 方案——本套件宿主同样存在压缩后丢上文问题）。
-- DSH：dsh-session-title 原生 bundle 机制可挂侧栏入口。
+- DSH：侧栏入口需另行设计宿主集成。
 - Kimi 等无 hook 面宿主：靠 4.3 文字纪律兜底。
 - 与「可视化契约能力自适应」同一宿主分层模式（有原生能力的走原生，没有的走文字 + 脚本）。
 

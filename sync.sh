@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 同步 skills/ 到本机各 agent 宿主的 skills 目录。
 # 两件事：1) 只读核对全部 SKILL.md 与模板/片段一致；2) 按各宿主布局分发（平铺：skill 目录 + shared）。
-#   Claude Code / ZCode / Kimi Code / Codex / Grok CLI / Cursor / DeepSeek Harness（DSH）：平铺到各宿主 skills 目录。
+#   Claude Code / ZCode / Kimi Code / Codex / Grok CLI / Cursor / Antigravity / DeepSeek Harness（DSH）：平铺到各宿主 skills 目录。
 #   DSH 默认使用 ~/.dsh/skills/；设置 DSH_HOME 时使用 $DSH_HOME/skills/。
 # 用法：在仓库根目录执行 bash ./sync.sh（维护者环境需 Node >= 22.6）
 set -euo pipefail
@@ -70,7 +70,17 @@ else
   echo "skip: ~/.cursor 不存在（宿主未安装）"
 fi
 
-# DeepSeek Harness（DSH）同步 skills 与原生 session 标题插件。
+# Antigravity 当前全局目录；兼容已有旧版 IDE skills 目录。
+if [ -d "$HOME/.gemini/config" ] || [ -d "$HOME/.gemini/antigravity" ] || [ -d "$HOME/.gemini/antigravity-ide" ] || [ -d "$HOME/.gemini/antigravity-cli" ]; then
+  sync_flat "$HOME/.gemini/config/skills"
+else
+  echo "skip: Antigravity 配置目录不存在（宿主未安装）"
+fi
+if [ -d "$HOME/.gemini/antigravity" ]; then
+  sync_flat "$HOME/.gemini/antigravity/skills"
+fi
+
+# DeepSeek Harness（DSH）同步 skills。
 DSH_ROOT="${DSH_HOME:-$HOME/.dsh}"
 if [ -d "$DSH_ROOT" ]; then
   sync_flat "$DSH_ROOT/skills"
@@ -88,35 +98,3 @@ install_title_hooks() {
 if [ -d "$HOME/.claude" ]; then install_title_hooks claude "$HOME/.claude/skills"; fi
 if [ -d "$HOME/.zcode" ]; then install_title_hooks zcode "$HOME/.zcode/skills"; fi
 if [ -d "$HOME/.codex" ]; then install_title_hooks codex "$HOME/.codex/skills"; fi
-
-# DSH 注册 session-title 与 progress-panel。Desktop 正在运行时只同步文件，
-# 不违反官方“完全退出后改 desktop profile”的要求；其余 profile 可直接注册。
-install_dsh_plugin() {
-  local cli="$1"
-  local profile="$2"
-  local package="$3"
-  if [ "$profile" = "desktop" ] && pgrep -f '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness' >/dev/null; then
-    echo "pending: DeepSeek Harness Desktop 正在运行；完全退出后重跑以注册 $package"
-    return 0
-  fi
-  "$cli" plugin --profile "$profile" add "$package"
-}
-DSH_PACKAGES=(
-  "${DSH_TITLE_PACKAGE:-$DSH_ROOT/skills/shared/dsh-session-title}"
-  "${DSH_PROGRESS_PACKAGE:-$DSH_ROOT/skills/shared/dsh-progress-panel}"
-)
-for DSH_PACKAGE in "${DSH_PACKAGES[@]}"; do
-  if [ ! -d "$DSH_PACKAGE" ]; then
-    echo "skip: DSH 插件目录不存在：$DSH_PACKAGE"
-    continue
-  fi
-  if [ -n "${DSH_CLI:-}" ]; then
-    install_dsh_plugin "$DSH_CLI" "${DSH_PROFILE:-desktop}" "$DSH_PACKAGE"
-  elif [ -x "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" ]; then
-    install_dsh_plugin "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" desktop "$DSH_PACKAGE"
-  elif command -v dsh >/dev/null 2>&1; then
-    install_dsh_plugin "$(command -v dsh)" "${DSH_PROFILE:-headless}" "$DSH_PACKAGE"
-  else
-    echo "skip: 找不到 dsh CLI；仅同步 $DSH_PACKAGE，未注册 profile bundle"
-  fi
-done
