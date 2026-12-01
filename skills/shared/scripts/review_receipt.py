@@ -182,6 +182,8 @@ def _validate_identity(identity, expected_role, dispatch, label):
         resolved = dc.resolve(dispatch, identity["host"], expected_role, tier)
     except (ImportError, ValueError, KeyError, TypeError) as exc:
         return ["%s dispatch resolve failed: %s" % (label, exc)]
+    if identity.get("host") == "orca":
+        return _validate_orca_identity(identity, expected_role, resolved, label)
     for key in ("host", "model", "effort"):
         if identity.get(key) != resolved.get(key):
             errors.append("%s %s does not match dispatch_config.resolve" % (label, key))
@@ -192,6 +194,34 @@ def _validate_identity(identity, expected_role, dispatch, label):
     if expected_agent and identity.get("agent") != expected_agent:
         errors.append("%s agent must be dispatched as %s" % (label, expected_agent))
     return errors
+
+
+def _validate_orca_identity(identity, expected_role, resolved, label):
+    """Allowed routes are policy only; a native read must bind the attempt.
+
+    The current Orca adapter rejects unsupported native session schemas. This
+    path must never substitute local dispatch JSON or operator assertions.
+    """
+    route = next((item for item in resolved.get("routes", [])
+                  if item["route-id"] == identity.get("route_id")), None)
+    if (route is None or any(identity.get(key) != route.get(key)
+                             for key in ("model", "effort"))):
+        return [label + " Orca identity does not match an allowed role route"]
+    agent = "supervisor-review" if expected_role == "review" else resolved["config-role"]
+    if identity.get("role") != expected_role or identity.get("agent") != agent:
+        return [label + " Orca role/agent mismatch"]
+    if not all(isinstance(identity.get(key), str) and identity[key].strip()
+               for key in ("dispatch_id", "session")):
+        return [label + " Orca dispatch and session required"]
+    try:
+        adapter = _sibling("host_adapters")
+        record = adapter.read_native_review_session("orca", identity)
+    except (RuntimeError, ValueError, OSError) as exc:
+        return [label + " Orca native identity unavailable: " + str(exc)]
+    if not isinstance(record, dict) or any(record.get(key) != identity.get(key) for key in (
+            "host", "agent", "session", "model", "effort", "role", "route_id", "dispatch_id")):
+        return [label + " Orca native dispatch identity mismatch"]
+    return []
 
 
 def _load_host_probes(value, impl_dir: Path):
