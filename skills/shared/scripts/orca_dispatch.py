@@ -60,10 +60,14 @@ class Dispatcher:
                 return dict(ok=False, state='unknown', error='operation_already_recorded', operation=previous)
             index, old = 0, None
             if retry:
+                if previous.get('retry_of') and not previous.get('dispatch'):
+                    return dict(ok=False, state='unknown', error='retry_already_recorded', operation=previous)
                 choice = self.next()
                 if not choice['ok']:
                     return choice
                 index, old = choice['index'], choice['dispatch']
+                if previous.get('retry_of') == old:
+                    return dict(ok=False, state='unknown', error='retry_already_recorded', operation=previous)
                 doc = self.store.read(self.binding)
                 active = doc['attempts'][doc['active']]
                 run, task = active['run'], active['task']
@@ -115,6 +119,9 @@ class Dispatcher:
         # unknown instead of being inferred from exit=0 or fixture examples.
         worker = result.get('worker') or {}
         dispatch = worker.get('dispatchId')
+        if (worker.get('runId') != operation['run'] or worker.get('taskId') != operation['task']
+                or (operation.get('dispatch') and dispatch != operation['dispatch'])):
+            return dict(ok=False, state='unknown', error='worker_identity_unverified', receipt=receipt)
         runtime = (payload.get('_meta') or {}).get('runtimeId')
         observation = worker.get('observation') or {}
         effective = (worker.get('launch') or {}).get('effective') or {}

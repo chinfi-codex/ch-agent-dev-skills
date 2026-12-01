@@ -63,7 +63,7 @@ print((root/'response').read_text())
 
     def test_launch_observe_wait_and_fallback(self):
         route = self.d.routes[0]
-        worker = {'dispatchId':'d1','state':'ready','launch':{'effective':{'model':route['model'],'effort':route['effort']}},'observation':{'agentWait':None}}
+        worker = {'dispatchId':'d1','runId':'run','taskId':'task','state':'ready','launch':{'effective':{'model':route['model'],'effort':route['effort']}},'observation':{'agentWait':None}}
         payload={'ok':True,'result':{'worker':worker},'_meta':{'runtimeId':'runtime'}}
         self.response(payload)
         started=self.d.start(self.spec,run='run',task='task')
@@ -105,3 +105,19 @@ print((root/'response').read_text())
         with patch.object(od.subprocess,'check_output',return_value=' M file'):
             self.assertEqual(self.d.start(self.spec)['error'],'dirty_workspace')
         self.assertFalse(self.log.exists())
+
+    def test_unknown_fallback_is_consumed_and_foreign_observation_rejected(self):
+        route=self.d.routes[0]
+        worker={'dispatchId':'d1','runId':'run','taskId':'task','state':'ready','observation':{'exited':True,'failureCode':'rate-limited','agentWait':None}}
+        payload={'ok':True,'result':{'worker':worker},'_meta':{'runtimeId':'runtime'}}
+        self.response(payload)
+        self.d.start(self.spec,run='run',task='task')
+        worker['dispatchId']='foreign'
+        self.response(payload)
+        self.assertEqual(self.d.observe()['error'],'worker_identity_unverified')
+        self.assertEqual(self.d.store.read()['active'],'d1')
+        self.response({'ok':True,'result':{}})
+        self.assertEqual(self.d.start(self.spec,retry=True)['state'],'unknown')
+        calls=len(self.log.read_text().splitlines())
+        self.assertEqual(self.d.start(self.spec,retry=True)['error'],'retry_already_recorded')
+        self.assertEqual(len(self.log.read_text().splitlines()),calls)
