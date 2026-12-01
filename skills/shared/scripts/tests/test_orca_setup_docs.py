@@ -20,3 +20,13 @@ class RoutingExampleTest(unittest.TestCase):
         old=read_first_yaml_block(ROOT/'skills/shared/templates/agents-config.md')
         self.assertEqual(old['dispatch']['schema-version'],1)
         self.assertEqual(set(dc.validate(old)['hosts']),{'codex','claude-code','zcode','dsh'})
+
+    def test_setup_initialization_needs_no_ticket(self):
+        for relative in ('skills/setup-dev/SKILL.md.tmpl','skills/setup-dev/SKILL.md'):
+            text=(ROOT/relative).read_text().split('## Orca 宿主入口',1)[1]
+            initialization, execution=text.split('delivery.start',1) if 'delivery.start' in text else (text,'')
+            self.assertNotIn('orca_dispatch.py plan', initialization, 'initialization cannot require a frozen ticket')
+            self.assertIn('dispatch_config.py validate', initialization)
+            self.assertIn('resolve', initialization)
+            self.assertIn('orca_cli.py probe', initialization)
+            self.assertIn('orca_dispatch.py plan', execution)
