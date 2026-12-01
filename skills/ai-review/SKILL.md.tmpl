@@ -143,3 +143,7 @@ ocr review --from <candidate.review_base 或 main_head> --to <candidate.candidat
 - 需求缺口、跨票契约破坏、旧实现残留、测试映射不成立、生成器不洁净、arch-check error、`ARCHITECTURE.md` 过期或首次架构影响后总览仍是骨架均列 BLOCKER。
 - 不因 CI full 未跑开 BLOCKER；测试代码质量问题照常评。
 - 用词遵循 GLOSSARY 标准术语。
+
+## Orca 宿主入口
+
+host=orca 时按 `../shared/references/orca-orchestration.md` 读取活动 dispatch 与实际模型，使用 review 路由；不调用静态 render。实际模型须匹配允许链及真实身份，候选/会话绑定缺失明确 unsupported 并停止，不用 fallback 或本地 JSON 代替原生证明。原四宿主继续既有校验，评审始终独立于全部实现者。
