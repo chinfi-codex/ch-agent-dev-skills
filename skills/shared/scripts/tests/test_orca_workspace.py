@@ -23,7 +23,7 @@ class WorkspaceTest(unittest.TestCase):
         self.module = orca_workspace
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.repo = self.root / 'repo'
         self.repo.mkdir()
         self.git('init', '-b', 'ticket')
