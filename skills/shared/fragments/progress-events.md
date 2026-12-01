@@ -112,3 +112,7 @@ dispatch:
 - `superseded` 必须由新包的显式 `supersedes` 链接支持；旧答案不迁移。
 - `deferred / cancelled / superseded / resolved` 都不是活动包；若票仍为 `needs-human` 且没有另一活动包，对账只能依据真实 ack / 取消记录修复，否则报告冲突。
 - 同一票出现多个无关联活动包、孤立 `needs-human`、损坏事件流或无法解释的包路径时，停止自动推进并报告，不猜一个“看起来合理”的状态。
+
+### Orca 观察记录
+
+Orca run/task/dispatch 与底层 agent session 分别记录，不互填。原 dispatch 事件词表保持；Orca state/operation 保存运行观察，不成为票状态的另一真源。worker_done 先核当前 dispatch 和重复消息，随后主监督按原 returned 协议处理，不能直接写 merged/done。requested/effective 路由和原始回执必须有来源；unknown 不作为退出或清场证明。公共命令和恢复限制见 `../references/orca-orchestration.md`。
