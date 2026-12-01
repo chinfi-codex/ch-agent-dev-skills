@@ -712,7 +712,7 @@ class OrcaIdentityRouteTest(unittest.TestCase):
         identity = dict(host='orca', agent='supervisor-review', session='s',
                         model='fixture-astra', effort='high', role='review',
                         route_id='review-backup', dispatch_id='d')
-        record = dict(identity)
+        record = dict(identity, provider="openai", **{"agent-cli": "codex"})
         with mock.patch('host_adapters.read_native_review_session', return_value=record):
             self.assertEqual(rr._validate_identity(identity, 'review', dispatch, 'reviewer'), [])
             record['dispatch_id'] = 'foreign'

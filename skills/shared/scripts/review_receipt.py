@@ -221,6 +221,8 @@ def _validate_orca_identity(identity, expected_role, resolved, label):
     if not isinstance(record, dict) or any(record.get(key) != identity.get(key) for key in (
             "host", "agent", "session", "model", "effort", "role", "route_id", "dispatch_id")):
         return [label + " Orca native dispatch identity mismatch"]
+    if any(record.get(key) != route[key] for key in ("provider", "agent-cli")):
+        return [label + " Orca native provider/CLI mismatch"]
     return []
 
 
