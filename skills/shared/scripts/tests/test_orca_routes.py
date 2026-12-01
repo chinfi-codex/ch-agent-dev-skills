@@ -84,6 +84,24 @@ class OrcaRoutesTest(unittest.TestCase):
         with self.assertRaises(dc.ConfigError):
             dc.validate(config, {}, host='orca')
 
+    def test_explicit_malformed_catalogs_are_rejected(self):
+        for value in (None, [], 'invalid', 4):
+            with self.subTest(value=value):
+                try:
+                    dc.validate(fixture(), {'orca': value}, host='orca')
+                except dc.ConfigError:
+                    continue
+                self.fail('explicit invalid capability catalog must fail closed')
+        for value in ([], 'invalid', 4):
+            with self.subTest(catalogs=value):
+                try:
+                    dc.validate(fixture(), value, host='orca')
+                except dc.ConfigError:
+                    continue
+                except Exception as exc:
+                    self.fail(f'malformed catalog must raise ConfigError: {exc}')
+                self.fail('malformed catalog must fail closed')
+
     def test_public_agents_config_and_render_refusal(self):
         config = full_config()
         config['dispatch'] = fixture()['dispatch']
