@@ -116,6 +116,10 @@ print((root/'response').read_text())
         self.response(payload)
         self.assertEqual(self.d.observe()['error'],'worker_identity_unverified')
         self.assertEqual(self.d.store.read()['active'],'d1')
+        self.assertFalse(self.d.next()['ok'])
+        worker['dispatchId']='d1'
+        self.response(payload)
+        self.assertEqual(self.d.observe()['state'],'failed')
         self.response({'ok':True,'result':{}})
         self.assertEqual(self.d.start(self.spec,retry=True)['state'],'unknown')
         calls=len(self.log.read_text().splitlines())
@@ -173,3 +177,24 @@ print((root/'response').read_text())
         with self.assertRaises(ValueError):
             self.d.start(self.spec)
         self.assertFalse(self.log.exists())
+
+    def test_failed_transport_exit_payload_cannot_authorize_side_effects(self):
+        worker = {'dispatchId':'d1','runId':'run','taskId':'task','state':'ready',
+                  'observation':{'exited':True,'failureCode':'rate-limited','agentWait':None}}
+        payload = {'ok':True,'result':{'worker':worker},'_meta':{'runtimeId':'runtime'}}
+        self.response(payload)
+        self.d.start(self.spec, run='run', task='task')
+        self.assertTrue(self.d.next()['ok'])
+        base = self.d.cli.call(['orchestration','worker-show'], self.root)
+        variants = [dict(base, json=None), dict(base, json=[]),
+                    dict(base, json={**payload, 'result':{}}), dict(base, ok=False), dict(base, exit=1), dict(base, state='unknown'),
+                    dict(base, exit=None, ok=False), dict(base, json={**payload,'ok':False}),
+                    dict(base, json={**payload,'_meta':{'runtimeId':'foreign'}})]
+        for bad in variants:
+            with self.subTest(bad=bad):
+                with patch.object(self.d.cli, 'call', return_value=bad):
+                    self.assertEqual(self.d.observe()['state'], 'unknown')
+                self.assertFalse(self.d.next()['ok'])
+                calls = len(self.log.read_text().splitlines())
+                self.assertFalse(self.d.control('release')['ok'])
+                self.assertEqual(len(self.log.read_text().splitlines()), calls)

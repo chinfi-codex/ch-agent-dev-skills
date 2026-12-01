@@ -119,19 +119,44 @@ class Dispatcher:
             return self._observe_receipt(receipt, data, route)
 
     def _observe_receipt(self, receipt, operation, route):
-        payload = receipt.get('json') or {}
-        result = payload.get('result') or {}
+        payload = receipt.get('json')
+        def reject(reason):
+            operation.update(observation_authorized=False, failure=None, receipt=receipt)
+            atomic_json_write(self.op, operation)
+            return dict(ok=False, state='unknown', error=reason, receipt=receipt)
+        if not isinstance(payload, dict):
+            return reject('observation_transport_unverified')
+        result = payload.get('result')
+        if not isinstance(result, dict):
+            return reject('worker_identity_unverified')
+        if (receipt.get('ok') is not True or receipt.get('exit') != 0
+                or receipt.get('state') != 'succeeded' or payload.get('ok') is not True):
+            return reject('observation_transport_unverified')
         # These fields are deliberately a strict observation contract. Current
         # local environment cannot launch a worker; unrecognised schemas remain
         # unknown instead of being inferred from exit=0 or fixture examples.
-        worker = result.get('worker') or {}
+        worker = result.get('worker')
+        if not isinstance(worker, dict):
+            return reject('worker_identity_unverified')
         dispatch = worker.get('dispatchId')
         if (worker.get('runId') != operation['run'] or worker.get('taskId') != operation['task']
                 or (operation.get('dispatch') and dispatch != operation['dispatch'])):
-            return dict(ok=False, state='unknown', error='worker_identity_unverified', receipt=receipt)
-        runtime = (payload.get('_meta') or {}).get('runtimeId')
-        observation = worker.get('observation') or {}
-        effective = (worker.get('launch') or {}).get('effective') or {}
+            return reject('worker_identity_unverified')
+        metadata = payload.get('_meta')
+        if not isinstance(metadata, dict):
+            return reject('runtime_identity_unverified')
+        runtime = metadata.get('runtimeId')
+        active = self.store.read(self.binding)
+        current = active['attempts'].get(active['active'])
+        if current and runtime != current['runtime']:
+            return reject('runtime_identity_unverified')
+        observation = worker.get('observation')
+        if not isinstance(observation, dict):
+            return reject('worker_observation_unverified')
+        launch = worker.get('launch')
+        effective = launch.get('effective', {}) if isinstance(launch, dict) else {}
+        if not isinstance(effective, dict):
+            return reject('worker_observation_unverified')
         ready = (receipt.get('ok') is True and worker.get('state') == 'ready'
                  and observation.get('agentWait', 'unqueried') is None
                  and effective.get('model') == route['model']
@@ -140,11 +165,11 @@ class Dispatcher:
         failure = observation.get('failureCode')
         state = 'failed' if exited and failure in FAILURES else ('stopped' if exited else ('active' if ready else 'unknown'))
         if not all(isinstance(x, str) and x for x in (dispatch, runtime)):
-            return dict(ok=False, state='unknown', receipt=receipt)
+            return reject('worker_identity_unverified')
         self.store.record(dict(runtime=runtime, run=operation['run'], task=operation['task'],
                                dispatch=dispatch, route_id=route['route-id'], state=state,
                                exited=exited, receipt=dict(raw=receipt, observation=observation)))
-        operation.update(dispatch=dispatch, failure=failure, receipt=receipt)
+        operation.update(dispatch=dispatch, failure=failure, receipt=receipt, observation_authorized=True)
         atomic_json_write(self.op, operation)
         return dict(ok=ready or exited, state=state, dispatch=dispatch, receipt=receipt)
 
@@ -165,7 +190,7 @@ class Dispatcher:
         doc = self.store.read(self.binding)
         active = doc['attempts'].get(doc['active'])
         operation = self._operation()
-        if not active or not active['exited'] or active['state'] != 'failed' or operation.get('failure') not in FAILURES:
+        if not operation.get('observation_authorized') or not active or not active['exited'] or active['state'] != 'failed' or operation.get('failure') not in FAILURES:
             return dict(ok=False, state='blocked', error='exit_or_availability_unconfirmed')
         index = next(i for i, r in enumerate(self.routes) if r['route-id'] == active['route_id']) + 1
         if index >= len(self.routes) or len(doc['attempts']) >= 3:
@@ -176,12 +201,12 @@ class Dispatcher:
         if action not in {'stop', 'release'}:
             raise ValueError('unknown control')
         with FileLock(self.lock):
-            self._operation()
+            operation = self._operation()
             doc = self.store.read(self.binding)
             active = doc['attempts'].get(doc['active'])
             if not active:
                 return dict(ok=False, state='unknown')
-            if action == 'release' and not active['exited']:
+            if action == 'release' and (not active['exited'] or not operation.get('observation_authorized')):
                 return dict(ok=False, state='blocked', error='exit_unconfirmed')
             receipt = self.cli.call(['orchestration', 'worker-' + action, '--dispatch', active['dispatch']], self.worktree)
             # A stop/release acknowledgement alone is not a liveness proof.
