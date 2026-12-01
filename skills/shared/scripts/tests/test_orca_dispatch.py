@@ -186,7 +186,8 @@ print((root/'response').read_text())
         self.d.start(self.spec, run='run', task='task')
         self.assertTrue(self.d.next()['ok'])
         base = self.d.cli.call(['orchestration','worker-show'], self.root)
-        variants = [dict(base, ok=False), dict(base, exit=1), dict(base, state='unknown'),
+        variants = [dict(base, json=None), dict(base, json=[]),
+                    dict(base, json={**payload, 'result':{}}), dict(base, ok=False), dict(base, exit=1), dict(base, state='unknown'),
                     dict(base, exit=None, ok=False), dict(base, json={**payload,'ok':False}),
                     dict(base, json={**payload,'_meta':{'runtimeId':'foreign'}})]
         for bad in variants:

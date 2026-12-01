@@ -119,30 +119,44 @@ class Dispatcher:
             return self._observe_receipt(receipt, data, route)
 
     def _observe_receipt(self, receipt, operation, route):
-        payload = receipt.get('json') or {}
-        result = payload.get('result') or {}
+        payload = receipt.get('json')
         def reject(reason):
             operation.update(observation_authorized=False, failure=None, receipt=receipt)
             atomic_json_write(self.op, operation)
             return dict(ok=False, state='unknown', error=reason, receipt=receipt)
+        if not isinstance(payload, dict):
+            return reject('observation_transport_unverified')
+        result = payload.get('result')
+        if not isinstance(result, dict):
+            return reject('worker_identity_unverified')
         if (receipt.get('ok') is not True or receipt.get('exit') != 0
                 or receipt.get('state') != 'succeeded' or payload.get('ok') is not True):
             return reject('observation_transport_unverified')
         # These fields are deliberately a strict observation contract. Current
         # local environment cannot launch a worker; unrecognised schemas remain
         # unknown instead of being inferred from exit=0 or fixture examples.
-        worker = result.get('worker') or {}
+        worker = result.get('worker')
+        if not isinstance(worker, dict):
+            return reject('worker_identity_unverified')
         dispatch = worker.get('dispatchId')
         if (worker.get('runId') != operation['run'] or worker.get('taskId') != operation['task']
                 or (operation.get('dispatch') and dispatch != operation['dispatch'])):
             return reject('worker_identity_unverified')
-        runtime = (payload.get('_meta') or {}).get('runtimeId')
+        metadata = payload.get('_meta')
+        if not isinstance(metadata, dict):
+            return reject('runtime_identity_unverified')
+        runtime = metadata.get('runtimeId')
         active = self.store.read(self.binding)
         current = active['attempts'].get(active['active'])
         if current and runtime != current['runtime']:
             return reject('runtime_identity_unverified')
-        observation = worker.get('observation') or {}
-        effective = (worker.get('launch') or {}).get('effective') or {}
+        observation = worker.get('observation')
+        if not isinstance(observation, dict):
+            return reject('worker_observation_unverified')
+        launch = worker.get('launch')
+        effective = launch.get('effective', {}) if isinstance(launch, dict) else {}
+        if not isinstance(effective, dict):
+            return reject('worker_observation_unverified')
         ready = (receipt.get('ok') is True and worker.get('state') == 'ready'
                  and observation.get('agentWait', 'unqueried') is None
                  and effective.get('model') == route['model']
