@@ -34,4 +34,33 @@ class OrcaIdentityTest(unittest.TestCase):
             self.assertEqual(result['sessions'][0]['host'],'orca')
             self.assertEqual(result['sessions'][0]['session_activity'],'unknown')
 
+    def test_campaign_custom_state_binding_and_corruption(self):
+        import orca_identity as oi
+        with tempfile.TemporaryDirectory() as root:
+            campaign=Path(root)/'dev/features/m/f'; campaign.mkdir(parents=True)
+            subject={'kind':'issue','id':'issue-001','feature':'m/f'}
+            custom=campaign/'custom.json'
+            value={'schema':'agent-dev.orca-dispatch/v1','binding':{'issue':'issue-001'}}
+            custom.write_text(json.dumps(value))
+            self.assertTrue(oi.resource_state(root,subject)['blockers'])
+            value['binding']['issue']='issue-002'
+            custom.write_text(json.dumps(value))
+            self.assertFalse(oi.resource_state(root,subject)['blockers'])
+            custom.write_text('{broken')
+            self.assertTrue(oi.resource_state(root,subject)['blockers'])
+
+    def test_registry_missing_corrupt_and_escaped_targets_block(self):
+        import orca_identity as oi
+        with tempfile.TemporaryDirectory() as root:
+            campaign=Path(root)/'dev/features/m/f'
+            directory=campaign/'impl/issue-001'; directory.mkdir(parents=True)
+            registry=directory/'orca-dispatch-location.json'
+            value={'schema':'agent-dev.orca-location/v1','binding':{'issue':'issue-001'},
+                   'state':str(campaign/'custom.json'),'operation':str(campaign/'custom.operation.json')}
+            registry.write_text(json.dumps(value))
+            subject={'kind':'issue','id':'issue-001','feature_dir':'dev/features/m/f'}
+            self.assertTrue(oi.resource_state(root,subject)['blockers'])
+            registry.write_text('broken')
+            self.assertTrue(oi.resource_state(root,subject)['blockers'])
+
 if __name__=='__main__': unittest.main()
