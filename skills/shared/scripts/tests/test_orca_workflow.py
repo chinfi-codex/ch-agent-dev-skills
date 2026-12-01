@@ -56,3 +56,44 @@ class PublicWorkflowTest(fixtures.WorkflowTest):
         self.assertEqual(ticket.read_text(), 'status: in-progress\n')
         commands = [json.loads(line) for line in self.log.read_text().splitlines()]
         self.assertTrue(all('merge' not in argv and 'terminal' not in argv for argv in commands))
+
+    def test_subprocess_plan_validates_real_files_without_construct_mock(self):
+        import subprocess
+        import ticket_context
+        import test_ticket_context
+        from test_orca_routes import fixture
+        repo = test_ticket_context.TicketContextTest()
+        repo.setUp()
+        self.addCleanup(repo.tearDown)
+        context = repo.feature / 'impl/issue-001/ticket-context.json'
+        ticket_context.create_context(repo.issue, repo.root, context)
+        config = self.root / 'real-config.md'
+        catalog = self.root / 'real-catalog.json'
+        value = fixture()
+        def emit(mapping, indent=0):
+            lines = []
+            for key, item in mapping.items():
+                prefix = ' ' * indent + str(key) + ':'
+                if isinstance(item, dict):
+                    lines.extend([prefix, emit(item, indent + 2)])
+                else:
+                    lines.append(prefix + ' ' + json.dumps(item))
+            return '\n'.join(lines)
+        config.write_text('```yaml\n' + emit(value) + '\n```\n')
+        routes = value['dispatch']['hosts']['orca']['routes']
+        catalog.write_text(json.dumps({'orca': {key: {**{k: v for k, v in route.items() if k != 'effort'},
+                         'efforts': [route['effort']]} for key, route in routes.items()}}))
+        before = config.read_bytes()
+        state = repo.feature / 'impl/issue-001/orca-state.json'
+        script = pathlib.Path(od.__file__).resolve()
+        result = subprocess.run([sys.executable, str(script), 'plan', '--config', str(config),
+                    '--catalog', str(catalog), '--context', str(context), '--state', str(state),
+                    '--worktree', str(repo.root), '--primary', str(repo.root),
+                    '--orca-command', str(self.exe)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        output = json.loads(result.stdout)
+        self.assertEqual(output['state'], 'planned')
+        self.assertEqual([r['route-id'] for r in output['routes']], ['dev', 'backup', 'last'])
+        self.assertEqual(config.read_bytes(), before)
+        self.assertFalse(state.exists())
+        self.assertFalse(self.log.exists())
