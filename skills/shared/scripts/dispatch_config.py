@@ -106,7 +106,8 @@ def validate(config: dict, catalogs: dict | None = None, *, host: str | None = N
         host_config = _mapping(raw_host, path)
         if host == "orca":
             import orca_routes
-            if catalogs is not None and "orca" not in catalogs:
+            if catalogs is not None and (not isinstance(catalogs, dict)
+                                         or not isinstance(catalogs.get("orca"), dict)):
                 raise ConfigError("缺少 catalogs.orca")
             validated["hosts"][host] = orca_routes.validate_host(
                 host_config, catalogs["orca"] if catalogs is not None else None,
