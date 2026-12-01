@@ -60,6 +60,10 @@ class OrcaIdentityTest(unittest.TestCase):
             registry.write_text(json.dumps(value))
             subject={'kind':'issue','id':'issue-001','feature_dir':'dev/features/m/f'}
             self.assertTrue(oi.resource_state(root,subject)['blockers'])
+            (campaign/'custom.json').write_text(json.dumps({'schema':'agent-dev.orca-dispatch/v1','binding':value['binding']}))
+            value['operation']=str(Path(root)/'outside.json')
+            registry.write_text(json.dumps(value))
+            self.assertTrue(oi.resource_state(root,subject)['blockers'])
             registry.write_text('broken')
             self.assertTrue(oi.resource_state(root,subject)['blockers'])
 
