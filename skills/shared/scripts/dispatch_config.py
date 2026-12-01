@@ -14,7 +14,7 @@ if _SCRIPT_DIR not in sys.path:
 
 from process_check import InputError, read_first_yaml_block
 
-HOSTS = ("codex", "claude-code", "zcode", "dsh")
+HOSTS = ("codex", "claude-code", "zcode", "dsh", "orca")
 TIERS = ("default", "escalated")
 EFFORTS = {"low", "medium", "high", "xhigh", "max", "ultra", "disabled", "enabled", "off"}
 ABSTRACT_MODELS = {"default", "escalated", "economy", "main", "inherit"}
@@ -75,8 +75,9 @@ def validate(config: dict, catalogs: dict | None = None, *, host: str | None = N
     if "model" in dispatch:
         raise ConfigError("dispatch.model 已废止；请迁移为 dispatch.hosts.<宿主>.supervisor-review / development")
     _keys(dispatch, {"schema-version", "executor", "parallel-max", "hosts"}, "dispatch")
-    if dispatch.get("schema-version") != 1:
-        raise ConfigError("dispatch.schema-version 必须为 1")
+    schema = dispatch.get("schema-version")
+    if type(schema) is not int or schema not in (1, 2):
+        raise ConfigError("dispatch.schema-version 必须为 1 或 2")
     if dispatch.get("executor") != "subagent":
         raise ConfigError("dispatch.executor 必须为 subagent")
     parallel = dispatch.get("parallel-max")
@@ -96,10 +97,22 @@ def validate(config: dict, catalogs: dict | None = None, *, host: str | None = N
             raise ConfigError(f"当前宿主 {host} 未配置；不得跨宿主套用模型")
         hosts = {host: hosts[host]}
 
-    validated = {"schema-version": 1, "executor": "subagent", "parallel-max": parallel, "hosts": {}}
+    if schema == 1 and "orca" in hosts:
+        raise ConfigError("Orca 需要 dispatch.schema-version=2")
+
+    validated = {"schema-version": schema, "executor": "subagent", "parallel-max": parallel, "hosts": {}}
     for host, raw_host in hosts.items():
         path = f"dispatch.hosts.{host}"
         host_config = _mapping(raw_host, path)
+        if host == "orca":
+            import orca_routes
+            if catalogs is not None and (not isinstance(catalogs, dict)
+                                         or not isinstance(catalogs.get("orca"), dict)):
+                raise ConfigError("缺少 catalogs.orca")
+            validated["hosts"][host] = orca_routes.validate_host(
+                host_config, catalogs["orca"] if catalogs is not None else None,
+                efforts=EFFORTS, abstract_models=ABSTRACT_MODELS, error=ConfigError)
+            continue
         _keys(host_config, {"supervisor-review", "supervisor", "development", "native_session_command"}, path)
         if not {"supervisor-review", "development"} <= set(host_config):
             raise ConfigError(f"{path} 必须同时配置 supervisor-review 与 development")
@@ -158,6 +171,9 @@ def resolve(dispatch: dict, host: str, role: str, tier: str = "default") -> dict
     if tier not in TIERS:
         raise ConfigError(f"未知开发档位: {tier}")
     host_config = dispatch["hosts"][host]
+    if host == "orca":
+        import orca_routes
+        return orca_routes.resolve_host(host_config, role, tier)
     config_role = "development" if role == "development" else "supervisor-review"
     if role == "supervisor" and "supervisor" in host_config:
         config_role = "supervisor"
@@ -209,6 +225,8 @@ def _agent_markdown(host: str, name: str, route: dict, description: str, body: s
 def render(dispatch: dict, host: str, dsh_profile: str = "headless") -> dict[str, str]:
     if host not in dispatch["hosts"]:
         raise ConfigError(f"当前宿主 {host} 未配置；不得跨宿主套用模型")
+    if host == "orca":
+        raise ConfigError("Orca 不支持静态原生角色渲染；需使用编排执行器")
     host_config = dispatch["hosts"][host]
     supervisor = host_config["supervisor-review"]
     routes = {
