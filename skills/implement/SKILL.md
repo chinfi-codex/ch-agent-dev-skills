@@ -321,4 +321,4 @@ python3 ../shared/scripts/delivery.py start --issue <主工作区票文件> --re
 
 ## Orca 宿主入口
 
-host=orca 时 resolve development 取得主选及有序 fallback，按 `../shared/references/orca-orchestration.md` 通过 orca_dispatch.py plan/start 核对活动 dispatch、冻结 context 与已注册工作区；不执行静态 render --check。原四宿主继续原生角色校验。协调身份缺失、未知活性或模型不匹配时停止，不借其他终端身份、不在实现失败时自动换模型。
+host=orca 时，已派发实现者用 resolve development 读取允许路由，再按 `../shared/references/orca-orchestration.md` 通过 worker-show 或 orca_dispatch.py observe 核验当前 dispatch、实际模型、冻结 context 与已注册工作区。observe 可持久化观察证据，但没有协调派发副作用，不等于完全不写文件。主监督独占 orca_dispatch.py start 及其它副作用控制；实现者不能创建 Run、Task 或 worker，也不能为核验活动身份再次启动派发。不执行静态 render --check，原四宿主继续原生角色校验。身份缺失、未知活性或模型不匹配时停止，不借其他终端身份、不在实现失败时自动换模型。
