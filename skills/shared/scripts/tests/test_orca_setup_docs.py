@@ -30,3 +30,13 @@ class RoutingExampleTest(unittest.TestCase):
             self.assertIn('resolve', initialization)
             self.assertIn('orca_cli.py probe', initialization)
             self.assertIn('orca_dispatch.py plan', execution)
+
+    def test_implementer_cannot_dispatch_another_worker(self):
+        for relative in ('skills/implement/SKILL.md.tmpl','skills/implement/SKILL.md'):
+            text=(ROOT/relative).read_text().split('## Orca 宿主入口',1)[1]
+            self.assertNotIn('plan/start',text,'implementer must not launch another worker')
+            self.assertIn('主监督独占',text)
+            self.assertIn('worker-show',text)
+            self.assertIn('observe',text)
+            self.assertIn('观察证据',text)
+            self.assertIn('不能创建 Run、Task 或 worker',text)
