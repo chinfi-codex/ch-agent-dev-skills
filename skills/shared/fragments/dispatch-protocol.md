@@ -75,3 +75,7 @@ python3 ../shared/scripts/progress.py reconcile --repo <主工作区> --kind run
 - 票合入集成分支只写 `merged` 并随即释放 worktree：`delivery.py merge` 在合并事务完成后内置一次授权 `release-worktree` 清理（门禁 = 票状态 merged + 目标分支祖先关系或精确 merged 记录；salvage `.logs` 等未收集物后删 worktree，branch / dev / 票状态不动）。释放失败或被会话 / runtime 阻塞时合并不受影响，走 `reconcile --kind cleanup --apply` 恢复；票级仍不做 close-and-clean。
 - local-human 的 integration worktree / 分支、逐票 branch 与 dev 过程物，统一在 feature-merged 后由 `feature_closeout.py finalize` 清理：逐票 close-and-clean，再停服务 / 释放租约，salvage 并清 Git 资源。finalize 失败保持 needs-attention，可重跑；不能用分支消失反推验收完成。
 - 单独处理已完成历史票时仍可用 `close-and-clean --issue`；它只接受真实 `done` 票，不把 `merged` 当作已验收。
+
+### Orca 宿主分流
+
+Orca 使用 schema 2 的宿主内 routes/roles，主选及有序 fallback 跨 agent CLI 解析；执行入口为 `orca_dispatch.py plan/start/observe/stop/next/release`，详见 `../references/orca-orchestration.md`。原四宿主继续使用上表原生角色，不把 Orca 静态 render 错误解释为 DSH 配置。使用当前协调者真实 Orca 身份，coordinator_unbound 时停止启动，不借其他终端身份。能力目录不等于真实 launch 或 session 证明，当前原生评审绑定 unsupported 时不能签发通过回执。
