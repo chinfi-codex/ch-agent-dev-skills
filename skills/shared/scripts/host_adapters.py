@@ -21,9 +21,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-HOSTS = ("claude-code", "codex", "zcode", "dsh")
+HOSTS = ("claude-code", "codex", "zcode", "dsh", "orca")
 ALIASES = {"claude": "claude-code", "claude-code": "claude-code",
-           "deepseek": "dsh", "dsh": "dsh", "codex": "codex", "zcode": "zcode"}
+           "deepseek": "dsh", "dsh": "dsh", "codex": "codex", "zcode": "zcode", "orca": "orca"}
 STATE_HOST = {"claude-code": "claude", "codex": "codex", "zcode": "zcode", "dsh": "deepseek"}
 CAPABILITIES = ("independent_session", "resume_session", "session_activity",
                 "worktree_reachable", "browser", "runtime")
@@ -83,6 +83,10 @@ def probe_host(host, config=None, probes=None, context=None):
     host_cfg = _host_config(config, host)
     probes = probes or {}
     context = dict(context or {}, host=host, config=host_cfg)
+    if host == "orca":
+        return {"host": host, "capabilities": {key: "unknown" for key in CAPABILITIES},
+                "evidence": {"native": {"reason": "native_session_schema_unverified"}},
+                "model_config_present": bool(host_cfg.get("routes")), "ok": True}
     capabilities, evidence = {}, {}
     for capability in CAPABILITIES:
         declared = _declaration(host_cfg, capability)
@@ -192,6 +196,12 @@ def session_resource_state(repo, subject, worktrees=(), config=None, probes=None
     repo = Path(repo).resolve()
     sessions, blockers = [], []
     for host in HOSTS:
+        if host == "orca":
+            import orca_identity
+            observed = orca_identity.resource_state(repo, subject)
+            sessions.extend(observed["sessions"])
+            blockers.extend(observed["blockers"])
+            continue
         try:
             bindings = _read_state(host)
         except HostCapabilityError as exc:
@@ -397,6 +407,8 @@ def read_native_review_session(host, reviewer, native_proof=None, config=None):
     session_id = _session_id(reviewer)
     if not session_id:
         raise HostCapabilityError("reviewer 缺少 session ID")
+    if host == "orca":
+        raise HostCapabilityError("Orca native review binding unsupported: verified session schema unavailable")
     if host == "zcode":
         return _zcode_native_session(reviewer, session_id)
     if host == "codex":
@@ -523,6 +535,8 @@ def write_review_binding(host, reviewer, implementer, review, config=None):
     binding = _review_binding(review)
     _require_review_binding(binding)
     instruction = None
+    if host == "orca":
+        raise HostCapabilityError("Orca native review binding unsupported: verified session schema unavailable")
     if host == "zcode":
         channel = _write_zcode_binding(reviewer, binding, session_id)
     elif host == "codex":
