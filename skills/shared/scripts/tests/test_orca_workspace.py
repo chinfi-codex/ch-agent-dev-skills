@@ -65,6 +65,15 @@ class WorkspaceTest(unittest.TestCase):
         self.context['source_head'] = '0' * 40
         self.assertEqual(self.check()['state'], 'context_mismatch')
         self.context['source_head'] = self.head
+        self.context['target_commit'] = '0' * 40
+        self.assertEqual(self.check()['state'], 'context_mismatch')
+        self.context['target_commit'] = self.head
+        self.context['base'] = '0' * 40
+        self.assertEqual(self.check()['state'], 'context_mismatch')
+        self.context['base'] = self.head
+        self.context['source_branch'] = 'different'
+        self.assertEqual(self.check()['state'], 'context_mismatch')
+        self.context.pop('source_branch')
         (self.repo / 'dev').unlink()
         (self.repo / 'dev').mkdir()
         self.assertEqual(self.check()['state'], 'context_mismatch')
