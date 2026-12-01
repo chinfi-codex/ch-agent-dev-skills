@@ -106,4 +106,4 @@ allowed-tools:
 
 ## Orca 宿主入口
 
-先明确宿主选择：原四宿主沿用实时目录及静态 render；显式选择 Orca 时读取 `../shared/references/orca-model-routing.example.md` 与 `../shared/references/orca-orchestration.md`，使用 schema 2 的 hosts.orca。通过 orca_cli.py probe 核对当前运行能力，再由 orca_dispatch.py plan 检查角色路由；不对 Orca 调用静态 render。不得覆盖已有宿主设置或全局 profile，不自动激活示例。DeepSeek max 未证明时保留意图并报告 unavailable。
+先明确宿主选择：原四宿主沿用实时目录及静态 render；显式选择 Orca 时读取 `../shared/references/orca-model-routing.example.md` 与 `../shared/references/orca-orchestration.md`，使用 schema 2 的 hosts.orca。初始化先用 dispatch_config.py validate / resolve 做纯配置和角色路由核对，通过 orca_cli.py probe 核对当前运行能力；这些步骤不要求票据 context、state 或票工作区。仅在后续 delivery.start 已产生真实冻结票据上下文后，才由主监督运行 orca_dispatch.py plan 检查执行计划；不对 Orca 调用静态 render。不得覆盖已有宿主设置或全局 profile，不自动激活示例。DeepSeek max 未证明时保留意图并报告 unavailable。
