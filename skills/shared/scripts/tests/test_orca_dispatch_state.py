@@ -59,7 +59,7 @@ class StateTests(unittest.TestCase):
         self.assertEqual(first['attempts']['d1']['outcome'], 'succeeded')
         with self.assertRaises(ValueError): self.store.apply_message(dict(self.message(), outcome='failed'))
         with self.assertRaises(ValueError): self.store.record(self.attempt('d2'))
-        self.store.record(dict(self.attempt(), state='settled', exited=True))
+        self.store.record(dict(self.attempt(), state='settled', exited=True, receipt={'observation': {'exited': True}}))
         self.store.record(self.attempt('d2'))
         current = self.store.apply_message(self.message('old-late'))
         self.assertEqual(current['active'], 'd2')
