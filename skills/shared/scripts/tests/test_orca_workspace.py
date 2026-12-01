@@ -15,6 +15,8 @@ class WorkspaceTest(unittest.TestCase):
         self.assertIsNotNone(importlib.util.find_spec('orca_workspace'), 'workspace validation must exist')
 
     def setUp(self):
+        if self._testMethodName == 'test_module_contract':
+            return
         if importlib.util.find_spec('orca_workspace') is None:
             self.skipTest('module contract supplies red assertion')
         import orca_workspace
