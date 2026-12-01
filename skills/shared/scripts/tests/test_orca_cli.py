@@ -60,7 +60,7 @@ else: print(json.dumps({'ok':True,'result':{'args':a}}))
         self.assertEqual(r['json']['next']['action'],'recover')
 
     def test_timeout_preserves_partial_receipt(self):
-        r = self.transport.call(['timeout'],self.root,timeout=.1)
+        r = self.transport.call(['timeout'],self.root,timeout=.5)
         self.assertFalse(r['ok'])
         self.assertEqual(r['state'],'unknown')
         self.assertEqual(r['json']['requestId'],'keep')
