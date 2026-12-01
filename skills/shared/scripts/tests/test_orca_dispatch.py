@@ -150,3 +150,26 @@ print((root/'response').read_text())
         self.d.op.write_text(json.dumps(operation))
         with self.assertRaises(ValueError):
             self.d.observe()
+
+    def test_two_state_paths_share_start_lock(self):
+        import concurrent.futures
+        other = od.Dispatcher.__new__(od.Dispatcher)
+        other.__dict__ = self.d.__dict__.copy()
+        other.store = od.StateStore(self.root/'second.json', self.root)
+        other.op = self.root/'second.operation.json'
+        def start(dispatcher):
+            try:
+                return dispatcher.start(self.spec)
+            except ValueError:
+                return {'ok': False}
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            list(pool.map(start, [self.d, other]))
+        self.assertEqual(len(self.log.read_text().splitlines()), 1)
+
+    def test_legacy_location_and_missing_registered_target_fail_closed(self):
+        old = self.root/'legacy.json'
+        old.write_text(json.dumps({'schema':'agent-dev.orca-dispatch/v1',
+                                  'binding':self.d.binding}))
+        with self.assertRaises(ValueError):
+            self.d.start(self.spec)
+        self.assertFalse(self.log.exists())

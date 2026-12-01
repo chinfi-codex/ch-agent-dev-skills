@@ -186,3 +186,45 @@ class StateStore:
                     attempt['state'] = 'unknown'
             atomic_json_write(self.path, doc)
             return doc
+
+
+class DispatchLocation:
+    """A ticket-wide claim, independent of state path, role and context version."""
+    def __init__(self, root, issue):
+        if not re.fullmatch(r'issue-[0-9]+[a-z]?', issue):
+            raise StateError('invalid issue ownership key')
+        self.root = Path(root).resolve(strict=True)
+        self.directory = self.root / 'impl' / issue
+        self.path = self.directory / 'orca-dispatch-location.json'
+        self.lock = self.directory / 'orca-dispatch-location.lock'
+        for path in (self.path, self.lock):
+            if not path.resolve().is_relative_to(self.root):
+                raise StateError('ownership path escapes campaign')
+
+    def claim(self, store, operation, binding):
+        expected = dict(schema='agent-dev.orca-location/v1', binding=binding,
+                        state=str(store.path), operation=str(operation))
+        for path in (self.path, store.path, operation):
+            store._inside(path)
+            if path.is_symlink():
+                raise StateError('symlink dispatch artifact refused')
+        if self.path.exists():
+            if json.loads(self.path.read_text()) != expected:
+                raise StateError('ticket dispatch ownership differs')
+            return
+        # Old dispatches predate registration. Do not silently start from an
+        # empty replacement file when another location already has an attempt.
+        for path in self.root.rglob('*.json'):
+            if path == self.path:
+                continue
+            try:
+                value = json.loads(path.read_text())
+            except (ValueError, OSError):
+                raise StateError('unreadable legacy artifact requires reconciliation')
+            if not isinstance(value, dict):
+                continue
+            previous = value.get('binding', {})
+            if (isinstance(previous, dict) and previous.get('issue') == binding['issue']
+                    and (value.get('schema') == SCHEMA or value.get('action') == 'start')):
+                raise StateError('legacy dispatch location requires reconciliation')
+        atomic_json_write(self.path, expected)
