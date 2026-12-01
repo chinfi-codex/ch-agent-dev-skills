@@ -27,7 +27,7 @@ class OrcaIdentityTest(unittest.TestCase):
     def test_local_state_cannot_authorize_cleanup(self):
         with tempfile.TemporaryDirectory() as root:
             f=Path(root)/'dev/features/m/f/impl/issue-001'; f.mkdir(parents=True)
-            (f/'orca-state.json').write_text(json.dumps({'active':'d','session_activity':'inactive'}))
+            (f/'custom-state.json').write_text(json.dumps({'schema':'agent-dev.orca-dispatch/v1','active':'d','session_activity':'inactive'}))
             with mock.patch.object(h,'_read_state',return_value={}):
                 result=h.session_resource_state(root,{'kind':'issue','id':'issue-001','feature':'m/f'},[root])
             self.assertTrue(result['blockers'])
