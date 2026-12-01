@@ -121,3 +121,32 @@ print((root/'response').read_text())
         calls=len(self.log.read_text().splitlines())
         self.assertEqual(self.d.start(self.spec,retry=True)['error'],'retry_already_recorded')
         self.assertEqual(len(self.log.read_text().splitlines()),calls)
+
+    def test_changed_state_role_and_context_cannot_restart_unknown(self):
+        self.d.start(self.spec)
+        for change in ('path', 'role', 'context'):
+            other = od.Dispatcher.__new__(od.Dispatcher)
+            other.__dict__ = self.d.__dict__.copy()
+            other.binding = dict(self.d.binding)
+            if change == 'path':
+                other.store = od.StateStore(self.root/'other.json', self.root)
+                other.op = self.root/'other.operation.json'
+            elif change == 'role':
+                other.binding['role'] = 'review'
+            else:
+                other.binding['context_hash'] = 'b'*64
+            with self.subTest(change=change):
+                try:
+                    result = other.start(self.spec)
+                except ValueError:
+                    continue
+                self.assertFalse(result['ok'])
+        self.assertEqual(len(self.log.read_text().splitlines()), 1)
+
+    def test_operation_binding_corruption_blocks_observe(self):
+        self.d.start(self.spec)
+        operation = json.loads(self.d.op.read_text())
+        operation['binding']['issue'] = 'another'
+        self.d.op.write_text(json.dumps(operation))
+        with self.assertRaises(ValueError):
+            self.d.observe()
