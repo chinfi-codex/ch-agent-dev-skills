@@ -9,7 +9,7 @@ from pathlib import Path
 import dispatch_config
 import ticket_context
 from orca_cli import OrcaCLI
-from orca_dispatch_state import StateStore
+from orca_dispatch_state import StateStore, DispatchLocation
 from orca_workspace import validate_workspace
 from state_store import FileLock, atomic_json_write
 
@@ -33,17 +33,23 @@ class Dispatcher:
                             routes=self.routes)
         self.op = Path(state).resolve().with_suffix('.operation.json')
         self.store._inside(self.op)
-        self.lock = self.op.with_suffix('.lock')
+        self.location = DispatchLocation(self.root, self.context['issue_id'])
+        self.lock = self.location.lock
 
     def plan(self):
         return dict(ok=True, state='planned', routes=self.routes, binding=self.binding)
 
     def _operation(self):
-        return json.loads(self.op.read_text()) if self.op.exists() else {}
+        self.location.claim(self.store, self.op, self.binding)
+        value = json.loads(self.op.read_text()) if self.op.exists() else {}
+        if value and value.get('binding') != self.binding:
+            raise ValueError('operation binding differs')
+        return value
 
     def _call(self, args, data):
         # The intent survives timeout, crash, or unparseable output. It is not a
         # fabricated dispatch and cannot be retried by issuing another start.
+        self.location.mark_started()
         atomic_json_write(self.op, data)
         receipt = self.cli.call(args, self.worktree)
         data['receipt'] = receipt
@@ -53,8 +59,9 @@ class Dispatcher:
     def start(self, spec_file, run=None, task=None, retry=False):
         if not self.catalog_checked:
             return dict(ok=False, state='blocked', error='capability_catalog_required')
-        self.store.init(self.binding)
         with FileLock(self.lock):
+            self.location.claim(self.store, self.op, self.binding)
+            self.store.init(self.binding)
             previous = self._operation()
             if previous and not retry:
                 return dict(ok=False, state='unknown', error='operation_already_recorded', operation=previous)
@@ -169,6 +176,7 @@ class Dispatcher:
         if action not in {'stop', 'release'}:
             raise ValueError('unknown control')
         with FileLock(self.lock):
+            self._operation()
             doc = self.store.read(self.binding)
             active = doc['attempts'].get(doc['active'])
             if not active:
