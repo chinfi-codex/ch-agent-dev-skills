@@ -209,8 +209,12 @@ class DispatchLocation:
             if path.is_symlink():
                 raise StateError('symlink dispatch artifact refused')
         if self.path.exists():
-            if json.loads(self.path.read_text()) != expected:
+            registered = json.loads(self.path.read_text())
+            started = registered.pop('started', False)
+            if registered != expected:
                 raise StateError('ticket dispatch ownership differs')
+            if started and (not store.path.is_file() or not operation.is_file()):
+                raise StateError('registered dispatch artifact missing')
             return
         # Old dispatches predate registration. Do not silently start from an
         # empty replacement file when another location already has an attempt.
@@ -228,3 +232,8 @@ class DispatchLocation:
                     and (value.get('schema') == SCHEMA or value.get('action') == 'start')):
                 raise StateError('legacy dispatch location requires reconciliation')
         atomic_json_write(self.path, expected)
+
+    def mark_started(self):
+        value = json.loads(self.path.read_text())
+        value['started'] = True
+        atomic_json_write(self.path, value)

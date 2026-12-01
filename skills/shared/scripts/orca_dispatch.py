@@ -49,6 +49,7 @@ class Dispatcher:
     def _call(self, args, data):
         # The intent survives timeout, crash, or unparseable output. It is not a
         # fabricated dispatch and cannot be retried by issuing another start.
+        self.location.mark_started()
         atomic_json_write(self.op, data)
         receipt = self.cli.call(args, self.worktree)
         data['receipt'] = receipt
