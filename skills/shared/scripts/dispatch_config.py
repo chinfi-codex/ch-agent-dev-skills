@@ -90,15 +90,15 @@ def validate(config: dict, catalogs: dict | None = None, *, host: str | None = N
     if unknown:
         raise ConfigError(f"dispatch.hosts 含未知宿主: {', '.join(unknown)}")
 
-    if schema == 1 and "orca" in hosts:
-        raise ConfigError("Orca 需要 dispatch.schema-version=2")
-
     if host is not None:
         if host not in HOSTS:
             raise ConfigError(f"未知宿主: {host}")
         if host not in hosts:
             raise ConfigError(f"当前宿主 {host} 未配置；不得跨宿主套用模型")
         hosts = {host: hosts[host]}
+
+    if schema == 1 and "orca" in hosts:
+        raise ConfigError("Orca 需要 dispatch.schema-version=2")
 
     validated = {"schema-version": schema, "executor": "subagent", "parallel-max": parallel, "hosts": {}}
     for host, raw_host in hosts.items():
