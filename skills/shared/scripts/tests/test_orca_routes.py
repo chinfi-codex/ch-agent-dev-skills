@@ -87,7 +87,11 @@ class OrcaRoutesTest(unittest.TestCase):
     def test_public_agents_config_and_render_refusal(self):
         config = full_config()
         config['dispatch'] = fixture()['dispatch']
-        self.assertEqual(ac.validate_config(config)['dispatch'], config['dispatch'])
+        try:
+            validated = ac.validate_config(config)
+        except ac.ConfigError as exc:
+            self.fail(f'public configuration must accept Orca routes: {exc}')
+        self.assertEqual(validated['dispatch'], config['dispatch'])
         with self.assertRaisesRegex(dc.ConfigError, 'Orca'):
             dc.render(dc.validate(config), 'orca')
 
