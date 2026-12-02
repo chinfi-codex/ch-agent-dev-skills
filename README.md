@@ -21,3 +21,7 @@
 ## 仓库结构
 
 skills/ 下每个 skill 一个目录：SKILL.md.tmpl 是源码，SKILL.md 是生成物；shared/fragments/ 构建时内联，shared/templates/ 运行时读取。改后先用 `node --experimental-strip-types skills/scripts/gen-skill-docs.ts` 显式生成，再用 `--check` 只读核对。`bash ./sync.sh` 只在检查通过后平铺分发到 Claude Code / ZCode / Kimi Code / Codex / Antigravity / DeepSeek Harness（DSH），不会隐式重写生成物；同时为 CC / Codex / ZCode 安装按 docs/dev 阶段自动命名顶层 session 的 hooks（合并且保留已有配置）。
+
+### Orca 专用协调入口
+
+在 Orca 内显式使用 [orca skill](skills/orca/SKILL.md)，复用项目主线完成协调、派发、监督和收口。独立运行的其他 agent 禁用此 skill；不通过通用 sync 脚本分发。该入口不依赖已放弃的 Orca 自建运行层分支，且不绕过现有宿主身份和质量门禁。

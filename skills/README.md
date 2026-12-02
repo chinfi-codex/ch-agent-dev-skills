@@ -93,3 +93,5 @@ python3 -m unittest discover -s skills/shared/scripts/tests -v
 - 同一需求的后续文档必须沿用同一个 `feature-slug`
 - 同一 `feature-slug` 下允许有多个不同的 `feature-summary`
 - 读取上游文档优先沿当前 campaign 的显式引用；未绑定时仅在当前战役内发现并核对修订关系，不跨战役取最新
+
+- `orca/`: 仅在 Orca 协调会话内显式调用的项目监督、派发与收口 skill；不加入其他宿主的全局同步列表。
