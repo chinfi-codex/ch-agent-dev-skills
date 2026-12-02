@@ -103,3 +103,7 @@ allowed-tools:
 - server-enforced 未经在线能力证明不得落配置；协作 / 本地模式不得冒称服务端强制；`pr` 模式不得冒称有 CI 状态检查或服务端保护。配置中的 token-env 只能是环境变量名，token、CI verdict / proof 不得写入配置
 - `dispatch.hosts` 只写 Step 1 人逐宿主确认的 `supervisor-review` 与 `development.default / escalated` 具体 `model + effort`；禁止旧 `dispatch.model`、抽象档位、缺字段及跨宿主套用。模型变化后同人确认目录与配置，再用渲染器重生角色文件；不得手改角色文件形成第二真源
 - 配置写完后不进入任何后续 skill
+
+## Orca 宿主入口
+
+先明确宿主选择：原四宿主沿用实时目录及静态 render；显式选择 Orca 时读取 `../shared/references/orca-model-routing.example.md` 与 `../shared/references/orca-orchestration.md`，使用 schema 2 的 hosts.orca。初始化先用 dispatch_config.py validate / resolve 做纯配置和角色路由核对，通过 orca_cli.py probe 核对当前运行能力；这些步骤不要求票据 context、state 或票工作区。仅在后续 delivery.start 已产生真实冻结票据上下文后，才由主监督运行 orca_dispatch.py plan 检查执行计划；不对 Orca 调用静态 render。不得覆盖已有宿主设置或全局 profile，不自动激活示例。DeepSeek max 未证明时保留意图并报告 unavailable。

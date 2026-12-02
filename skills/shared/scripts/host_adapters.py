@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-HOSTS = ("claude-code", "codex", "zcode", "dsh")
+HOSTS = ("claude-code", "codex", "zcode", "dsh", "orca")
 ALIASES = {"claude": "claude-code", "claude-code": "claude-code",
            "deepseek": "dsh", "dsh": "dsh", "codex": "codex", "zcode": "zcode", "orca": "orca"}
 STATE_HOST = {"claude-code": "claude", "codex": "codex", "zcode": "zcode", "dsh": "deepseek"}
@@ -83,6 +83,10 @@ def probe_host(host, config=None, probes=None, context=None):
     host_cfg = _host_config(config, host)
     probes = probes or {}
     context = dict(context or {}, host=host, config=host_cfg)
+    if host == "orca":
+        return {"host": host, "capabilities": {key: "unknown" for key in CAPABILITIES},
+                "evidence": {"native": {"reason": "native_session_schema_unverified"}},
+                "model_config_present": bool(host_cfg.get("routes")), "ok": True}
     capabilities, evidence = {}, {}
     for capability in CAPABILITIES:
         declared = _declaration(host_cfg, capability)
@@ -192,6 +196,12 @@ def session_resource_state(repo, subject, worktrees=(), config=None, probes=None
     repo = Path(repo).resolve()
     sessions, blockers = [], []
     for host in HOSTS:
+        if host == "orca":
+            import orca_identity
+            observed = orca_identity.resource_state(repo, subject)
+            sessions.extend(observed["sessions"])
+            blockers.extend(observed["blockers"])
+            continue
         try:
             bindings = _read_state(host)
         except HostCapabilityError as exc:
@@ -217,9 +227,6 @@ def session_resource_state(repo, subject, worktrees=(), config=None, probes=None
                 blockers.append("会话活性未知，阻止删除 worktree：%s" % key)
             if host in ("codex", "dsh") and reachable != "available":
                 blockers.append("Codex/DSH 外部 worktree 不可达，保留唯一分支：%s" % key)
-    if "orca" in ((config or {}).get("dispatch", {}).get("hosts", {})):
-        import orca_review
-        blockers.extend(orca_review.resource_blockers(worktrees))
     return {"status": "blocked" if blockers else "available",
             "sessions": sessions, "blockers": list(dict.fromkeys(blockers))}
 
@@ -397,12 +404,11 @@ def read_native_review_session(host, reviewer, native_proof=None, config=None):
     """Read the real native session; host-probes/probe booleans are never consulted."""
     host = canonical_host(host)
     native_proof = native_proof or {}
-    if host == "orca":
-        import orca_review
-        return orca_review.read(reviewer, config)
     session_id = _session_id(reviewer)
     if not session_id:
         raise HostCapabilityError("reviewer 缺少 session ID")
+    if host == "orca":
+        raise HostCapabilityError("Orca native review binding unsupported: verified session schema unavailable")
     if host == "zcode":
         return _zcode_native_session(reviewer, session_id)
     if host == "codex":
@@ -516,9 +522,6 @@ def write_review_binding(host, reviewer, implementer, review, config=None):
     applies it; subsequent ``verify_review_session`` still requires real reads.
     """
     host = canonical_host(host)
-    if host == "orca":
-        import orca_review
-        return orca_review.write_binding(reviewer, implementer, _review_binding(review), config)
     if not isinstance(reviewer, dict) or not isinstance(implementer, dict) or not isinstance(review, dict):
         raise HostCapabilityError("reviewer/implementer/review 必须是对象")
     session_id = _session_id(reviewer)
@@ -532,6 +535,8 @@ def write_review_binding(host, reviewer, implementer, review, config=None):
     binding = _review_binding(review)
     _require_review_binding(binding)
     instruction = None
+    if host == "orca":
+        raise HostCapabilityError("Orca native review binding unsupported: verified session schema unavailable")
     if host == "zcode":
         channel = _write_zcode_binding(reviewer, binding, session_id)
     elif host == "codex":

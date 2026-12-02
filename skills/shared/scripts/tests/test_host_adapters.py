@@ -17,7 +17,7 @@ import session_title
 
 class HostAdapterTest(unittest.TestCase):
     def test_four_canonical_hosts_and_statuses(self):
-        self.assertEqual(hosts.HOSTS, ("claude-code", "codex", "zcode", "dsh"))
+        self.assertEqual(hosts.HOSTS, ("claude-code", "codex", "zcode", "dsh", "orca"))
         config = {"dispatch": {"hosts": {"codex": {
             "model": "configured-model",
             "capabilities": {"independent_session": True, "browser": False},
