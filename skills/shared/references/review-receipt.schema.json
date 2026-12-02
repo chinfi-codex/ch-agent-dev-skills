@@ -130,8 +130,6 @@
       "additionalProperties": false,
       "required": ["host", "agent", "session", "model", "effort", "role"],
       "properties": {
-        "route_id": {"type": "string", "minLength": 1},
-        "dispatch_id": {"type": "string", "minLength": 1},
         "host": {"type": "string", "minLength": 1},
         "agent": {"type": "string", "minLength": 1},
         "session": {"type": "string", "minLength": 1},

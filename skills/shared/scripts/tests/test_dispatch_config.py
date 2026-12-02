@@ -66,7 +66,7 @@ class DispatchConfigTest(unittest.TestCase):
             "zcode": "thoughtLevel",
             "dsh": "reasoningEffort",
         }
-        for host in self.dispatch["hosts"]:
+        for host in dc.HOSTS:
             with self.subTest(host=host):
                 supervisor = dc.resolve(self.dispatch, host, "supervisor")
                 review = dc.resolve(self.dispatch, host, "review")

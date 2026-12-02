@@ -189,7 +189,7 @@
       "additionalProperties": false,
       "required": ["schema-version", "executor", "parallel-max", "hosts"],
       "properties": {
-        "schema-version": {"enum": [1, 2]},
+        "schema-version": {"const": 1},
         "executor": {"const": "subagent"},
         "parallel-max": {"type": "integer", "minimum": 1},
         "hosts": {
@@ -200,7 +200,7 @@
             "claude-code": {"$ref": "#/definitions/host-routes"},
             "zcode": {"$ref": "#/definitions/host-routes"},
             "dsh": {"$ref": "#/definitions/host-routes"},
-            "orca": {"$ref": "#/definitions/orca-host-routes"}
+            "orca": {"type": "object"}
           }
         }
       }
@@ -289,49 +289,6 @@
       "properties": {
         "model": {"type": "string", "minLength": 1},
         "effort": {"enum": ["low", "medium", "high", "xhigh", "max", "ultra", "disabled", "enabled", "off"]}
-      }
-    },
-    "orca-host-routes": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["executor", "routes", "roles"],
-      "properties": {
-        "executor": {"const": "orchestration"},
-        "routes": {
-          "type": "object",
-          "additionalProperties": {"$ref": "#/definitions/orca-route"}
-        },
-        "roles": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["supervisor", "supervisor-review", "development", "development-escalated"],
-          "properties": {
-            "supervisor": {"$ref": "#/definitions/orca-role"},
-            "supervisor-review": {"$ref": "#/definitions/orca-role"},
-            "development": {"$ref": "#/definitions/orca-role"},
-            "development-escalated": {"$ref": "#/definitions/orca-role"}
-          }
-        }
-      }
-    },
-    "orca-route": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["agent-cli", "provider", "model", "effort"],
-      "properties": {
-        "agent-cli": {"type": "string", "minLength": 1},
-        "provider": {"type": "string", "minLength": 1},
-        "model": {"type": "string", "minLength": 1},
-        "effort": {"enum": ["low", "medium", "high", "xhigh", "max", "ultra", "disabled", "enabled", "off"]}
-      }
-    },
-    "orca-role": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["primary", "fallback"],
-      "properties": {
-        "primary": {"type": "string", "minLength": 1},
-        "fallback": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
       }
     },
     "codex-host-routes": {

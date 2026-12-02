@@ -79,7 +79,3 @@
 - **熔断即停**：额度达阈值、耗尽、持续限流、鉴权失败，或连续 2 次心跳无实质推进，立即停止派发与合并、写 circuit-break、撤销心跳，不安排自动 retry。
 - **心跳从紧**：优先主会话持续监督；只能定时唤醒时间隔不短于 2 小时且上一轮必须有实质进展，续跑另起新会话，不反复唤醒同一长会话。
 - **离场前提醒**：电脑不休眠、宿主权限不等人点确认、模型额度与本次预算 / 停止阈值。合 main、Prod、push 永远不因 unattended.md 获得授权。
-
-### Orca 执行分支
-
-按 `../references/orca-orchestration.md` 通过公共调度入口附着 delivery 工作区。Orca 消息唤醒后 observe 当前 dispatch，next 仅规划已证实退出后的可用性 fallback；start --retry 消费一次计划。未知启动/停止结果保留 operation 与状态，不重复派发。worker_done 不解锁项目质量依赖，仍核真实票级证据后 delivery.merge；模型切换不消除独立评审、候选绑定或人工交付门。原宿主监督循环保持原语义。

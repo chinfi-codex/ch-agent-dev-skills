@@ -192,7 +192,3 @@ retention:
 2. `verify_issue.py` 产生测试证据，`review_receipt.py` 绑定独立评审，`process_check.py` 只读聚合，`delivery.py` 唯一执行合并，`close-and-clean` 唯一清理。
 3. `server-enforced` 任一能力未知即停止；`cooperative-ci` 必须明确报告“无服务端强制”；`local-human` 必须有 `merge-main` 人工确认，push / Prod 另行授权。
 4. 修改本文件后必须重新生成 ticket context、宿主原生角色并刷新验证；在途票不能沿用旧配置下的通过结论。
-
-## Orca 可选宿主
-
-默认 dispatch.schema-version: 1 与四宿主设置保持。显式选择 Orca 时参考 `../references/orca-model-routing.example.md`，采用 schema 2 的 hosts.orca 路由；保留已有宿主条目，不自动迁移。能力表在配置 schema 外，不能把声明当证明。

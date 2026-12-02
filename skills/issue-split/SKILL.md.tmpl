@@ -177,7 +177,3 @@ python3 ../shared/scripts/ticket_context.py check-plan --issue <当前组任一�
 - 票一旦 confirmed，标题 / DoD / declared-scope / 方案切片不得由本 skill 或实现方单方面修改；变更须重新生成切片、重新过门②并生成新 ticket context。实现期任何 changed path 越界都直接 FAIL，超过 `ticket-max-files` / `ticket-max-loc` 必须退回再拆，不得以登记漂移或补跑测试代替
 - 分工：派发、监督与合并在主会话，实现与评审各自在独立的新开对话；主会话不代写实现、不代评
 - 用词遵循 GLOSSARY 标准术语
-
-## Orca 宿主入口
-
-显式选择 host=orca 后，主监督按 `../shared/references/orca-orchestration.md` 使用 orca_dispatch.py plan/start/observe/stop/next/release 派发；消息唤醒后处理当前 dispatch，不后台轮询。配置、工作区、身份或能力未知时保留阻碍；fallback 只处理已确认退出后的可用性失败。原宿主仍走原生独立会话，worker_done不直接推进项目质量依赖。

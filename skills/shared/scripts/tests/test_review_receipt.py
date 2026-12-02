@@ -694,40 +694,5 @@ class FeatureReviewReceiptTest(unittest.TestCase):
         self.assertEqual(receipt["reviewer"]["session"], "review-session")
 
 
-class OrcaIdentityRouteTest(unittest.TestCase):
-    def test_orca_requires_native_proof_even_for_primary(self):
-        from test_orca_routes import fixture
-        import dispatch_config
-        dispatch = dispatch_config.validate(fixture())
-        identity = dict(host='orca', agent='supervisor-review', session='s',
-                        model='fixture-neon', effort='high', role='review',
-                        route_id='super', dispatch_id='d')
-        errors = rr._validate_identity(identity, 'review', dispatch, 'reviewer')
-        self.assertTrue(any('native' in e.lower() for e in errors), errors)
-
-    def test_orca_fallback_matches_route_and_native_dispatch(self):
-        from test_orca_routes import fixture
-        import dispatch_config
-        dispatch = dispatch_config.validate(fixture())
-        identity = dict(host='orca', agent='supervisor-review', session='s',
-                        model='fixture-astra', effort='high', role='review',
-                        route_id='review-backup', dispatch_id='d')
-        record = dict(identity, provider="openai", **{"agent-cli": "codex"})
-        with mock.patch('host_adapters.read_native_review_session', return_value=record):
-            self.assertEqual(rr._validate_identity(identity, 'review', dispatch, 'reviewer'), [])
-            record['dispatch_id'] = 'foreign'
-            self.assertTrue(rr._validate_identity(identity, 'review', dispatch, 'reviewer'))
-        identity['model'] = 'unallowed'
-        self.assertTrue(rr._validate_identity(identity, 'review', dispatch, 'reviewer'))
-
-    def test_route_metadata_allowed_by_both_identity_schemas(self):
-        import json_schema
-        for name in ('review-receipt.schema.json', 'feature-review-receipt.schema.json'):
-            schema = json.loads((SCRIPTS.parent / 'references' / name).read_text())
-            identity = dict(host='orca', agent='supervisor-review', session='s',
-                            model='fixture-neon', effort='high', role='review',
-                            route_id='super', dispatch_id='d')
-            self.assertEqual(json_schema.validate(schema['definitions']['identity'], identity), [])
-
 if __name__ == "__main__":
     unittest.main()
