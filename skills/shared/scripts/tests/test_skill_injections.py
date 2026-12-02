@@ -73,9 +73,11 @@ class SkillInjectionTest(unittest.TestCase):
         self.assertIn('ARCH_CHECK: "arch-check.md"', generator)
         self.assertTrue((SKILLS / "shared" / "fragments" / "arch-check.md").is_file())
         self.assertFalse((SKILLS / "shared" / "fragments" / "architecture-graph.md").exists())
-        for name in ("pd-plan", "tech-spec", "issue-split", "implement", "review", "ai-review"):
+        for name in ("tech-spec", "issue-split", "implement", "review", "ai-review"):
             template = (SKILLS / name / "SKILL.md.tmpl").read_text(encoding="utf-8")
             self.assertIn("{{ARCH_CHECK}}", template, name)
+        pd_plan = (SKILLS / "pd-plan" / "SKILL.md.tmpl").read_text(encoding="utf-8")
+        self.assertNotIn("{{ARCH_CHECK}}", pd_plan)
         self.assertNotIn("{{ARCHITECTURE_GRAPH}}", generator)
 
     def test_experience_library_is_rule_only_and_consumed(self):

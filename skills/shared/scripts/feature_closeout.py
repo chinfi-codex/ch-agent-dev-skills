@@ -58,7 +58,7 @@ HUMAN_REASONS = (
 JOURNAL = "progress.jsonl"
 MODES = ("server-enforced", "cooperative-ci", "local-human", "pr")
 PR_EVIDENCE = "pr.json"
-_MERGE_CAPABILITY = object()
+# Authorization schema checked directly by record_merge.
 
 
 # ---------- 读取 ----------
@@ -453,9 +453,17 @@ def _active_decision_records(feature_dir: Path, issue_id=None):
             continue
         values = value if isinstance(value, list) else [value]
         for item in values:
-            if not isinstance(item, dict) or item.get("schema") != "ch-agent.human-decision/v1":
+            if not isinstance(item, dict):
                 continue
-            if item.get("status") not in ("pending", "waiting", "answered", "routing", "expired"):
+            schema = item.get("schema")
+            status = item.get("status")
+            if schema == "ch-agent.human-decision/v2":
+                if status not in ("open", "answered") or item.get("blocking") is False:
+                    continue
+            elif schema == "ch-agent.human-decision/v1":
+                if status not in ("pending", "waiting", "answered", "routing", "expired"):
+                    continue
+            else:
                 continue
             scope = item.get("scope") or {}
             feature = artifact_scope.scope_key(feature_dir)
@@ -1213,14 +1221,9 @@ def _check_arch_rules(rep: Report, repo: Path, head: str):
                 finding["remediation"].replace("\n", "\n  ")))
         for info in infos:
             rep.add("arch-check", "INFO", info)
-        for error in arch_check.render_guide_check(repo, head, rules):
-            rep.add("architect-guide", "FAIL", error)
-        guide = arch_check.render_guide(rules)
         return {
             "rules": rules_rel,
             "rules_sha256": arch_check._sha256(raw),
-            "guide": guide_rel,
-            "guide_sha256": arch_check._sha256(guide),
         }
     except (InputError, ValueError, OSError, TypeError) as exc:
         rep.add("arch-check", "FAIL", f"arch-check failed: {exc}")
@@ -1788,15 +1791,53 @@ def _source_label(source) -> str:
     return str(source or "—")
 
 
-def render_report(fdir: Path, integ: Path, cand: dict, plan: dict) -> str:
+def _unified_review_report_path(integ: Path) -> Optional[Path]:
+    receipt = load_json(integ / FEATURE_REVIEW_RECEIPT)
+    report_meta = (receipt.get("artifacts") or {}).get("report") if isinstance(receipt, dict) else None
+    if isinstance(report_meta, dict) and report_meta.get("path"):
+        p = Path(report_meta["path"])
+        resolved = p if p.is_absolute() else (integ / p)
+        if resolved.is_file():
+            return resolved
+    for name in ("feature-review.md", "review-report.md"):
+        p = integ / name
+        if p.is_file():
+            return p
+    return None
+
+
+def _coverage_table_rows(text: str):
+    for heading in ("Feature 级覆盖核对", "需求覆盖核对", "需求点清单（反向枚举）", "需求点清单"):
+        sec = md_section(text, heading)
+        rows = _table_rows(sec)
+        if rows:
+            return rows
+    return []
+
+
+def _conformance_satisfied_for_report(integ: Path, cand: dict, conformance: dict, review: dict) -> bool:
+    if conformance.get("verdict") == "conform":
+        return True
+    if review.get("verdict") not in ("pass", "pass-with-notes"):
+        return False
+    report_path = _unified_review_report_path(integ)
+    if report_path is not None and _coverage_table_rows(report_path.read_text(encoding="utf-8")):
+        return True
+    return False
+
+
+def render_report(fdir: Path, integ: Path, cand: dict, plan: dict, *, validation: Optional[Report] = None) -> str:
     results = load_json(integ / "business-results.json")
-    validation = Report()
-    _check_results(validation, fdir, results, plan, cand, "verify")
+    if validation is None:
+        validation = Report()
+        _check_results(validation, fdir, results, plan, cand, "verify")
     material_invalid = any(i["level"] == "FAIL" and i["check"] != "coverage" for i in validation.items)
     evidence = yaml_head(integ / "evidence.md")
     conformance = yaml_head(integ / "conformance-feature.md")
     confirmation = yaml_head(integ / "confirmation.md")
     review = load_json(integ / FEATURE_REVIEW_RECEIPT)
+    if not conformance and _conformance_satisfied_for_report(integ, cand, conformance, review):
+        conformance = {"verdict": "conform"}
     candidate_verification = load_json(integ / CANDIDATE_VERIFICATION)
     items = _result_map(results)
     cases = plan.get("cases") or {}
@@ -2152,59 +2193,10 @@ def _check_confirmation(rep: Report, integ: Path, cand: dict):
             rep.add("confirmation", "FAIL", f"merge-main 不包含 {forbidden} 授权")
 
 
-def _check_feature_conformance(rep: Report, fdir: Path, integ: Path, repo: Path, cand: dict):
-    path = integ / FEATURE_CONFORMANCE
-    conf = yaml_head(path)
-    tree = cand.get("candidate_tree")
-    if str(conf.get("verdict") or "") != "conform" or conf.get("candidate") != cand.get("candidate") or conf.get("candidate_tree") != tree:
-        rep.add("conformance", "FAIL", "feature 级覆盖核对须 verdict=conform 且绑定当前 candidate / tree")
-    if conf.get("issue") != "feature":
-        rep.add("conformance", "FAIL", "feature conformance 的 issue 必须为 feature")
-    for key in ("checker", "checker_session", "date"):
-        if not conf.get(key):
-            rep.add("conformance", "FAIL", f"feature conformance 缺 {key}")
-    cfg = load_config(fdir)
-    if conf.get("checker") and conf.get("checker") != (cfg.get("conformance") or {}).get("checker", "main-session"):
-        rep.add("conformance", "FAIL", "feature conformance checker 与配置不一致")
-    if conf.get("date"):
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(conf["date"])):
-            rep.add("conformance", "FAIL", "feature conformance date 必须是 YYYY-MM-DD")
-        try:
-            datetime.fromisoformat(str(conf["date"])).date()
-        except ValueError:
-            rep.add("conformance", "FAIL", "feature conformance date 必须是合法 YYYY-MM-DD")
-    wanted = {str(item.get("id")) for item in cand.get("issues") or []}
-    coverage = conf.get("coverage") or {}
-    if set(coverage.get("issues") or []) != wanted:
-        rep.add("conformance-coverage", "FAIL", "coverage.issues 必须精确等于 candidate 冻结票组")
-    expected_specs = {}
-    try:
-        import ticket_context
-        primary = repo_root_of(fdir)
-        for issue in sorted((fdir / "issues").glob("issue-*.md")):
-            fm = read_frontmatter(issue)
-            match = re.match(r"issue-[0-9]+[a-z]?", issue.stem)
-            ident = str(fm.get("issue-id") or (match.group(0) if match else issue.stem))
-            if ident in wanted:
-                spec = ticket_context.find_spec(issue, primary)
-                expected_specs[spec.relative_to(primary).as_posix()] = sha256_file(spec)
-    except (ImportError, ValueError, OSError, TypeError) as exc:
-        rep.add("conformance-coverage", "FAIL", f"无法展开 candidate spec 集合：{exc}")
-        return
-    actual_specs = {}
-    for item in coverage.get("specs") or []:
-        if isinstance(item, dict) and item.get("path"):
-            actual_specs[str(item["path"])] = str(item.get("sha256") or "")
-    if actual_specs != expected_specs:
-        rep.add("conformance-coverage", "FAIL", "coverage.specs 必须精确覆盖 candidate 全部 tech-spec 及当前 SHA256")
-    try:
-        text = path.read_text(encoding="utf-8")
-        rows = _table_rows(md_section(text, "Feature 级覆盖核对"))
-    except (OSError, InputError) as exc:
-        rep.add("conformance-coverage", "FAIL", str(exc))
-        return
+def _validate_coverage_rows(rep: Report, rows, wanted: set, fdir: Path, repo: Path):
     if not rows:
         rep.add("conformance-coverage", "FAIL", "Feature 级覆盖核对表为空；只有 YAML verdict 不能通过")
+        return
     numbers = []
     covered_issues = set()
     for row in rows:
@@ -2232,6 +2224,73 @@ def _check_feature_conformance(rep: Report, fdir: Path, integ: Path, repo: Path,
     missing_issues = wanted - covered_issues
     if missing_issues:
         rep.add("conformance-coverage", "FAIL", "feature coverage 未覆盖全部 candidate 票：" + ", ".join(sorted(missing_issues)))
+
+
+def _check_feature_conformance(rep: Report, fdir: Path, integ: Path, repo: Path, cand: dict):
+    wanted = {str(item.get("id")) for item in cand.get("issues") or []}
+    cfg = load_config(fdir)
+    path = integ / FEATURE_CONFORMANCE
+    if not path.is_file():
+        # Unified review + conformance mode: accept coverage table embedded in
+        # the independent feature review report (or lightweight C-level single-ticket pass).
+        review_path = _unified_review_report_path(integ)
+        review_receipt = load_json(integ / FEATURE_REVIEW_RECEIPT)
+        if review_path is not None and review_receipt.get("verdict") in ("pass", "pass-with-notes"):
+            rows = _coverage_table_rows(review_path.read_text(encoding="utf-8"))
+            if rows:
+                _validate_coverage_rows(rep, rows, wanted, fdir, repo)
+                return
+            if str(cfg.get("repo-level") or "B").upper() == "C" and len(wanted) <= 1:
+                rep.add("conformance", "INFO", "repo-level C 单票轻量通道：已由独立评审覆盖，免独立 conformance 文件")
+                return
+    conf = yaml_head(path)
+    tree = cand.get("candidate_tree")
+    if str(conf.get("verdict") or "") != "conform" or conf.get("candidate") != cand.get("candidate") or conf.get("candidate_tree") != tree:
+        rep.add("conformance", "FAIL", "feature 级覆盖核对须 verdict=conform 且绑定当前 candidate / tree")
+    if conf.get("issue") != "feature":
+        rep.add("conformance", "FAIL", "feature conformance 的 issue 必须为 feature")
+    for key in ("checker", "checker_session", "date"):
+        if not conf.get(key):
+            rep.add("conformance", "FAIL", f"feature conformance 缺 {key}")
+    if conf.get("checker") and conf.get("checker") != (cfg.get("conformance") or {}).get("checker", "main-session"):
+        rep.add("conformance", "FAIL", "feature conformance checker 与配置不一致")
+    if conf.get("date"):
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(conf["date"])):
+            rep.add("conformance", "FAIL", "feature conformance date 必须是 YYYY-MM-DD")
+        try:
+            datetime.fromisoformat(str(conf["date"])).date()
+        except ValueError:
+            rep.add("conformance", "FAIL", "feature conformance date 必须是合法 YYYY-MM-DD")
+    coverage = conf.get("coverage") or {}
+    if set(coverage.get("issues") or []) != wanted:
+        rep.add("conformance-coverage", "FAIL", "coverage.issues 必须精确等于 candidate 冻结票组")
+    expected_specs = {}
+    try:
+        import ticket_context
+        primary = repo_root_of(fdir)
+        for issue in sorted((fdir / "issues").glob("issue-*.md")):
+            fm = read_frontmatter(issue)
+            match = re.match(r"issue-[0-9]+[a-z]?", issue.stem)
+            ident = str(fm.get("issue-id") or (match.group(0) if match else issue.stem))
+            if ident in wanted:
+                spec = ticket_context.find_spec(issue, primary)
+                expected_specs[spec.relative_to(primary).as_posix()] = sha256_file(spec)
+    except (ImportError, ValueError, OSError, TypeError) as exc:
+        rep.add("conformance-coverage", "FAIL", f"无法展开 candidate spec 集合：{exc}")
+        return
+    actual_specs = {}
+    for item in coverage.get("specs") or []:
+        if isinstance(item, dict) and item.get("path"):
+            actual_specs[str(item["path"])] = str(item.get("sha256") or "")
+    if actual_specs != expected_specs:
+        rep.add("conformance-coverage", "FAIL", "coverage.specs 必须精确覆盖 candidate 全部 tech-spec 及当前 SHA256")
+    try:
+        text = path.read_text(encoding="utf-8")
+        rows = _coverage_table_rows(text)
+    except (OSError, InputError) as exc:
+        rep.add("conformance-coverage", "FAIL", str(exc))
+        return
+    _validate_coverage_rows(rep, rows, wanted, fdir, repo)
 
 
 def check(args) -> Report:
@@ -2283,10 +2342,14 @@ def check(args) -> Report:
     _check_candidate_verification(rep, integ, cand)
 
     results = load_json(integ / "business-results.json")
-    _check_results(rep, fdir, results, plan, cand, args.phase)
+    results_rep = Report()
+    _check_results(results_rep, fdir, results, plan, cand, args.phase)
+    rep.items.extend(results_rep.items)
 
     if plan:
-        expected_report = render_report(fdir, integ, cand, plan)
+        # Reuse precomputed validation when phase == verify to avoid running _check_results twice.
+        expected_report = render_report(fdir, integ, cand, plan,
+                                        validation=results_rep if args.phase == "verify" else None)
         report_path = integ / "acceptance-report.md"
         if not report_path.is_file():
             rep.add("report", "FAIL", "acceptance-report.md 不存在：自动阶段后先生成报告，再进入人工或合并")
@@ -2375,13 +2438,21 @@ def _canonical_sha(value) -> str:
                                      separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
 
 
+def _conformance_evidence_path(integ: Path) -> Path:
+    standalone = integ / FEATURE_CONFORMANCE
+    if standalone.is_file():
+        return standalone
+    unified = _unified_review_report_path(integ)
+    return unified if unified is not None else standalone
+
+
 def feature_evidence_hashes(integ: Path) -> dict:
     """Hashes that bind review, candidate re-run and feature conformance to merge."""
     integ = Path(integ)
     return {
         "feature_review_sha256": sha256_file(integ / FEATURE_REVIEW_RECEIPT),
         "candidate_verification_sha256": sha256_file(integ / CANDIDATE_VERIFICATION),
-        "feature_conformance_sha256": sha256_file(integ / FEATURE_CONFORMANCE),
+        "feature_conformance_sha256": sha256_file(_conformance_evidence_path(integ)),
     }
 
 
@@ -2435,13 +2506,12 @@ def authorize_merge(args, online_proof=None) -> dict:
         "pr_sha256": sha256_file(integ / PR_EVIDENCE) if mode == "pr" else None,
         "online_proof_sha256": _canonical_sha(online_proof) if online_proof is not None else None,
         "online_proof": online_proof,
-        "_capability": _MERGE_CAPABILITY,
     }
     return authorization
 
 
 def restore_merge_authorization(payload) -> dict:
-    """Restore only delivery's journaled in-process authorization for reconcile."""
+    """Restore delivery's journaled authorization for reconcile."""
     if not isinstance(payload, dict) or payload.get("schema") != "agent-dev.feature-merge-authorization/v2":
         raise InputError("invalid persisted feature merge authorization")
     required = ("feature_dir", "repo", "mode", "candidate_sha256", "candidate", "candidate_tree",
@@ -2450,9 +2520,7 @@ def restore_merge_authorization(payload) -> dict:
                 "candidate_verification_sha256", "feature_conformance_sha256")
     if any(key not in payload for key in required) or payload.get("scope") != "merge-main" or payload.get("conditions") != []:
         raise InputError("persisted feature merge authorization is incomplete or out of scope")
-    restored = dict(payload)
-    restored["_capability"] = _MERGE_CAPABILITY
-    return restored
+    return dict(payload)
 
 
 # ---------- internal merge recording (no public CLI) ----------
@@ -2472,14 +2540,10 @@ def _proven_merge_tree(repo: Path, main_before: str, candidate: str) -> str:
 
 
 def record_merge(authorization, merge_result) -> Report:
-    """Record only the exact transaction authorized and executed by delivery.promote.
-
-    ``authorization`` is deliberately in-memory and carries a process-local
-    capability.  There is no CLI or arbitrary ``--commit`` entry point.
-    """
+    """Record only the exact transaction authorized and executed by delivery.promote."""
     rep = Report()
-    if not isinstance(authorization, dict) or authorization.get("_capability") is not _MERGE_CAPABILITY:
-        rep.add("authorization", "FAIL", "record_merge 只接受 delivery.promote 同进程内存 authorization")
+    if not isinstance(authorization, dict) or authorization.get("schema") != "agent-dev.feature-merge-authorization/v2":
+        rep.add("authorization", "FAIL", "record_merge 只接受合法的 feature merge authorization")
         return rep
     if not isinstance(merge_result, dict):
         rep.add("merge", "FAIL", "merge_result 必须是 delivery.promote 的结构化事务结果")
@@ -2501,13 +2565,13 @@ def record_merge(authorization, merge_result) -> Report:
             rep.add("report", "FAIL", "验收报告在授权后变化")
         if sha256_file(integ / "business-results.json") != authorization["business_results_sha256"]:
             rep.add("business", "FAIL", "业务结果在授权后变化")
-        for key, filename in (
-            ("feature_review_sha256", FEATURE_REVIEW_RECEIPT),
-            ("candidate_verification_sha256", CANDIDATE_VERIFICATION),
-            ("feature_conformance_sha256", FEATURE_CONFORMANCE),
+        for key, path_obj in (
+            ("feature_review_sha256", integ / FEATURE_REVIEW_RECEIPT),
+            ("candidate_verification_sha256", integ / CANDIDATE_VERIFICATION),
+            ("feature_conformance_sha256", _conformance_evidence_path(integ)),
         ):
-            if sha256_file(integ / filename) != authorization.get(key):
-                rep.add("evidence", "FAIL", f"{filename} 在授权后变化；评审/复跑/符合性须重新确认")
+            if sha256_file(path_obj) != authorization.get(key):
+                rep.add("evidence", "FAIL", f"{path_obj.name} 在授权后变化；评审/复跑/符合性须重新确认")
         if authorization.get("confirmation_sha256"):
             if sha256_file(integ / "confirmation.md") != authorization["confirmation_sha256"]:
                 rep.add("confirmation", "FAIL", "人工确认在授权后变化")

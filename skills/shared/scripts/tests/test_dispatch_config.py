@@ -108,8 +108,8 @@ class DispatchConfigTest(unittest.TestCase):
         with self.assertRaisesRegex(dc.ConfigError, "具体模型 ID"):
             dc.validate(bad)
         bad = fixture()
-        bad["dispatch"]["hosts"]["claude-code"]["supervisor-review"]["model"] = "deepseek/deepseek-flash"
-        with self.assertRaisesRegex(dc.ConfigError, "provider 前缀"):
+        bad["dispatch"]["hosts"]["claude-code"]["supervisor-review"]["model"] = "deepseek/deepseek-flash/extra"
+        with self.assertRaisesRegex(dc.ConfigError, "<namespace>/<route>"):
             dc.validate(bad)
         bad = fixture()
         bad["dispatch"]["hosts"]["codex"]["supervisor-review"]["model"] = "group/never-stuck/extra"
@@ -127,6 +127,17 @@ class DispatchConfigTest(unittest.TestCase):
         bare = deepcopy(candidate)
         bare["dispatch"]["hosts"]["codex"]["supervisor-review"]["model"] = "gpt-6.2-sol"
         self.assertEqual(dc.validate(bare)["hosts"]["codex"]["supervisor-review"]["model"], "gpt-6.2-sol")
+
+    def test_claude_code_accepts_provider_qualified_model_route(self):
+        candidate = fixture()
+        candidate["dispatch"]["hosts"]["claude-code"]["supervisor-review"]["model"] = "grok/grok-4.7@500k"
+        validated = dc.validate(candidate)
+        route = validated["hosts"]["claude-code"]["supervisor-review"]
+        self.assertEqual(route["model"], "grok/grok-4.7@500k")
+        self.assertEqual(dc.resolve(validated, "claude-code", "supervisor")["native"], {
+            "model": "grok/grok-4.7@500k",
+            "effortLevel": "medium",
+        })
 
     def test_zcode_accepts_namespaced_model_route(self):
         candidate = fixture()

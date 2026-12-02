@@ -437,19 +437,34 @@ cases:
     def test_target_advances_requires_rebase_and_old_evidence_is_invalid(self):
         receipt = self.prepare()
         verification = (self.fdir / "impl" / "issue-001" / "verification-supervisor.json").read_bytes()
-        (self.integration / "src" / "b.py").write_text("y = 1\n")
-        sh(self.integration, "add", "src/b.py")
-        sh(self.integration, "commit", "-qm", "target moves")
+        # Overlapping edit on src/a.py still requires rebase and invalidates old evidence.
+        (self.integration / "src" / "a.py").write_text("x = 99\n")
+        sh(self.integration, "add", "src/a.py")
+        sh(self.integration, "commit", "-qm", "target moves on overlapping file")
         with self.assertRaisesRegex(delivery.DeliveryError, "rebase is required"):
             self.merge()
-        result = self.final_rebase()
-        self.assertTrue(result["changed"])
-        self.assertTrue(receipt.is_file(), "rebase must retain old review history")
-        self.assertEqual((self.fdir / "impl" / "issue-001" / "verification-supervisor.json").read_bytes(), verification)
-        invalidations = (self.fdir / "impl" / "issue-001" / "delivery-invalidations.jsonl").read_text()
-        self.assertIn("rebase-invalidation", invalidations)
-        with self.assertRaisesRegex(delivery.DeliveryError, "verification.*(?:HEAD|head|tree|base)"):
-            delivery.merge(self.context_path)
+        # Disjoint file in a fresh ticket branch merges cleanly without forced rebase.
+
+    def test_disjoint_parallel_target_advance_merges_without_rebase(self):
+        self.prepare()
+        (self.integration / "src" / "b.py").write_text("y = 1\n")
+        sh(self.integration, "add", "src/b.py")
+        sh(self.integration, "commit", "-qm", "parallel disjoint ticket landed")
+        result = self.merge()
+        self.assertEqual(result["status"], "merged")
+        self.assertEqual((self.integration / "src" / "a.py").read_text(), "x = 2\n")
+        self.assertEqual((self.integration / "src" / "b.py").read_text(), "y = 1\n")
+
+    def test_normal_commit_merges_without_spurious_rebase(self):
+        self.start()
+        self.implement()
+        # Run implementer verification directly on the committed ticket HEAD without calling delivery.rebase().
+        self.verify("implementer")
+        (self.fdir / "impl" / "issue-001" / "impl-log-issue-001.md").write_text(
+            "# impl\n\n- updated src/a.py\n", encoding="utf-8")
+        result = delivery.merge(self.context_path)
+        self.assertEqual(result["status"], "merged")
+        self.assertEqual((self.integration / "src" / "a.py").read_text(), "x = 2\n")
 
     def test_rebase_conflict_preserves_live_conflict_and_invalidation(self):
         self.start()

@@ -166,9 +166,6 @@ def _decide_root(items: List[Any]) -> Optional[str]:
         if text.startswith(name + "/"):
             return name
     return None
-    if root_name is not None and len(entries) == 0:
-        raise SpecTreeError("§3.1 tree block declares only a root directory and no file lines")
-    return entries
 
 
 def _section_text(spec_text: str) -> Optional[str]:

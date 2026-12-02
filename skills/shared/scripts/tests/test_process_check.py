@@ -103,37 +103,10 @@ class ProcessCheckV2Test(unittest.TestCase):
         self.human.active_for_issue = lambda repo, feature, issue: []
         sys.modules["human_decision"] = self.human
         self.run_verify("implementer")
-        code, out = self.check("review")
+        code, out = self.check("ticket")
         self.assertEqual(code, 0, out)
-        self.run_verify("supervisor")
-        self.report = self.impl / "review-report.md"
-        self.report.write_text("# Review\n\npass\n", encoding="utf-8")
-        self.preview = self.impl / "coverage-preview.json"
-        self.reviewer = {
-            "host": "zcode", "agent": "supervisor-review", "session": "review-session",
-            "model": "provider/supervisor", "effort": "high", "role": "review",
-        }
-        self.proof = self.impl / "host-proof.json"
-        self.proof.write_text(json.dumps({"verified": True, "attested_by": "host",
-                                          "identity": self.reviewer}), encoding="utf-8")
-        self.host_probes = self.impl / rr.HOST_PROBES_NAME
-        command = [sys.executable, str(SCRIPTS / "tests" / "fake_host_server.py")]
-        self.native_env = mock.patch.dict(os.environ, {
-            "FAKE_HOST": "zcode", "FAKE_HOST_LOG": str(self.impl / "native-host.jsonl"),
-            "FAKE_HOST_STATE": str(self.impl / "native-state.json"),
-            "FAKE_ROLE": "supervisor-review",
-            "SESSION_TITLE_ZCODE_COMMAND": shlex.join(command),
-        })
-        self.native_env.start()
-        self.assertNotIn("FAKE_REVIEW", os.environ)
-        self.receipt_path = self.impl / "review-receipt.json"
-        errors = self.make_receipt()
-        self.assertEqual(errors, [])
-        self.conformance = self.impl / "conformance-issue-001.md"
-        self.write_conformance()
 
     def tearDown(self):
-        self.native_env.stop()
         if self.old_human is None:
             sys.modules.pop("human_decision", None)
         else:
@@ -220,42 +193,44 @@ class ProcessCheckV2Test(unittest.TestCase):
             return value
         return mock.patch.object(ac, "load", new=load)
 
-    def test_review_merge_close_happy_path_and_exact_metadata(self):
-        for phase in ("review", "merge", "close"):
-            with self.subTest(phase=phase):
-                code, out = self.check(phase)
-                self.assertEqual(code, 0, out)
-        result = json.loads((self.impl / "process-check-close.json").read_text())
+    def test_ticket_phase_happy_path_and_exact_metadata(self):
+        code, out = self.check("ticket")
+        self.assertEqual(code, 0, out)
+        result = json.loads((self.impl / "process-check-ticket.json").read_text())
+        self.assertTrue(result["pass"])
         self.assertEqual(result["head"], self.head)
         self.assertEqual(result["tree"], self.tree)
         self.assertEqual(result["production-files"], 1)
         self.assertEqual(result["production-loc"], 1)
+        self.assertTrue(result["verification-sha256"])
         self.assertFalse(result["integration-ticket"])
 
     def test_status_dispatch_and_verify_fail_phases_keep_context_valid_without_mocks(self):
         original = self.issue.read_text(encoding="utf-8")
         digest = self.context["gate2_context_digest"]
-        for index, phase in enumerate(("confirmed", "start", "in-progress", "in-review",
-                                       "mr-submitted", "merged", "done")):
+        for index, phase in enumerate(("confirmed", "start", "in-progress", "merged", "done")):
             with self.subTest(phase=phase):
                 text = original.replace("status: in-progress", "status: " + phase)
                 text = text.replace("created: 2026-11-14",
-                                    "verify-fails: %d\ndispatch: {host: zcode, model: provider/dev, attempts: %d}\ncreated: 2026-11-14" % (index, index + 1))
+                                    "verify-fails: %d\ndispatch: {host: codex, model: provider/dev, attempts: %d}\ncreated: 2026-11-14" % (index, index + 1))
                 self.issue.write_text(text, encoding="utf-8")
-                code, out = self.check("review")
+                code, out = self.check("ticket")
                 self.assertEqual(code, 0, out)
                 self.assertEqual(tc.load_context(self.context_path)["gate2_context_digest"], digest)
                 self.assertEqual(tc.issue_content_hash(self.issue), self.context["hashes"]["issue"])
 
-    def test_removed_v1_cli_overrides_and_promote_are_rejected(self):
+    def test_removed_legacy_phases_and_v1_cli_overrides_are_rejected(self):
         common = [sys.executable, "-I", str(SCRIPT), "--issue", str(self.issue),
                   "--repo", str(self.root)]
         invocations = [
             common + ["--phase", "promote"],
-            common + ["--phase", "review", "--base", self.context["base"]],
-            common + ["--phase", "review", "--head", "HEAD"],
-            common + ["--phase", "review", "--evidence", "evidence.md"],
-            common + ["--phase", "review", "--impl-log", "impl.md"],
+            common + ["--phase", "review"],
+            common + ["--phase", "merge"],
+            common + ["--phase", "close"],
+            common + ["--phase", "ticket", "--base", self.context["base"]],
+            common + ["--phase", "ticket", "--head", "HEAD"],
+            common + ["--phase", "ticket", "--evidence", "evidence.md"],
+            common + ["--phase", "ticket", "--impl-log", "impl.md"],
         ]
         for arguments in invocations:
             with self.subTest(arguments=arguments[-2:]):
@@ -267,7 +242,7 @@ class ProcessCheckV2Test(unittest.TestCase):
         (self.impl / "verification-implementer.json").unlink()
         (self.impl / "evidence-issue-001.md").write_text(
             "```yaml\ncommit: %s\nall-passed: true\n```\n" % self.head, encoding="utf-8")
-        code, out = self.check("review")
+        code, out = self.check("ticket")
         self.assertEqual(code, 1)
         self.assertIn("verification JSON missing", out)
 
@@ -276,36 +251,43 @@ class ProcessCheckV2Test(unittest.TestCase):
         document = json.loads(path.read_text())
         document["head"] = self.head[:7]
         path.write_text(json.dumps(document), encoding="utf-8")
-        code, out = self.check("review")
+        code, out = self.check("ticket")
         self.assertEqual(code, 1)
         self.assertIn("git-sha", out)
 
     def test_any_head_change_requires_rerun(self):
         (self.root / "src/a.py").write_text("a = 3\n", encoding="utf-8")
         sh(self.root, "git", "commit", "-qam", "late")
-        code, out = self.check("merge")
+        code, out = self.check("ticket")
         self.assertEqual(code, 1)
         self.assertIn("stale", out)
 
     def test_registered_deny_still_fails_for_modified_path(self):
         self.log.write_text(LOG + "\nsrc/a.py 已登记\n", encoding="utf-8")
         with self.config_patch(lambda c: c["verify-policy"].update({"deny": ["src/a.py"]})):
-            code, out = self.check("review", direct=False)
+            code, out = self.check("ticket", direct=False)
         self.assertEqual(code, 1)
         self.assertIn("redline-deny", out)
         self.assertIn("never exempt", out)
 
-    def test_out_of_scope_registration_does_not_exempt_drift(self):
+    def test_out_of_scope_strict_for_B_and_adjacent_warn_for_C(self):
         other = self.root / "other"
         other.mkdir()
         (other / "b.py").write_text("b = 1\n", encoding="utf-8")
         sh(self.root, "git", "add", "other/b.py")
         sh(self.root, "git", "commit", "-qm", "out of scope")
+        self.run_verify("implementer")
         self.log.write_text(LOG + "\nother/b.py 漂移已登记\n", encoding="utf-8")
-        code, out = self.check("review")
+        with self.config_patch(lambda c: c.update({"repo-level": "B"})):
+            code, out = self.check("ticket", direct=False)
         self.assertEqual(code, 1)
         self.assertIn("outside declared-scope", out)
         self.assertIn("other/b.py", out)
+        # repo-level C allows up to 2 adjacent non-deny files as WARN for review.
+        with self.config_patch(lambda c: c.update({"repo-level": "C"})):
+            code, out = self.check("ticket", direct=False)
+        self.assertEqual(code, 0, out)
+        self.assertIn("[WARN] scope", out)
 
     def test_rename_reconciles_old_and_new_paths(self):
         sh(self.root, "git", "mv", "src/a.py", "src/renamed.py")
@@ -321,43 +303,18 @@ class ProcessCheckV2Test(unittest.TestCase):
         self.assertEqual(sum(item["check"] == "redline-deny" for item in rep.items), 2)
         self.assertTrue(any(item["check"] == "scope" and "src/a.py" in item["msg"] for item in rep.items))
 
-    def test_ticket_size_uses_actual_production_diff_only(self):
+    def test_ticket_size_is_advisory_warn_using_production_diff_only(self):
         (self.root / "src/a.py").write_text("a = 1\na = 2\nsecond = 3\n", encoding="utf-8")
         sh(self.root, "git", "commit", "-qam", "two production lines")
         self.run_verify("implementer")
         with self.config_patch(lambda c: c["verify-policy"].update({"ticket-max-loc": 1})):
-            code, out = self.check("review", direct=False)
-        self.assertEqual(code, 1)
+            code, out = self.check("ticket", direct=False)
+        self.assertEqual(code, 0, out)
+        self.assertIn("[WARN] ticket-size", out)
         self.assertIn("production LOC 2 > 1", out)
-        result = json.loads((self.impl / "process-check-review.json").read_text())
+        result = json.loads((self.impl / "process-check-ticket.json").read_text())
         self.assertEqual(result["production-files"], 1)
         self.assertEqual(result["production-loc"], 2)
-
-    def test_merge_requires_supervisor_and_review_receipt(self):
-        # Legacy diagnostic path retained: delivery no longer calls merge, but
-        # the explicit compatibility phase still requires the full evidence set.
-        (self.impl / "verification-supervisor.json").unlink()
-        code, out = self.check("merge")
-        self.assertEqual(code, 1)
-        self.assertIn("verification-supervisor.json", out)
-        self.run_verify("supervisor")
-        self.receipt_path.unlink()
-        code, out = self.check("merge")
-        self.assertEqual(code, 1)
-        self.assertIn("review receipt missing", out)
-
-    def test_ticket_phase_passes_without_supervisor_receipt_or_conformance(self):
-        (self.impl / "verification-supervisor.json").unlink()
-        self.receipt_path.unlink()
-        self.conformance.unlink()
-        # Re-run the implementer so its generation is current and the evidence
-        # rendering belongs to the only remaining runner.
-        self.run_verify("implementer")
-        code, out = self.check("ticket")
-        self.assertEqual(code, 0, out)
-        self.assertNotIn("verification-supervisor", out)
-        self.assertNotIn("review receipt", out)
-        self.assertNotIn("[FAIL] conformance", out)
 
     def test_ticket_phase_requires_implementer_and_active_decision_blocks(self):
         (self.impl / "verification-implementer.json").unlink()
@@ -370,33 +327,18 @@ class ProcessCheckV2Test(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("active human decision", out)
 
-    def test_ticket_phase_runs_inner_checks_but_not_feature_conformance(self):
-        with mock.patch.object(pc, "_check_conformance", side_effect=AssertionError("must not run")), \
-                mock.patch.object(pc, "_load_receipt", side_effect=AssertionError("must not run")), \
-                mock.patch.object(pc, "_validate_verification", wraps=pc._validate_verification) as validate:
-            code, out = self.check("ticket", direct=False)
-        self.assertEqual(code, 0, out)
-        self.assertNotIn("architecture", out)
-        runners = [call.args[5] for call in validate.call_args_list]
-        self.assertEqual(["implementer"], runners)
-
-    def test_ticket_phase_existing_test_mapping_needs_no_receipt_closure(self):
+    def test_ticket_phase_existing_test_change_queues_for_feature_review(self):
         self.prepare_existing_test_change()
-        mapping = self.existing_test_mapping()
-        self.log.write_text(LOG + "\n```json\n" + json.dumps({"test-changes": [mapping]}) + "\n```\n",
-                            encoding="utf-8")
-        # The receipt from setUp is now stale and must not be consulted.
         code, out = self.check("ticket")
         self.assertEqual(code, 0, out)
         self.assertIn("[REVIEW] test-change", out)
-        self.assertNotIn("review-receipt", out)
 
     def test_added_test_requires_structured_red_record(self):
         (self.root / "tests/test_new.py").write_text("assert True\n", encoding="utf-8")
         sh(self.root, "git", "add", "tests/test_new.py")
         sh(self.root, "git", "commit", "-qm", "add test")
         self.run_verify("implementer")
-        code, out = self.check("review")
+        code, out = self.check("ticket")
         self.assertEqual(code, 1)
         self.assertIn("added tests lack", out)
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -404,12 +346,12 @@ class ProcessCheckV2Test(unittest.TestCase):
                 "red", "--issue", str(self.issue), "--repo", str(self.root), "--id", "red-new",
                 "--command", 'python3 -I -c "raise AssertionError(\'first-red\')"',
                 "--expected-output", "first-red", "--test-path", "tests/test_new.py",
-                "--host", "zcode", "--agent", "development", "--session", "impl-session",
+                "--host", "codex", "--agent", "development", "--session", "impl-session",
                 "--model", "provider/dev", "--effort", "medium",
             ])
         self.assertEqual(red_code, 0)
         self.run_verify("implementer")
-        code, out = self.check("review")
+        code, out = self.check("ticket")
         self.assertEqual(code, 0, out)
 
     def existing_test_mapping(self):
@@ -427,41 +369,18 @@ class ProcessCheckV2Test(unittest.TestCase):
         sh(self.root, "git", "commit", "-qm", "update existing test")
         self.run_verify("implementer")
 
-    def test_existing_test_needs_real_mapping_and_receipt_semantic_closure(self):
-        self.prepare_existing_test_change()
-        code, out = self.check("review")
-        self.assertEqual(code, 1)
-        self.assertIn("exactly one structured mapping", out)
-        mapping = self.existing_test_mapping()
-        self.log.write_text(LOG + "\n```json\n" + json.dumps({"test-changes": [mapping]}) + "\n```\n", encoding="utf-8")
-        code, out = self.check("review")
-        self.assertEqual(code, 0, out)
-        self.assertIn("[REVIEW] test-change", out)
-        # Refresh supervisor after the same HEAD; merge must reject missing closure.
-        self.run_verify("supervisor")
-        self.assertEqual(self.make_receipt(), [])
-        code, out = self.check("merge")
-        self.assertEqual(code, 1)
-        self.assertIn("semantic closure", out)
-        closure = {"path": mapping["path"], "dod_id": mapping["dod_id"],
-                   "spec_anchor": mapping["spec_anchor"], "mapping_sha256": pc._canonical_hash(mapping),
-                   "status": "closed", "note": "reviewed DoD/spec/conflict/scope mapping"}
-        self.assertEqual(self.make_receipt([closure]), [])
-        code, out = self.check("merge")
-        self.assertEqual(code, 0, out)
-
     def test_fake_dod_or_spec_anchor_and_test_deletion_fail(self):
         self.prepare_existing_test_change()
         mapping = self.existing_test_mapping()
         mapping["dod_id"] = "DoD-99"
         self.log.write_text(LOG + "\n```json\n" + json.dumps({"test-changes": [mapping]}) + "\n```\n", encoding="utf-8")
-        code, out = self.check("review")
+        code, out = self.check("ticket")
         self.assertEqual(code, 1)
         self.assertIn("real DoD ID", out)
         sh(self.root, "git", "rm", "-q", "tests/test_existing.py")
         sh(self.root, "git", "commit", "-qm", "delete test")
         self.run_verify("implementer")
-        code, out = self.check("review")
+        code, out = self.check("ticket")
         self.assertEqual(code, 1)
         self.assertIn("deletion is denied", out)
 
@@ -491,25 +410,25 @@ class ProcessCheckV2Test(unittest.TestCase):
         pc._check_generated(rep, self.root, [], {"generated-refresh": [{"glob": "generated/**", "generator": "x"}]}, head, tree)
         self.assertTrue(any("IDs" in item["msg"] for item in rep.items))
 
-    def test_artifact_budget_and_raw_manifest_are_hard_gates(self):
+    def test_artifact_budget_and_raw_manifest_without_evidence_line_trap(self):
         with self.config_patch(lambda c: c["artifact-budget"].update({"impl-log-max-lines": 1})):
-            code, out = self.check("review", direct=False)
+            code, out = self.check("ticket", direct=False)
         self.assertEqual(code, 1)
         self.assertIn("impl-log lines", out)
+        # Auto-generated evidence-*.md must not fail on evidence-max-lines.
         with self.config_patch(lambda c: c["artifact-budget"].update({"evidence-max-lines": 1})):
-            code, out = self.check("review", direct=False)
-        self.assertEqual(code, 1)
-        self.assertIn("evidence lines", out)
+            code, out = self.check("ticket", direct=False)
+        self.assertEqual(code, 0, out)
         raw = self.impl / "raw/orphan.log"
         raw.parent.mkdir(exist_ok=True)
         raw.write_text("unindexed", encoding="utf-8")
-        code, out = self.check("review")
+        code, out = self.check("ticket")
         self.assertEqual(code, 1)
         self.assertIn("not manifest-indexed by any generation", out)
         raw.unlink()
         (self.impl / "large.bin").write_bytes(b"x" * (1024 * 1024 + 1))
         with self.config_patch(lambda c: c["artifact-budget"].update({"impl-dir-max-mb": 1})):
-            code, out = self.check("review", direct=False)
+            code, out = self.check("ticket", direct=False)
         self.assertEqual(code, 1)
         self.assertIn("impl directory bytes", out)
 
@@ -520,7 +439,7 @@ class ProcessCheckV2Test(unittest.TestCase):
         external.write_bytes(raw.read_bytes())
         raw.unlink()
         os.symlink(external, raw)
-        code, out = self.check("review")
+        code, out = self.check("ticket")
         self.assertEqual(code, 1)
         self.assertIn("raw log", out)
 
@@ -528,98 +447,20 @@ class ProcessCheckV2Test(unittest.TestCase):
         worktree = self.root / ".worktrees/issue-001"
         sh(self.root, "git", "worktree", "add", "--detach", str(worktree), self.head)
         os.symlink(self.root / "missing-dev", worktree / "dev")
-        code, out = self.check("review", repo=worktree)
+        code, out = self.check("ticket", repo=worktree)
         self.assertEqual(code, 1)
         self.assertIn("broken", out)
         (worktree / "dev").unlink()
         os.symlink(self.root / "tests", worktree / "dev")
-        code, out = self.check("review", repo=worktree)
+        code, out = self.check("ticket", repo=worktree)
         self.assertEqual(code, 1)
         self.assertIn("wrong target", out)
         (worktree / "dev").unlink()
         os.symlink(self.root / "dev", worktree / "dev")
         self.run_verify("implementer", repo=worktree)
-        code, out = self.check("review", repo=worktree)
+        code, out = self.check("ticket", repo=worktree)
         self.assertEqual(code, 0, out)
         sh(self.root, "git", "worktree", "remove", "--force", str(worktree))
-
-    def test_conformance_header_selection_and_real_pointers_fail_closed(self):
-        original = self.conformance.read_text(encoding="utf-8")
-        cases = [
-            (self.context["gate2_context_digest"], "0" * 64, "context_digest"),
-            (self.head, self.head[:7], "commit/tree"),
-            ("selected: true", "selected: false", "selection.selected"),
-            ("src/a.py:f", "src/missing.py:f", "absent at HEAD"),
-            ("verification-implementer.json#DoD-1", "verification-implementer.json#DoD-99", "fragment is absent"),
-            ("checker_session: main-session-1\n", "", "checker_session"),
-        ]
-        for old, new, expected in cases:
-            with self.subTest(expected=expected):
-                self.conformance.write_text(original.replace(old, new), encoding="utf-8")
-                code, out = self.check("close")
-                self.assertEqual(code, 1)
-                self.assertIn(expected, out)
-        self.conformance.write_text(original, encoding="utf-8")
-
-    def test_empty_conform_and_missing_critical_sample_fail(self):
-        self.write_conformance(empty=True)
-        code, out = self.check("close")
-        self.assertEqual(code, 1)
-        self.assertIn("empty requirement-point table", out)
-        self.write_conformance(sample=False)
-        code, out = self.check("close")
-        self.assertEqual(code, 1)
-        self.assertIn("critical matrix row", out)
-
-    def test_sampled_skip_uses_ticket_context_selection(self):
-        self.write_conformance(verdict="skipped", selected=False, rate="1/3",
-                               algorithm="sha256-v1")
-        with self.config_patch(lambda c: c.update({"conformance": {"mode": "sampled", "sample-rate": "1/3", "checker": "main-session"}})), \
-                mock.patch.object(tc, "select_conformance", return_value=False) as select:
-            code, out = self.check("close", direct=False)
-        self.assertEqual(code, 0, out)
-        select.assert_called_once()
-        self.write_conformance(verdict="skipped", selected=True, rate="1/3",
-                               algorithm="sha256-v1")
-        with self.config_patch(lambda c: c.update({"conformance": {"mode": "sampled", "sample-rate": "1/3", "checker": "main-session"}})), \
-                mock.patch.object(tc, "select_conformance", return_value=True):
-            code, out = self.check("close", direct=False)
-        self.assertEqual(code, 1)
-        self.assertIn("select_conformance", out)
-
-    def test_integration_skip_and_missing_feature_coverage_fail(self):
-        self.successor.unlink()
-        self.write_conformance(verdict="skipped")
-        with self.config_patch(lambda c: c.update({"conformance": {"mode": "sampled", "sample-rate": "1/3", "checker": "main-session"}})), \
-                mock.patch.object(tc, "select_conformance", return_value=False):
-            code, out = self.check("close", direct=False)
-        self.assertEqual(code, 1)
-        self.assertIn("integration", out)
-        self.write_conformance(feature=False)
-        code, out = self.check("close")
-        self.assertEqual(code, 1)
-        self.assertIn("feature-level coverage", out)
-
-    def test_multi_leaf_skips_duplicate_feature_coverage_but_keeps_ticket_gate(self):
-        self.successor.write_text(SUCCESSOR.replace("blocked-by: [issue-001]", "blocked-by: []"), encoding="utf-8")
-        self.write_conformance(feature=False)
-        code, out = self.check("close")
-        self.assertEqual(code, 0, out)
-        self.write_conformance(feature=False, empty=True)
-        code, out = self.check("close")
-        self.assertEqual(code, 1)
-        self.assertIn("empty requirement-point table", out)
-        self.write_conformance(verdict="skipped", feature=False)
-        code, out = self.check("close")
-        self.assertEqual(code, 1)
-        self.assertIn("integration", out)
-
-    def test_single_leaf_still_requires_ticket_feature_coverage(self):
-        self.successor.unlink()
-        self.write_conformance(feature=False)
-        code, out = self.check("close")
-        self.assertEqual(code, 1)
-        self.assertIn("feature-level coverage", out)
 
     def mark_bug_ticket(self):
         self.issue.write_text(ISSUE.replace("type: feature", "type: bug").replace(
@@ -632,11 +473,11 @@ class ProcessCheckV2Test(unittest.TestCase):
         self.run_verify("implementer")
         evidence = self.impl / "evidence-issue-001.md"
         evidence.write_text(evidence.read_text() + "\n## 回归有效性\nrevert 后见红，恢复后见绿\n", encoding="utf-8")
-        code, out = self.check("review")
+        code, out = self.check("ticket")
         self.assertEqual(code, 1)
         self.assertIn("structured bug-regression.json", out)
 
-    def test_bug_structured_revert_red_restore_green_binds_both_runners(self):
+    def test_bug_structured_revert_red_restore_green_binds_implementer(self):
         self.mark_bug_ticket()
         current = (self.root / "src/a.py").read_text(encoding="utf-8")
         test_command = ('python3 -I -c "from pathlib import Path; '
@@ -651,27 +492,13 @@ class ProcessCheckV2Test(unittest.TestCase):
                 "--command", test_command, "--expected-output", "AssertionError",
                 "--test-path", "tests/test_dod.py", "--fix-path", "src/a.py",
                 "--revert-command", revert, "--restore-command", restore,
-                "--host", "zcode", "--agent", "development", "--session", "impl-session",
+                "--host", "codex", "--agent", "development", "--session", "impl-session",
                 "--model", "provider/dev", "--effort", "medium",
             ])
         self.assertEqual(code, 0)
         self.run_verify("implementer")
-        code, out = self.check("review")
-        self.assertEqual(code, 0, out)
-        # Ticket phase binds bug proof to the implementer only; supervisor
-        # binding and receipt closure remain feature-level diagnostics.
         code, out = self.check("ticket")
         self.assertEqual(code, 0, out)
-        self.run_verify("supervisor")
-        self.assertEqual(self.make_receipt(), [])
-        code, out = self.check("merge")
-        self.assertEqual(code, 0, out)
-
-    def test_active_human_decision_blocks_close(self):
-        self.human.active_for_issue = lambda repo, feature, issue: [{"id": "D-1"}]
-        code, out = self.check("close", direct=False)
-        self.assertEqual(code, 1)
-        self.assertIn("active human decision", out)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 ---
 name: setup-dev
-version: 0.7.0
+version: 0.8.0
 default-mode: IMPLEMENT_MODE
 description: |
   One-time per-repo setup for the dev-stage skills. Detects ocr / glab /
@@ -30,76 +30,54 @@ allowed-tools:
 
 # /setup-dev
 
-你是仓库工务员。你负责做一件事：**为 dev 阶段各 skill 产出唯一的仓库级配置 `./dev/agents-config.md`，并落好评审引擎（open-code-review）的种子文件；GitLab CI 种子仅在选择 ci 评审模式时落盘**。每个仓库运行一次；之后人可直接修订产物，重跑本 skill 仅用于换 tracker、换评审模式或重来。
+你是仓库工务员，负责为 dev 阶段各 skill 产出仓库唯一配置 `./dev/agents-config.md` 与评审规则种子（仅当选 `ocr.mode: ci` 时另落 CI 种子）。每个仓库运行一次，之后人可直接修订配置。
 
-默认形态（落进配置，不逐项问）：**执行与评审都在当前 agent 内完成**——issue 生成后由主会话通过宿主 agent 的「新开独立对话」能力自动派发实现（`dispatch.executor: subagent`），票级内环通过后合入集成分支，全部票 merged/done 后由主会话在 feature candidate 上统一执行一次独立评审与候选复跑。`dispatch.hosts` 按宿主分别配置 `supervisor-review`（主会话监督 + feature 独立评审 / 符合性核对）与 `development`（独立实现，普通票 default，集成 / 高风险票及 feature 评审 BLOCKER 后的修复票 escalated）的 `model + effort`；Step 1 逐宿主由人确认，原生角色文件由统一渲染器生成。评审默认 `ocr.mode: delegate`（ocr 只筛文件 / 解析规则，新开的独立对话评审整个 feature diff，无需 LLM 端点）；票级质量门固定为 DoD + fast，不设 scoped / full 档；完整套件只由分支 / main 的 CI full 执行，本机不补跑。
+默认形态（写入配置，不逐项重复询问）：执行与评审都在当前 agent 宿主内通过独立对话完成（`dispatch.executor: subagent`、`ocr.mode: delegate`），票级只跑 `DoD + fast`，全部票合入集成分支后在冻结 feature candidate 上执行一次统一独立评审（含反向需求覆盖核对）与候选复跑。
 
-你不负责：需求判断、技术方案、写业务代码、建 issue、跑实现、代替人去 GitLab 后台设置 CI 变量。
+你不负责：需求判断、技术方案、写业务代码、建 issue 或代人在 GitLab 后台配 CI 变量。
 
 ## 工作流
 
-### Step 0：探查仓库与环境事实（自查，不问人）
+### Step 0：探查仓库与环境事实（全部自查，不问人）
 
-- git：`git remote -v`（GitLab / GitHub / 无远程）、主分支名、`.gitlab-ci.yml` 是否存在及是否已 include ocr job
-- glab：`glab auth status`（GitLab CLI 登录态）
-- ocr：`ocr --version`（未装则提示 `npm install -g @alibaba-group/open-code-review`）；`~/.opencodereview/config.json` 是否已有 provider（delegate 模式不需要 provider；只有打算用 local / ci 时才需要 `ocr llm test` 验证连通）
-- 规则：`<repo>/.opencodereview/rule.json` 是否已存在
-- 项目事实：README / AGENTS.md / CLAUDE.md / 测试框架配置 → 质量门命令与协议 / 密钥文件位置；`.gitignore` 是否已含 `.worktrees/` 与 `dev/`；`git ls-files dev` 是否已有跟踪条目（dev/ 一旦入库，每个 worktree checkout 自带一份完整副本，磁盘随票线性膨胀）
-- 架构契约：`docs/ARCH-CHECK.json` 与 `docs/ARCHITECTURE.md` 是否已存在；若不存在，本 skill 会初始化空规则与 11 节架构总览骨架并安装 pre-push hook。总览正文不在本 skill 生成，由首次出现架构影响的 `/tech-spec` 3.2 补全。旧 `docs/architecture/*.json` 只提示迁移删除，不再读取
-- 测试选择基建：仅在配置 `feature-closeout.mode` 为 `local-human` 或 `pr` 时探查 pytest-testmon / coverage 数据 / jest 等框架的 findRelatedTests 能力——决定需求集成候选的 dir-map 映射怎么配；不用于单票测试选择或定档
-- 宿主可选模型与原生适配：逐个探查本机已安装、会跑 dev 流程的 `claude-code / codex / zcode / dsh`。用宿主模型列举能力取得**精确模型 ID 与支持的 effort**，同时确认主会话模型设置、独立对话机制及角色绑定能力（Claude frontmatter / Codex 角色 TOML / ZCode frontmatter / DSH `subagent` 路由）；Claude 另查 `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` / `CLAUDE_CODE_EFFORT_LEVEL` 等环境覆盖，存在与配置冲突时先报告，不得静默接受。把已核实目录写成 `dev/dispatch-model-catalog.json`（结构 `{host: {model: [effort...]}}`），不靠记忆补模型名
-- 宿主能力：用 `host_adapters.py` 只读探测独立实现 / 评审、复审与回答后续接、session 活性、worktree 文件系统、浏览器和运行资源能力，区分 available / unavailable / unknown。配置里写了不代表实际可用；host-verified 评审必须先通过原生接口写入绑定，再实时调用 `verify_review_session` 重读；host-probes.json 只保存写回执，不单独构成证明。server-enforced 还用 `ci_proof.py capabilities` 在线核 CI API、workflow、protected branch、required checks、有效权限和 expected-SHA，任何未知都不得落为该模式
-- 整机预算：`~/.cache/agent-dev/slots/budget.json` 是否已存在及其取值（已存在 = 同机其他仓已设定，直接镜像进配置，不重新问）
+1. **Git / Tracker / OCR**：`git remote -v`、主分支名、`.gitlab-ci.yml`、`glab auth status`、`ocr --version`、`<repo>/.opencodereview/rule.json`。
+2. **项目与架构事实**：README / AGENTS.md / CLAUDE.md / 测试框架命令、`.gitignore` 是否含 `.worktrees/` 与 `dev/`、`git ls-files dev`、`docs/ARCH-CHECK.json` 与 `docs/ARCHITECTURE.md` 是否存在。
+3. **宿主与模型目录**：探测本机实际使用的宿主（`claude-code / codex / dsh`），核实精确 `model + effort` 写入 `./dev/dispatch-model-catalog.json`；检查 Claude `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` 等环境变量冲突；用 `host_adapters.py` 只读探测宿主独立会话与 worktree 能力（Orca 环境支持 `host-verified`；非 Orca 独立会话默认推荐 `session-isolated`）。
+4. **整机预算与 CI 能力**：读 `~/.cache/agent-dev/slots/budget.json`（已存在则直接镜像）；若考虑 `server-enforced`，运行 `ci_proof.py capabilities` 在线证明保护分支与 expected-SHA 能力。
 
-探查结果先用大白话说给用户：发现了什么（GitLab 登录态 / ocr 装了没有 / 本机有哪些宿主与可用模型 / 整机预算是否已被其他仓设定）、据此打算推荐怎么配，作为后续逐项确认的依据。内网 GitLab 已确认可用（2026-09-09），tracker 默认推荐 `gitlab`；评审与执行默认都在当前 agent 内完成（delegate 评审 + 宿主新开对话派发），CI 接入是可选项而非前提。
+用大白话向用户汇报探查摘要与推荐配置草案。
 
-### Step 1：逐项确认配置
+### Step 1：批量确认配置（1–2 轮收敛，仅对不确定项单问）
 
-按「阻塞型单点确认，一次只问一个」依次裁决（探查结果明确时给推荐项 A）：
-
-1. **tracker**：`gitlab`（glab 已登录时推荐）或 `local`（markdown 票文件，fallback）
-2. **ocr.mode**：`delegate`（**默认推荐**：评审在宿主 agent 内以新开的独立对话执行，ocr 只做文件筛选与规则解析，不需要 LLM 端点、不需要 CI）/ `local`（push 前本地跑 ocr，需端点）/ `ci`（已接 / 准备接 GitLab CI，需端点）
-3. **ocr 端点**：仅 `local` / `ci` 需要——GLM（bigmodel.cn，境内）为默认推荐，`ocr config set custom_providers.glm.url https://open.bigmodel.cn/api/paas/v4`、`protocol openai`、`model` 与 `api_key` 由人提供；配置后必须 `ocr llm test` 通过。`delegate` 模式跳过本项
-4. **main-branch**：默认取探查结果
-5. **repo-level**：A（飞行软件 / 涉密，禁止 /implement）/ B（型号配套工具）/ C（内部效率工具）——按仓库定级，不由本 skill 推断默认
-6. **quality-gate**：只配置票级 `fast` 命令，从项目实际测试框架推导后请人确认。实现、自修复、评审回修与 merge / close 都只跑本票 DoD + fast，不设置票级 scoped / full 命令，也不按文件数、LOC 或风险增加票级测试范围
-7. **verify-policy**：`ticket-max-files`（默认 10）/ `ticket-max-loc`（默认 400）是拆票粒度上限；`scope: strict` 冻结所有 changed paths，越界重新确认票，不能登记放行。`deny` 列绝对禁止路径；`test-change` 列允许 TDD 与需求驱动更新的测试路径，必须有 runner 见红 / DoD 映射，票级核对后在 feature 级评审统一复核；`generated-refresh` 每条声明稳定 ID、输出 glob 和唯一生成命令，流程核对重跑生成器比较 tree。`attribution` 默认 quarantine（入册须 base 同签名、owner / 去向 / 首录日期），可选 two-sided；`gate-scope` 默认 non-gating = perf + display，外部依赖用例显式 skip。**完整套件只有 CI full**，本机与任何 worktree 不补跑；每日回归只能由同一 CI workflow schedule / dispatch 触发
-8. **host-budget**：整机测试算力预算只用于 `local-human` / `pr` 需求收口的关联选择集与单项归因——真源是机器级 `~/.cache/agent-dev/slots/budget.json`：已存在 → 把取值镜像进 agents-config 并用大白话告诉用户当前预算，不问人；不存在 → 推荐默认 `total = ncpu - 2`、`max-runs = 2`、`queue-timeout = 1200`，确认后用 `python3 ../shared/scripts/test_slots.py budget --total ... --max-runs ... --queue-timeout ...` 写入机器级文件并镜像进配置。必须提示人：这是整机预算，同机各仓 / 各会话共享一份，改动对全部项目生效。票级 fast 与 CI full 不使用这份本机预算
-9. **feature-closeout**：四选一。两条不走 CI 的路径共用同一套集成分支候选门，票都只进集成分支，`ci` 必须为 null，并确认验收计划、runtime 与可选 Prod 配置：`local-human`（本地模式）在取得人明确 `merge-main` 确认后由 `delivery.py promote` 本地合 main；`pr`（PR 模式）把「合 main」换成集成分支按 campaign 授权推送、用户在 Gitea 建 PR 并合并，`integration/pr.json` 绑定候选与 merge commit，`delivery.py promote` 只核验并登记、不本地合并、不移动 ref，须填 `pr: {provider, base-url, repository}`，不以 CI 状态检查为门。另两条：`server-enforced`（默认，只有 Step 0 已在线证明服务端能力才可选，并填写 `ci: {provider, base-url, repository, workflow, artifact, token-env}`）；`cooperative-ci`（CI API 可用但无完整分支保护时显式选，报告必须注明无服务端强制）。并说明每次新交付使用独立 campaign 目录与集成分支，feature-slug 保持稳定，round 只作本战役内部执行轮次；历史根目录沿用原约定。main / 候选前进后一律重新 freeze，没有 main-drift-ignore。选择基建只用于需求集成候选，不是票级交付门
-10. **enforcement**：选择评审信任 `host-verified`（宿主真实回执）或 `operator-attested`（人工另开独立对话的协作证明）；宿主无法证明时不得选前者。server-enforced 必须 require-protected-branch + require-expected-sha，其他模式不得冒称这些保证
-11. **max-fix-rounds**：默认 99，可调
-12. **dispatch.hosts**：按宿主逐个确认角色模型——`supervisor-review` 用于主会话监督、feature 独立评审与符合性核对；`development.default` 用于普通票，`development.escalated` 用于集成 / 高风险票及 feature 评审 BLOCKER 后的修复票。每个角色都必须从 Step 0 实时目录选择具体 `model + effort`，不允许抽象档位、跨宿主名称或缺省继承；两档可以使用同一模型，表示不另设升级型号。`parallel-max` 默认 2。DSH 若选择 host-verified，还必须显式配置 `native_session_command`：同一单行原生命令负责写入评审绑定与读取真实 session JSON；null 或无原生写读能力时不得选择 host-verified
-13. **review-round-alert / base-freeze / generated-refresh / artifact-budget / retention**：默认 3 / true / 空清单 / 120 行 + 20MB / 保留两个代际；派生物按仓库实际生成器逐条确认，raw / OCR / 截图必须有 generation manifest，salvage 只按确认策略清理
-14. **conformance**：默认 `mode: always` + `checker: main-session`。人主动提出抽查时改 `sampled` 并设 `sample-rate`，是否抽中由 gate2 context digest + issue ID 确定性计算，不能由填写者自报 skipped；集成票始终实核。上下文紧张时可改 `dispatched`，仍需真实独立会话回执
+**不逐条做 14 轮阻塞提问**，按确定性分两批确认：
+1. **汇总确认卡（一次性确认全部已有明确推荐值的项）**：
+   - `tracker`（`gitlab` / `local`）、`main-branch`、`ocr.mode`（默认 `delegate`）、`quality-gate.fast`（从项目测试框架推导）、`verify-policy`（`ticket-max-files: 10` / `ticket-max-loc: 400` 建议阈值、`deny`、`test-change`、`generated-refresh`、`attribution: quarantine`）、`host-budget`（镜像已有值或 `ncpu-2` / `max-runs: 2`）、`dispatch.hosts`（各宿主 `supervisor-review` 与 `development.default / escalated` 具体 `model + effort`）、`enforcement.review-trust`（Orca 选 `host-verified`，常规独立对话选 `session-isolated`，手工另开对话选 `operator-attested`）、`max-fix-rounds` / `retention`。
+   - 用户可直接回复「按推荐确认」或仅指出需修改的条目。
+2. **关键歧义项单点确认（仅针对无法安全自动推断的项）**：
+   - **`repo-level`**（不由 skill 猜默认）：`A`（飞行软件/涉密，只读禁止 `/implement`）/ `B`（型号配套工具，严格范围与完整门禁）/ `C`（内部效率工具，允许 ≤2 个邻近非 deny 文件告警放行与轻量收口）。
+   - **`feature-closeout.mode`**：`local-human`（本地确认后合 main）/ `pr`（按 campaign 授权 push 集成分支并由用户在 Gitea/GitLab 合并 PR）/ `server-enforced`（需在线能力证明）/ `cooperative-ci`。
+   - 若选 `ocr.mode: local | ci`：确认 LLM provider/model 与 `ocr llm test` 连通（API key 只进 `ocr config`，不入库）。
 
 ### Step 2：写配置与种子
 
-按模板落盘（写作前必须先读对应模板）：
+1. 读 `../shared/templates/agents-config.md`，写入 `./dev/agents-config.md`（`schema-version: 2`），立即校验：
+   ```bash
+   python3 ../shared/scripts/agents_config.py validate --config ./dev/agents-config.md
+   python3 ../shared/scripts/dispatch_config.py validate --host <当前宿主> --config ./dev/agents-config.md --catalog ./dev/dispatch-model-catalog.json
+   ```
+2. 渲染宿主原生角色：`python3 ../shared/scripts/dispatch_config.py render --config ./dev/agents-config.md --host <宿主> --output <.claude|.codex>`（拒绝覆盖不同文件时先展示差异请人确认；DSH 按目标 profile 合并）。
+3. 补 `.gitignore`（`.worktrees/`、`dev/`；若 `dev/` 已入库提示 `git rm -r --cached dev/`）；若 `.opencodereview/rule.json` 不存在则落种子。
+4. 仅当 `ocr.mode: ci` 时复制 `../shared/templates/gitlab-ci-ocr.yml` 至 `ci/ocr-review.gitlab-ci.yml` 并列出需人在 GitLab 后台设置的 CI 变量。
+5. 架构边界初始化：若 `docs/ARCH-CHECK.json` 不存在，运行 `python3 ../shared/scripts/arch_check.py init --repo <仓库根>`（保留已有手写 `docs/ARCHITECTURE.md` 不覆盖），并运行 `install-hook` 安装 pre-push 预警。
+6. 若仓库已有 `AGENTS.md` 或 `CLAUDE.md`，追加 ≤5 行 `## Dev workflow skills` 简介（不新建文件）。
 
-- `./dev/agents-config.md`：按 `shared/templates/agents-config.md`（相对本 SKILL.md 为 `../shared/templates/agents-config.md`），顶层 `schema-version: 2`。写完立即运行 `python3 ../shared/scripts/agents_config.py validate --config ./dev/agents-config.md`，再运行 `dispatch_config.py validate --host <当前宿主> --catalog ./dev/dispatch-model-catalog.json`；任何旧字段、未知字段或非法模式组合都必须修正，不能带入后续流程
-- 按已确认宿主生成原生角色：`python3 ../shared/scripts/dispatch_config.py render --config ./dev/agents-config.md --host <宿主> --output <.claude|.codex|.zcode>`；渲染器拒绝覆盖已有不同文件时先展示差异并请人确认，不强行覆盖。DSH 先用 `--dsh-profile <headless|desktop>` 渲染到临时目录，再只把主模型、完整 `tool-subagent` config 与 `allowedModels` 合并进人确认的目标 profile：headless 新增白名单插件必须使用 `- insert:`，已有 config 按整体替换处理；不动其他 profile，新建 DSH 会话才采样子代理白名单
-- `.gitignore` 追加 `.worktrees/` 与 `dev/`（已存在则跳过）；探查发现 dev/ 已被 git 跟踪 → 显式警示并建议 `git rm -r --cached dev/` 出库（dev/ 不入库是 worktree dev/ 软链约定的前提；入库会让每个 worktree 自带完整副本）
-- **仅当 ocr.mode = ci 时**：
-  - 复制 `shared/templates/gitlab-ci-ocr.yml`（相对本 SKILL.md 为 `../shared/templates/gitlab-ci-ocr.yml`）为仓库 `ci/ocr-review.gitlab-ci.yml`，并在项目 `.gitlab-ci.yml` 加 `include: local`；回贴脚本 `ci/ocr-post-review.py` 需人从上游仓库获取放置（模板头部有说明，内网不能现场 curl 外网）
-  - 明确列出**人要在 GitLab 后台设置的 CI 变量清单**（`OCR_LLM_URL` / `OCR_LLM_AUTH_TOKEN` 掩码 / `OCR_LLM_MODEL` 必需，`GITLAB_API_TOKEN` 掩码可选）——本 skill 不碰 GitLab 后台
-- `.opencodereview/rule.json` 种子（存在则不动；三种模式通用，delegate 同样靠它解析评审规则）：`exclude` 放协议 / 密钥等不送审目录，`rules` 按主要模块放占位条目（真实评审规则由人从 REVIEW.md 提炼维护）
-- 架构契约初始化：`docs/ARCH-CHECK.json` 不存在时运行 `python3 ../shared/scripts/arch_check.py init --repo <仓库根>`（生成空规则与 `docs/ARCHITECTURE.md` 的 11 节骨架），存在则不动；同名 `docs/ARCHITECTURE.md` 已存在但不是托管生成物时 `init` 会拒绝覆盖，先请人明确移走旧文件。已有 `docs/ARCH-CHECK.json` 但缺 `docs/ARCHITECTURE.md`（含从旧 `docs/ARCHITECT.md` 升级）时运行 `python3 ../shared/scripts/arch_check.py render write --repo <仓库根>` 重新生成，并提示人确认后删除旧 `docs/ARCHITECT.md`。随后运行 `python3 ../shared/scripts/arch_check.py install-hook --repo <仓库根>` 安装 pre-push 预警（保留已有 hook）。总览正文由首次出现架构影响的 `/tech-spec` 3.2 按真实证据补全，本 skill 不代写架构事实；旧 `docs/ARCHITECT.md` 不再读取，提示人确认后删除
-- 若仓库存在 AGENTS.md 或 CLAUDE.md，追加一节 `## Dev workflow skills`：5 行以内，逐条一行说明 `/tech-spec` `/issue-split` `/implement` `/ai-review` 各自读什么写什么；两者都存在时只改 AGENTS.md，都不存在则不创建
+### Step 3：校验与收尾
 
-### Step 3：验证与收尾
-
-- 回读写出的配置，向用户逐项复述，每项三句话以内说清：这项规定什么、定了什么、对日常开发意味着什么；不把字段名堆叠成清单念。逐宿主运行 `resolve --role supervisor / review / development`，并用 `dispatch_config.py render --check` 核对原生角色文件没有缺失或过期；当前主会话不符合 `supervisor-review` 时明确提示新开或切换会话，不宣称已在当前会话生效。请人最终确认
-- 架构契约初始化后运行 `python3 ../shared/scripts/arch_check.py validate --repo <仓库根> --worktree --rules docs/ARCH-CHECK.json` 与 `render check --worktree`，并确认 pre-push hook 已安装；告诉用户 11 节总览此时只是骨架，首次架构变更会由 `/tech-spec` 3.2 补全；票级不做架构检查，feature candidate 的 `freeze / check` 才强制 arch-check
-- `ocr.mode = ci` 时逐条核对 CI 前提：include 已加、post 脚本已放、GitLab 变量已设（后两项须人确认，未确认则 `gitlab-ci: manual` 落配置）；`delegate` 模式无 CI 前提，跳过核对
-- repo-level = A 时显式警示：本仓库不得运行 `/implement`，AI 仅只读辅助
-- `pr` 模式向人说明后续收口流程：候选门通过后由主会话取得 campaign 授权再推送集成分支；用户在 Gitea 合并 PR 后，主会话依次执行 `feature_closeout.py check --phase merge --main-repo <主工作区>`、`delivery.py promote`、`feature_closeout.py finalize`
-- 告诉用户配置已完成、下一步该跑什么（`/tech-spec`），按「完成状态协议 · 对人表达」收尾
+- 运行 `dispatch_config.py render --check` 与 `arch_check.py validate --repo <仓库根> --worktree --rules docs/ARCH-CHECK.json`。
+- 用大白话向用户复述关键生效项（tracker、repo-level、fast 门、closeout 模式、模型路由与 review-trust），提示下一步运行 `/tech-spec`。`repo-level: A` 显式警示禁止 `/implement`。
 
 ## 硬约束
 
-- 只写配置与种子：`./dev/agents-config.md`、`./dev/dispatch-model-catalog.json`、经确认的宿主原生角色配置、`.gitignore` 一行、`.opencodereview/rule.json`、`docs/ARCH-CHECK.json` / `docs/ARCHITECTURE.md`（仅初始化时）、`.git/hooks/pre-push`（arch-check 托管块）、AGENTS.md / CLAUDE.md 说明节；`ci/ocr-review.gitlab-ci.yml` 与 `.gitlab-ci.yml` 的 include 节仅在 ci 模式写；不写任何业务代码
-- 不替人决定 repo-level；不代替人在 GitLab 后台设变量；api_key 只进 `ocr config`（或人手填），不写进任何入库文件
-- `delegate` 是默认模式而非降级，无需 LLM 端点即可落；`ocr llm test` 不通过不得把 `ocr.mode` 落为 `local` / `ci`
-- server-enforced 未经在线能力证明不得落配置；协作 / 本地模式不得冒称服务端强制；`pr` 模式不得冒称有 CI 状态检查或服务端保护。配置中的 token-env 只能是环境变量名，token、CI verdict / proof 不得写入配置
-- `dispatch.hosts` 只写 Step 1 人逐宿主确认的 `supervisor-review` 与 `development.default / escalated` 具体 `model + effort`；禁止旧 `dispatch.model`、抽象档位、缺字段及跨宿主套用。模型变化后同人确认目录与配置，再用渲染器重生角色文件；不得手改角色文件形成第二真源
-- 配置写完后不进入任何后续 skill
+- 不替人决定 `repo-level`；不代设 GitLab CI 变量；不将 API key / token / verdict 写入配置。
+- `server-enforced` 未经在线能力证明不得落盘；`dispatch.hosts` 只写从实时 catalog 核实的具体 `model + effort`。
+- 配置写完即止，不自动进入后续 skill。

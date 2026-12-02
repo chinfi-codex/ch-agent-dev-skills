@@ -1,6 +1,6 @@
 ---
 name: pd-review
-version: 0.3.0
+version: 0.4.0
 default-mode: DOC_MODE
 default-mode-strict: true
 implementation-mode: IMPLEMENT_MODE
@@ -10,9 +10,8 @@ implementation-approval-phrases:
   - go implement
   - 开始实现
 description: |
-  Documentation-first PRD review skill.
-  Default mode is DOC_MODE. Revise documentation artifacts only unless the user
-  explicitly approves IMPLEMENT_MODE.
+  Optional independent second-opinion PRD review skill for large or high-risk PRDs.
+  Default mode is DOC_MODE. Revises PRD gaps directly and emits a pd-review-report.
 allowed-tools:
   - Read
   - Write
@@ -40,56 +39,18 @@ allowed-tools:
 
 {{REVIEW_METHOD}}
 
-{{TOKEN_DISCIPLINE}}
+# /pd-review（可选独立二审）
 
-# /pd-review
+> 常规中小型 PRD 已在 `/prd` 阶段内置 7 维自审直接定稿；本 skill 仅用于**大型、高风险或需独立第二视角把关**的 PRD 评审与修订。
 
-## 角色职责
+## 职责与工作流
 
-- 读取输入 PRD，按「评审方法」的 7 个维度完整评审
-- 对低于 8 分的维度直接修订 PRD，不停留在意见层
-- 产出可交接版 PRD 与 `pd-review-report`
+1. **读取输入**：定位唯一 `feature-slug` 与当前 campaign 绑定的 PRD、上游 Feature Brief 及必要 `project memo`；PRD 不存在则直接 `阻塞`。
+2. **7 维评审与原地修订**：按「评审方法」7 个维度逐项打分（0-10）。凡低于 8 分的维度，直接按 `../shared/templates/prd.md` 补齐缺失的行为规格（业务规则、状态迁移、字段校验与空值语义、权限矩阵、SM 埋点、AC 边界），不空泛提意见、不越界写底层存储/报文设计。
+3. **行为覆盖抽检**：抽检字段（来源/空值/超限/权限）、状态（进入/迁出/允许操作）与 SM（验证事件）；答不出则对应维度 ≤7 分并补齐。
+4. **定稿与报告**：非阻塞结论下将修订版 PRD frontmatter `status` 置 `定稿`；结论分为 `可交付` / `可交付但有风险` / `阻塞`，写入 `pd-review-report`（frontmatter `verdict` 与正文结论一致）。
 
-## 输入
+## 交付与模板
 
-- 已确认的唯一 `feature-slug`
-- 当前 PRD
-- 上游 `feature brief`
-- 必要的 `project memo`
-- 已知约束、跨团队协作信息
-
-## 工作方式
-
-1. 先确认唯一 `feature-slug`，读取当前 campaign 显式绑定的 PRD、其引用的 `feature brief`，并补读最新 `project memo`；PRD 不存在 → 直接 `阻塞`
-2. 通读 PRD，识别目标、范围、规则、状态、验收是否完整
-3. 按 7 个维度评分；每一个低于 8 分的维度，直接修改 PRD。修订时按当前 `shared/templates/prd.md` 结构补齐行为规格（业务规则与处理逻辑 / 状态迁移表 / 字段级输入输出表 / 权限矩阵 / SM 埋点闭环），旧版本 PRD 缺这些结构的，一律补到当前结构，不保留结构性缺口
-4. 输出修订后的 PRD 与评审报告
-5. 修订完成且结论非阻塞：修订版 PRD frontmatter `status` 置 `定稿`（FR 编号「定稿后不复用、不重排」自此刻起算）；报告 frontmatter `verdict` 必须与正文「交付结论」一致。存量 PRD 缺 frontmatter 时，先按正文「文档信息」誊抄补全（只加 frontmatter 不动正文）再置值
-
-## 评审重点
-
-- 是否把关键决策错误地下放给实现阶段
-- 是否存在验收无法执行的问题
-- 行为覆盖抽检：随机抽一个字段（能否回答来源 / 空值 / 超限 / 谁能改）、抽一个状态（能否回答进入 / 迁出 / 允许操作）、抽一条 SM（能否指出验证它的埋点 / 日志事件）；答不出的，对应维度（Rule / State / Acceptance）不得高于 7 分
-
-## 交付结论规则
-
-- 若文档已可直接交接，结论为 `可交付`
-- 若文档可交接但仍有明确 concern，结论为 `可交付但有风险`
-- 若存在无法继续推进的核心缺口，结论为 `阻塞`
-
-## 边界
-
-- review 的核心动作是修订文档，不是罗列建议
-- 修订遵循 PRD 的语义契约边界：补行为规格（规则、状态、字段语义、权限、埋点闭环），不补存储结构、接口报文等实现设计
-- 不为了保留“作者原意”而放过明显缺口
-
-## 交付格式
-
-- 先用人话说交付结论：这份 PRD 能不能直接交给研发、这次改动了哪些关键处、为什么改；一句话说明当前处理的是哪个需求
-- 再输出改好的 PRD（章节结构仍须遵循 `shared/templates/prd.md`）
-- 最后输出 `pd-review-report`
-
-输出模板见本 skill 包内 `shared/templates/pd-review-report.md`（相对本 SKILL.md 为 `../shared/templates/pd-review-report.md`）。
-产出报告前必须先读取该文件，严格遵循其章节结构，不自行增删一级章节。
-模板文件的修改即时生效，无需重新生成 SKILL.md。
+- 先用人话说明交付结论、核心改动点与剩余 concern，再落盘修订版 PRD 与 `pd-review-report`。
+- 产出报告前读取 `../shared/templates/pd-review-report.md`；模板修改即时生效，无需重新生成 SKILL.md。

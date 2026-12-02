@@ -233,11 +233,6 @@ class SwimFixture(unittest.TestCase):
         self.assertIsNone(node["decision"])
         self.assertIn("缺少活动", node["contract_error"])
         self.assertEqual(node["human_note"], "")
-        facts = progress._summary_facts(p)
-        self.assertIn("卡点票", facts)
-        self.assertIn("契约错误", facts)
-        self.assertNotIn("旧备注", facts)
-        self.assertIn("复跑打回 2 次", facts)
 
     def test_tree_and_swim_project_same_active_decision(self):
         import subprocess
@@ -277,79 +272,15 @@ class SwimFixture(unittest.TestCase):
         self.assertIn("a" * 40, output.getvalue())
         self.assertNotIn("??:??", output.getvalue())
 
-    def test_call_llm_against_mock_server(self):
-        """_call_llm 走 OpenAI 兼容 /chat/completions 并取回 content"""
-        import http.server
-        import threading
-        seen = {}
-
-        class Mock(http.server.BaseHTTPRequestHandler):
-            def do_POST(self):
-                seen["auth"] = self.headers.get("authorization")
-                seen["path"] = self.path
-                body = json.dumps({"choices": [{"message": {"content": "摘要文本"}, "finish_reason": "stop"}]}).encode()
-                self.send_response(200)
-                self.send_header("content-type", "application/json")
-                self.send_header("content-length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *a):
-                pass
-
-        srv = http.server.HTTPServer(("127.0.0.1", 0), Mock)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        try:
-            out, finish = progress._call_llm(f"http://127.0.0.1:{srv.server_port}", "k", "m", "p")
-            self.assertEqual(out, "摘要文本")
-            self.assertEqual(finish, "stop")
-            self.assertEqual(seen["path"], "/chat/completions")
-            self.assertEqual(seen["auth"], "Bearer k")
-        finally:
-            srv.shutdown()
-            srv.server_close()
-
-    def test_summary_config_precedence(self):
-        """配置优先级：参数 > 环境变量 > 宿主 host.json /model（密钥回退同目录 local.env）"""
-        home = Path(self.tmp.name) / "home"
-        cfgdir = home / ".config" / "pandu"
-        cfgdir.mkdir(parents=True)
-        (cfgdir / "host.json").write_text(json.dumps(
-            {"model": {"base_url": "http://host", "model": "host-model",
-                       "api_key_ref_env": "PANDU_DEEPSEEK_API_KEY"}}), encoding="utf-8")
-        (cfgdir / "local.env").write_text(
-            "PANDU_DEEPSEEK_API_KEY=sk-file\nOTHER=1\n# comment\nBADLINE\n", encoding="utf-8")
-        args = SimpleNamespace(base_url=None, model=None, api_key=None)
-        self.assertEqual(progress._summary_config(args, home=home),
-                         ("http://host", "host-model", "sk-file"))
-        # 进程环境已有引用变量时优先于 local.env
-        saved = os.environ.get("PANDU_DEEPSEEK_API_KEY")
-        os.environ["PANDU_DEEPSEEK_API_KEY"] = "sk-env"
-        try:
-            self.assertEqual(progress._summary_config(args, home=home)[2], "sk-env")
-        finally:
-            if saved is None:
-                os.environ.pop("PANDU_DEEPSEEK_API_KEY", None)
-            else:
-                os.environ["PANDU_DEEPSEEK_API_KEY"] = saved
-        # 参数最高
-        self.assertEqual(progress._summary_config(
-            SimpleNamespace(base_url="http://arg", model="m2", api_key="k2"), home=home),
-            ("http://arg", "m2", "k2"))
-
-    def test_demo_creates_real_decision_packet_and_projection(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "demo"
-            progress.demo_command(SimpleNamespace(dir=str(root)))
-            packet = root / "pandu/dev/features/auth/session-login/decisions/dec-demo-oauth-retry.json"
-            data = json.loads(packet.read_text(encoding="utf-8"))
-            self.assertEqual(data["status"], "pending")
-            self.assertEqual(data["presentation"]["header"], "登录重试")
-            feature = root / "pandu/dev/features/auth/session-login"
-            issues = progress.load_issues(root / "pandu", feature, progress.load_events(feature), {})
-            issue = next(item for item in issues if item["id"] == "issue-007")
-            self.assertEqual(issue["decision"]["id"], "dec-demo-oauth-retry")
-            self.assertIsNone(issue["contract_error"])
+    def test_resume_pack_returns_compact_campaign_summary(self):
+        pack_all = progress.build_resume_pack(self.repo)
+        self.assertGreaterEqual(len(pack_all["campaigns"]), 1)
+        fdir = self.repo / "dev" / "features" / "模块A" / "需求甲"
+        pack = progress.build_resume_pack(self.repo, feature_dir=fdir)
+        self.assertEqual(len(pack["campaigns"]), 1)
+        camp = pack["campaigns"][0]
+        self.assertIn("in-progress", camp["counts"])
+        self.assertEqual(camp["in_progress"][0]["id"], "issue-001")
 
     def test_works_without_git(self):
         with tempfile.TemporaryDirectory() as bare:

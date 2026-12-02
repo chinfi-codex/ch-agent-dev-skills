@@ -175,11 +175,11 @@ def _lstat_snapshot(path, relative, xy):
 
 
 def _worktree_snapshot(worktree, status=None):
-    """Hash all changed/untracked/ignored files, including reproducible trees.
+    """Hash changed/untracked and non-reproducible ignored files.
 
-    Git may collapse an ignored directory to one ``!! dir/`` entry.  Walking the
-    actual tree is therefore required: a new cache or growing .logs file must
-    invalidate confirmation just like a source edit.
+    Reproducible build/dependency trees (node_modules, .venv, __pycache__, dist,
+    build, etc.) are recorded as a single lightweight marker instead of walking
+    and SHA256-hashing tens of thousands of cache files.
     """
     root = Path(worktree)
     status = _status_entries(root) if status is None else status
@@ -188,18 +188,29 @@ def _worktree_snapshot(worktree, status=None):
 
     def add(path, relative, xy):
         nonlocal visited
-        visited += 1
-        if visited > MAX_WALK_FILES:
-            raise CleanupError("worktree 文件过多，无法形成完整删除授权")
         relative = Path(relative).as_posix().rstrip("/")
         if not relative or relative == ".git":
             return
+        if xy == "!!" and _is_repro(relative):
+            snapshot.append({"path": relative, "xy": xy, "kind": "repro-ignored"})
+            return
+        visited += 1
+        if visited > MAX_WALK_FILES:
+            raise CleanupError("worktree 文件过多，无法形成完整删除授权")
         if path.is_dir() and not path.is_symlink():
             snapshot.append(_lstat_snapshot(path, relative, xy))
-            # Directory entries themselves are represented alongside children.
             for directory, dirnames, filenames in os.walk(path, topdown=True, followlinks=False):
-                dirnames[:] = sorted(d for d in dirnames if d != ".git")
-                for name in sorted(dirnames):
+                kept_dirs = []
+                for d in sorted(dirnames):
+                    if d == ".git":
+                        continue
+                    if xy == "!!" and d in REPRO_DIRS:
+                        rel_dir = (Path(relative) / (Path(directory) / d).relative_to(path)).as_posix()
+                        snapshot.append({"path": rel_dir, "xy": xy, "kind": "repro-ignored"})
+                        continue
+                    kept_dirs.append(d)
+                dirnames[:] = kept_dirs
+                for name in kept_dirs:
                     child = Path(directory) / name
                     child_rel = (Path(relative) / child.relative_to(path)).as_posix()
                     if child.is_symlink():

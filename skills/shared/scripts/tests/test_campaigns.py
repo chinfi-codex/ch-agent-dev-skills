@@ -344,30 +344,29 @@ class CampaignTest(unittest.TestCase):
         self.assertEqual(candidate['round'], 'retry-2')
 
     def test_decisions_and_discovery_ignore_sibling_and_archive(self):
-        f = self.fixture(decision_fixture.HumanDecisionTest)
-        original = f.issue_path.read_text()
+        f = self.fixture(decision_fixture.HumanDecisionV2Test)
+        feature_dir = f.repo / 'dev' / 'features' / 'mod' / 'slug'
         for name in ('a', 'b'):
-            directory = f.feature_dir / 'campaigns' / name
-            path = directory / 'issues' / f.issue_path.name
-            path.parent.mkdir(parents=True)
-            path.write_text(original)
-            envelope = f.envelope()
-            envelope['scope']['campaign'] = name
-            hd.request(f.repo, envelope, main_session=True, now=decision_fixture.T0)
-        self.assertEqual(len(hd.list(f.repo, active=True)), 2)
-        self.assertEqual(len(hd.list(f.repo, feature='mod/slug/campaigns/a', active=True)), 1)
-        self.assertEqual(hd.list(f.repo, feature='mod/slug', active=True), [])
-        self.assertEqual(len(hd.classify(f.repo)['issues']), 3)
-        archive = f.feature_dir / 'research' / 'old' / 'decisions'
+            directory = feature_dir / 'campaigns' / name
+            (directory / 'issues').mkdir(parents=True)
+            hd.ask(
+                f.repo, f'mod/slug/campaigns/{name}', issue='issue-001', kind='scope',
+                question='Need clarification on campaign scope?',
+                options=[{'id': 'opt-a', 'label': 'Keep scope'}, {'id': 'opt-b', 'label': 'Split ticket'}],
+                recommended='opt-a', reason='Verify campaign isolation.',
+            )
+        self.assertEqual(len(hd.list_decisions(f.repo, active=True)), 2)
+        self.assertEqual(len(hd.list_decisions(f.repo, feature='mod/slug/campaigns/a', active=True)), 1)
+        self.assertEqual(hd.list_decisions(f.repo, feature='mod/slug', active=True), [])
+        archive = feature_dir / 'research' / 'old' / 'decisions'
         archive.mkdir(parents=True)
-        packet = hd.list(f.repo, feature='mod/slug/campaigns/a')[0]
+        packet = hd.list_decisions(f.repo, feature='mod/slug/campaigns/a')[0]
         (archive / 'copy.json').write_text(json.dumps(packet))
-        self.assertEqual(len(hd.list(f.repo, active=True)), 2)
-        # No need for a config to exercise the authoritative file guard.
+        self.assertEqual(len(hd.list_decisions(f.repo, active=True)), 2)
         from unittest.mock import patch
         with patch.object(fc.importlib, 'import_module', side_effect=ImportError):
-            self.assertEqual(fc._active_decision_records(f.feature_dir), [])
-            self.assertEqual(len(fc._active_decision_records(f.feature_dir / 'campaigns/a')), 1)
+            self.assertEqual(fc._active_decision_records(feature_dir), [])
+            self.assertEqual(len(fc._active_decision_records(feature_dir / 'campaigns/a')), 1)
 
     def test_legacy_cleanup_and_contract_scan_do_not_merge_campaign_namespaces(self):
         f = self.fixture(gc_fixture.ArtifactGCTest)

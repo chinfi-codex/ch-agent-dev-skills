@@ -1004,6 +1004,19 @@ class CandidateVerificationTest(unittest.TestCase):
         self.assertEqual(document["identity"]["effort"], "identity-effort")
         self.assertEqual(document["identity"]["role"], "supervisor")
 
+    def test_run_candidate_deduplicates_fast_across_tickets_and_resumes_across_session(self):
+        with mock.patch.object(vi, "_execute", wraps=vi._execute) as execute:
+            code, out = self.call_candidate()
+        self.assertEqual(code, 0, out)
+        kinds = [call.args[0]["kind"] for call in execute.call_args_list]
+        self.assertEqual(kinds.count("dod"), 2)
+        self.assertEqual(kinds.count("fast"), 1, "fast suite should run once per frozen candidate")
+        # Cross-session --resume reuses passing tickets on the same frozen candidate.
+        with mock.patch.object(vi, "_execute", side_effect=AssertionError("must not re-execute")):
+            code, out = self.call_candidate("--resume", "--session", "new-supervisor-session")
+        self.assertEqual(code, 0, out)
+        self.assertIn("no commands re-executed", out)
+
 
 if __name__ == "__main__":
     unittest.main()

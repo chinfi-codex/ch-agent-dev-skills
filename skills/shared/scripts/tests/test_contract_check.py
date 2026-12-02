@@ -120,12 +120,11 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("GUIDE-1", result.stdout)
 
-    def test_guide_missing_or_stale_fails(self):
+    def test_manual_guide_edit_is_allowed_while_rules_remain_validated(self):
         self.write_rules()
         (self.root / "docs" / "ARCHITECTURE.md").write_text("hand edited\n", encoding="utf-8")
         result = self.check()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("stale or hand-edited", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_guide_valid_passes(self):
         self.write_rules()

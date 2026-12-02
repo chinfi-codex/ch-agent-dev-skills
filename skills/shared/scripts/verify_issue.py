@@ -315,7 +315,9 @@ def _reject_out_of_ticket_scope(task) -> None:
     command = task["command"]
     if tier in {"scoped", "full"} or re.search(r"(?:^|\s)--(?:tier|test-scope|scope)(?:=|\s+)(?:scoped|full)(?:\s|$)", command):
         raise VerificationError("%s attempts forbidden ticket-level scoped/full execution" % task["id"])
-    if re.search(r"(?:^|\s)(?:--(?:scoped|full)|scoped|full)(?:\s|$)", command):
+    if re.search(r"(?:^|\s)--(?:scoped|full)(?:\s|$)", command):
+        raise VerificationError("%s must not select scoped/full suites" % task["id"])
+    if task.get("kind") == "fast" and re.search(r"(?:^|\s)(?:scoped|full)(?:\s|$)", command):
         raise VerificationError("%s must not select scoped/full suites" % task["id"])
 
 
@@ -609,8 +611,35 @@ def _load_bug(path: Path):
         return None
 
 
+def _task_cache_key(before: dict, repo: Path, task: dict) -> tuple:
+    cwd = (repo / (task.get("cwd") or ".")).resolve()
+    return (
+        before["head"],
+        before["tree"],
+        task.get("kind"),
+        task.get("command"),
+        str(cwd),
+        task.get("expected_exit"),
+        task.get("expected_output") or "",
+        tuple(sorted(task.get("environment") or ())),
+        tuple(sorted(task.get("categories") or ())),
+        tuple(sorted(task.get("quarantine") or ())),
+        bool(task.get("non_gating", False)),
+    )
+
+
+def _clone_cached_record(cached_record: dict, raw_bytes: bytes, *, task: dict,
+                         runner: str, impl_dir: Path, generation: str) -> dict:
+    cloned = copy.deepcopy(cached_record)
+    cloned["id"] = task["id"]
+    cloned["runner"] = runner
+    cloned["raw_log"] = _write_raw(impl_dir, runner, task["id"], cloned.get("attempt", 1),
+                                   raw_bytes, generation)
+    return cloned
+
+
 def _run_tasks(*, issue_id, runner, base, repo, impl_dir, tasks, timeout, config, root,
-               identity, prepare=None, candidate_flow=None) -> dict:
+               identity, prepare=None, candidate_flow=None, command_cache=None) -> dict:
     """Execute frozen tasks in *repo* and persist one self-contained generation."""
     before = _snapshot(repo)
     document = _new_document(issue_id, runner, base, before, identity)
@@ -623,12 +652,24 @@ def _run_tasks(*, issue_id, runner, base, repo, impl_dir, tasks, timeout, config
     if prepare is not None:
         prepare(document, auxiliary_documents)
     if before["tracked_clean"] and not before["untracked_source"]:
+        gen = generation_of(document)
         for task in tasks:
+            cache_key = _task_cache_key(before, repo, task) if command_cache is not None else None
+            if cache_key is not None and cache_key in command_cache:
+                cached_rec, cached_bytes = command_cache[cache_key]
+                record = _clone_cached_record(cached_rec, cached_bytes, task=task,
+                                              runner=runner, impl_dir=impl_dir, generation=gen)
+                document["records"].append(record)
+                continue
             record = _execute(task, runner=runner, repo=repo, impl_dir=impl_dir,
                               head=before["head"], tree=before["tree"], timeout=timeout,
-                              config=config, root=root, generation=generation_of(document),
+                              config=config, root=root, generation=gen,
                               candidate_flow=candidate_flow)
             document["records"].append(record)
+            if (cache_key is not None and not record["timed_out"]
+                    and record["status"] not in {"load-flake"}):
+                raw_path = _artifact_path(impl_dir, record["raw_log"]["path"])
+                command_cache[cache_key] = (copy.deepcopy(record), raw_path.read_bytes())
             if record["timed_out"] and record["kind"] in {"dod", "fast"}:
                 try:
                     loaded = os.getloadavg()[0] > (os.cpu_count() or 1)
@@ -639,7 +680,7 @@ def _run_tasks(*, issue_id, runner, base, repo, impl_dir, tasks, timeout, config
                     retry = _execute(retry_task, runner=runner, repo=repo, impl_dir=impl_dir,
                                      head=before["head"], tree=before["tree"], timeout=timeout,
                                      config=config, root=root, attempt=2,
-                                     generation=generation_of(document), candidate_flow=candidate_flow)
+                                     generation=gen, candidate_flow=candidate_flow)
                     retry["retry_of"] = task["id"]
                     document["records"].append(retry)
                     if retry["pass"]:
@@ -986,9 +1027,10 @@ def write_evidence_and_manifest(impl_dir: Path, issue_id: str, primary=None,
                 view = json.loads(path.read_text(encoding="utf-8"))
                 break
     is_full_run = bool(primary and any(record.get("kind") == "fast" for record in primary.get("records", [])))
+    render_md = is_full_run and not primary.get("candidate_flow")
     if advance is None:
         advance = is_full_run and primary.get("pass") is True
-    if is_full_run:
+    if render_md:
         (impl_dir / ("evidence-%s.md" % issue_id)).write_text(
             render_evidence(primary, issue_id), encoding="utf-8")
     if primary is None:
@@ -1000,7 +1042,7 @@ def write_evidence_and_manifest(impl_dir: Path, issue_id: str, primary=None,
     status = "current" if advance else "superseded"
     supersedes = previous[1]["generation"] if previous else None
     manifest = _write_generation_manifest(
-        impl_dir, issue_id, primary, documents, status, supersedes, evidence=is_full_run)
+        impl_dir, issue_id, primary, documents, status, supersedes, evidence=render_md)
     if advance and previous:
         previous_path, previous_manifest = previous
         previous_manifest["status"] = "superseded"
@@ -1131,7 +1173,7 @@ def _task_sequence_errors(records, tasks, repo: Path):
 def validate_verification(document, document_path: Path, repo: Path,
                           expected_runner=None, expected_issue=None, require_fast=True,
                           expected_tasks=None, expected_candidate_flow=None,
-                          expected_identity=None):
+                          expected_identity=None, allow_identity_change=False):
     """Return validation errors; never trust the supplied top-level pass bit."""
     repo = Path(repo).resolve()
     document_path = Path(document_path).resolve()
@@ -1170,7 +1212,7 @@ def validate_verification(document, document_path: Path, repo: Path,
     if expected_candidate_flow is not None:
         if document.get("candidate_flow") != expected_candidate_flow:
             errors.append("candidate flow binding differs from the frozen candidate bytes/context")
-        if document.get("identity") != expected_identity:
+        if not allow_identity_change and document.get("identity") != expected_identity:
             errors.append("supervisor identity differs from the requested candidate run")
         tasks_by_id = {task["id"]: task for task in (expected_tasks or [])}
         for record in document["records"]:
@@ -1351,7 +1393,8 @@ def _candidate_entry(issue_id: str):
 
 
 def _candidate_entry_from_evidence(issue_id, path, repo, candidate_oid, candidate_tree,
-                                   base_dir, tasks, expected_flow=None, identity=None):
+                                   base_dir, tasks, expected_flow=None, identity=None,
+                                   allow_identity_change=False):
     """Read back one real verification and trust it only after full validation."""
     entry = _candidate_entry(issue_id)
     if not path.is_file():
@@ -1370,7 +1413,8 @@ def _candidate_entry_from_evidence(issue_id, path, repo, candidate_oid, candidat
     errors = validate_verification(document, path, repo, expected_runner="supervisor",
                                    expected_issue=issue_id, expected_tasks=tasks,
                                    expected_candidate_flow=expected_flow,
-                                   expected_identity=identity)
+                                   expected_identity=identity,
+                                   allow_identity_change=allow_identity_change)
     if errors:
         return entry, "; ".join(errors)
     if document.get("pass") is not True:
@@ -1437,7 +1481,7 @@ def _candidate_prior(base_dir: Path, frozen, plan_sha, output_dir):
 
 
 def _candidate_reuse_entry(previous, output, issue_id, tasks, repo, frozen, base_dir,
-                           expected_flow, identity):
+                           expected_flow, identity, allow_identity_change=False):
     """Return a prior entry only after recomputing its complete evidence chain."""
     if not isinstance(previous, dict) or output is None:
         return None, "no prior candidate generation"
@@ -1459,7 +1503,8 @@ def _candidate_reuse_entry(previous, output, issue_id, tasks, repo, frozen, base
         return None, "prior verification unreadable: %s" % exc
     entry, error = _candidate_entry_from_evidence(
         issue_id, path, repo, frozen["candidate"], frozen["candidate_tree"], base_dir, tasks,
-        expected_flow=expected_flow, identity=identity)
+        expected_flow=expected_flow, identity=identity,
+        allow_identity_change=allow_identity_change)
     if error:
         return None, error
     if entry != old:
@@ -1550,6 +1595,7 @@ def run_candidate(candidate=None, repo=None, output_dir=None, timeout=120.0, *,
         complete_prior = False
     entries = []
     reused = 0
+    command_cache = {}
     for item in frozen["issues"]:
         issue_id = item["id"]
         entry = _candidate_entry(issue_id)
@@ -1568,7 +1614,8 @@ def run_candidate(candidate=None, repo=None, output_dir=None, timeout=120.0, *,
             candidate_flow = json.dumps(flow, sort_keys=True)
             if resume and previous is not None:
                 reused_entry, reuse_error = _candidate_reuse_entry(
-                    previous, prior_output, issue_id, tasks, repo, frozen, base_dir, flow, identity)
+                    previous, prior_output, issue_id, tasks, repo, frozen, base_dir, flow, identity,
+                    allow_identity_change=True)
                 if reused_entry is not None:
                     entries[-1] = reused_entry
                     reused += 1
@@ -1578,7 +1625,8 @@ def run_candidate(candidate=None, repo=None, output_dir=None, timeout=120.0, *,
                       file=sys.stderr)
             _run_tasks(issue_id=issue_id, runner="supervisor", base=context["base"],
                        repo=repo, impl_dir=issue_dir, tasks=tasks, timeout=timeout,
-                       config=config, root=root, identity=identity, candidate_flow=candidate_flow)
+                       config=config, root=root, identity=identity, candidate_flow=candidate_flow,
+                       command_cache=command_cache)
             state_error = _candidate_repo_error(repo, frozen)
             entry, error = _candidate_entry_from_evidence(
                 issue_id, issue_dir / "verification-supervisor.json", repo,

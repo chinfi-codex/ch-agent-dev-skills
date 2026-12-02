@@ -1013,265 +1013,8 @@ def resolve_projects(args):
         if (d / "dev" / "features").is_dir():
             return [(d.name, str(d))]
     print("定位不到项目：在项目仓库根目录直接运行，或用 --repo 指定仓库根，或用 --registry 指定注册表。\n"
-          "想先看效果：progress.py demo DIR 生成演示工作区。", file=sys.stderr)
+          "", file=sys.stderr)
     sys.exit(2)
-
-
-# ---------- demo 工作区 ----------
-
-def put(path, content, ago_min=0, now=None):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
-    if ago_min and now:
-        t = now - ago_min * 60
-        os.utime(path, (t, t))
-
-
-def ts_ago(minutes, now):
-    return datetime.fromtimestamp(now - minutes * 60).strftime("%Y-%m-%d %H:%M")
-
-
-def issue_md(id, title, status, extra=""):
-    return f"""---
-issue-id: {id}
-title: {title}
-status: {status}
-{extra}---
-正文略（原型演示数据）。
-"""
-
-
-def demo_command(args):
-    import shutil
-    root = Path(args.dir).resolve()
-    if root.exists():
-        shutil.rmtree(root)
-    root.mkdir(parents=True)
-    now = time.time()
-
-    def sh(cmd, cwd, env=None):
-        return subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True, timeout=15)
-
-    def git_env(ago):
-        t = datetime.fromtimestamp(now - ago * 60).strftime("%Y-%m-%dT%H:%M:%S")
-        return {**os.environ,
-                "GIT_AUTHOR_NAME": "demo", "GIT_AUTHOR_EMAIL": "demo@local",
-                "GIT_COMMITTER_NAME": "demo", "GIT_COMMITTER_EMAIL": "demo@local",
-                "GIT_AUTHOR_DATE": t, "GIT_COMMITTER_DATE": t}
-
-    def put(path, content, ago_min=0):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-        if ago_min:
-            t = now - ago_min * 60
-            os.utime(path, (t, t))
-
-    def write_journal(feat_dir, ev):
-        with open(feat_dir / JOURNAL_NAME, "w", encoding="utf-8") as f:
-            for ago, e in ev:
-                e = {"ts": ts_ago(ago, now), **e}
-                if "event_id" not in e:
-                    material = json.dumps(e, ensure_ascii=False, sort_keys=True).encode("utf-8")
-                    e["event_id"] = "demo-" + hashlib.sha256(material).hexdigest()[:24]
-                f.write(json.dumps(e, ensure_ascii=False) + "\n")
-
-    # 注册表
-    (root / "progress.projects.yml").write_text(
-        f"projects:\n  - name: pandu\n    path: {root / 'pandu'}\n"
-        f"  - name: nova\n    path: {root / 'nova'}\n", encoding="utf-8")
-
-    # ================= pandu（真 git 仓库：分支树 / worktree / ahead-behind 可看） =================
-    repo = root / "pandu"
-    feat = repo / "dev" / "features" / "auth" / "session-login"
-    feat2 = repo / "dev" / "features" / "auth" / "password-reset"
-
-    issues = [
-        ("issue-001", "登录表单与校验", "done", ""),
-        ("issue-002", "会话签发与刷新", "done", ""),
-        ("issue-003", "会话滑动过期与并发登出", "in-progress",
-         "verify-fails: 1\ndispatch:\n  host: codex\n  model: gpt-5.2\n"
-         "  dispatched-at: '" + ts_ago(95, now) + "'\n  attempts: 2\n"),
-        ("issue-004", "登录限流与验证码", "done", ""),
-        ("issue-005", "登录失败重试退避", "in-progress",
-         "dispatch:\n  host: zcode\n  model: glm-4.7\n"
-         "  dispatched-at: '" + ts_ago(125, now) + "'\n  attempts: 1\n"),
-        ("issue-006", "登录审计日志", "confirmed", "blocked-by: [issue-003]\n"),
-        ("issue-007", "第三方 OAuth 接入", "needs-human", ""),
-        ("issue-008", "登录页埋点", "mr-submitted", ""),
-    ]
-    for iid, title, st, extra in issues:
-        put(feat / "issues" / f"{iid}.md", issue_md(iid, title, st, extra))
-    for iid, title, st in [("issue-101", "重置链接签发", "done"),
-                           ("issue-102", "重置频率限制", "in-review")]:
-        put(feat2 / "issues" / f"{iid}.md", issue_md(iid, title, st))
-
-    put(feat / "impl" / "issue-003" / "impl-log-issue-003.md", """# impl-log issue-003（原型演示）
-
-## 做了什么
-滑动过期窗口 + 并发登出广播，见红证据已登记。
-
-## 轮次记录
-- 第1轮：实现滑动过期；见红 test_session_expiry 首跑失败（断言失败，指向预期行为差异）
-- 第2轮：修复复跑失败项 test_checkout——时间源改为注入，退出码全绿
-""", 6)
-    put(feat / "impl" / "issue-005" / "impl-log-issue-005.md", """# impl-log issue-005（原型演示）
-
-## 轮次记录
-- 第1轮：实现基础退避重试
-- 第2轮：自修复重试限流（退避 30s 重跑，等待窗口锁）
-""", 40)
-    put(feat / "reviews" / "issue-007" / "issue-007-review-round-1.md", "# 评审第 1 轮：BLOCKER 2 处\n", 80)
-    put(feat / "reviews" / "issue-007" / "issue-007-review-round-2.md", "# 评审第 2 轮：BLOCKER 分歧未决\n", 35)
-    put(feat / "reviews" / "issue-003" / "issue-003-review-round-1.md", "# 评审第 1 轮（首次派发后）\n", 100)
-
-    write_journal(feat, [
-        (285, {"event": "dispatch", "issue": "issue-001", "host": "codex", "model": "gpt-5.2", "attempts": 1}),
-        (270, {"event": "dispatch", "issue": "issue-002", "host": "zcode", "model": "glm-4.7", "attempts": 1}),
-        (255, {"event": "dispatch", "issue": "issue-004", "host": "claude", "model": "opus-4.6", "attempts": 1}),
-        (240, {"event": "dispatch", "issue": "issue-008", "host": "codex", "model": "gpt-5.2", "attempts": 1}),
-        (210, {"event": "merged", "issue": "issue-001", "host": "codex", "model": "gpt-5.2", "commit": "c3d4e5f"}),
-        (195, {"event": "merged", "issue": "issue-002", "host": "zcode", "model": "glm-4.7", "commit": "7a8b9c0"}),
-        (165, {"event": "merged", "issue": "issue-004", "host": "claude", "model": "opus-4.6", "commit": "1d2e3f4"}),
-        (160, {"event": "dispatch", "issue": "issue-003", "host": "codex", "model": "gpt-5.2", "attempts": 1}),
-        (145, {"event": "dispatch", "issue": "issue-007", "host": "claude", "model": "opus-4.6", "attempts": 1}),
-        (125, {"event": "dispatch", "issue": "issue-005", "host": "zcode", "model": "glm-4.7", "attempts": 1}),
-        (100, {"event": "verify-fail", "issue": "issue-003", "host": "codex", "n": 1, "note": "复跑 test_checkout 失败，打回"}),
-        (95, {"event": "dispatch", "issue": "issue-003", "host": "codex", "model": "gpt-5.2", "attempts": 2}),
-        (45, {"event": "returned", "issue": "issue-008", "note": "评审 pass-with-notes"}),
-        (42, {"event": "mr-submitted", "issue": "issue-008", "note": "MR !12"}),
-        (35, {"event": "needs-human", "issue": "issue-007", "note": "BLOCKER 分歧：会话过期策略"}),
-        (30, {"event": "digest", "note": "无人值守心跳：3/8 合并 · 2 在跑 · 1 等你"}),
-    ])
-    write_journal(feat2, [
-        (180, {"event": "dispatch", "issue": "issue-101", "host": "zcode", "model": "deepseek-v4", "attempts": 1}),
-        (120, {"event": "merged", "issue": "issue-101", "host": "zcode", "model": "deepseek-v4", "commit": "9aa001"}),
-        (90, {"event": "dispatch", "issue": "issue-102", "host": "kimi", "model": "kimi-v2", "attempts": 1}),
-    ])
-
-    put(repo / "dev" / "agents-config.md", "---\nmain-branch: main\nreview-round-alert: 3\n---\n（原型演示配置）\n")
-    put(repo / ".gitignore", ".worktrees/\ndev\n")
-    put(repo / "README.md", "pandu 原型演示仓库\n")
-    if sh(["git", "init", "-q", "-b", "main"], repo).returncode != 0:
-        sh(["git", "init", "-q"], repo)
-        sh(["git", "symbolic-ref", "HEAD", "refs/heads/main"], repo)
-    sh(["git", "add", "-A"], repo, git_env(300))
-    sh(["git", "commit", "-q", "-m", "init"], repo, git_env(300))
-    # main 前进一次（在制分支按基线冻结不追 main → 分支树显示 ↓1）
-    put(repo / "README.md", "pandu 原型演示仓库\n\nchore: main 前进\n")
-    sh(["git", "add", "-A"], repo, git_env(20))
-    sh(["git", "commit", "-q", "-m", "chore"], repo, git_env(20))
-
-    # needs-human 的演示必须有真实决策包；事件备注只保留历史，不再充当路由真源。
-    import human_decision as hd
-    decision_issue = feat / "issues" / "issue-007.md"
-    decision_report = feat / "reviews" / "issue-007" / "issue-007-review-round-2.md"
-    decision_head = sh(["git", "rev-parse", "HEAD"], repo).stdout.strip()
-    hd.request(repo, {
-        "schema": hd.SCHEMA,
-        "id": "dec-demo-oauth-retry",
-        "scope": {"repo": ".", "feature": "auth/session-login", "issue": "issue-007"},
-        "source": {"host": "claude-code", "skill": "implement", "role": "development",
-                   "dispatch_id": "dispatch-demo-007", "session_id": "session-demo-007",
-                   "parent_session_id": "session-demo-main"},
-        "basis": {
-            "issue_sha256": hashlib.sha256(decision_issue.read_bytes()).hexdigest(),
-            "head_commit": decision_head,
-            "report_sha256": hashlib.sha256(decision_report.read_bytes()).hexdigest(),
-        },
-        "question": {
-            "context": "第三方登录失败后可能重复创建会话，评审对是否保留自动重试存在分歧。",
-            "decision": "本次要保留重试并增加防重复创建，还是先关闭自动重试？",
-            "why": "这会影响用户登录行为和后续数据核对，不能由实现会话自行决定。",
-            "recommendation": "guard",
-            "options": [
-                {"id": "guard", "label": "增加防重复创建",
-                 "description": "保留自动重试，只修改会话创建逻辑并补充重复请求验收。",
-                 "route": {"action": "continue", "strategy": "resume", "role": "development",
-                           "tier": "default", "next_status": "in-progress",
-                           "prompt": "继续实现防重复创建并复验。", "operation": None}},
-                {"id": "pause", "label": "先关闭自动重试",
-                 "description": "改动较小，但登录失败后需要用户重新操作。",
-                 "route": {"action": "continue", "strategy": "redispatch", "role": "development",
-                           "tier": "default", "next_status": "in-progress",
-                           "prompt": "关闭自动重试并复验登录行为。", "operation": None}},
-                {"id": "defer", "label": "暂缓这张票",
-                 "description": "保留当前分支和依赖关系，确认方向后再继续。",
-                 "route": {"action": "defer", "strategy": "none", "role": None, "tier": None,
-                           "next_status": "deferred", "prompt": None, "operation": None}},
-            ],
-        },
-        "evidence": [{"path": decision_report.relative_to(repo).as_posix(),
-                      "sha256": hashlib.sha256(decision_report.read_bytes()).hexdigest(),
-                      "summary": "第二轮评审对重试策略的分歧。"}],
-        "presentation": {"header": "登录重试"},
-        "expires_at": None,
-    }, main_session=True, unattended=True)
-
-    def make_branch(iid, branch, files, ago, dirty_file=None):
-        wt = repo / ".worktrees" / iid
-        sh(["git", "worktree", "add", "-q", "-b", branch, str(wt), "main"], repo)
-        # checkout 产物的 mtime 是创建时刻，统一回溯到开工前，避免污染活性探针
-        t_old = now - (ago + 10) * 60
-        for dp, dns, fns in os.walk(wt):
-            dns[:] = [d for d in dns if d != ".git"]
-            for fn in fns:
-                p = Path(dp) / fn
-                if not p.is_symlink():
-                    os.utime(p, (t_old, t_old))
-        for rel, content in files.items():
-            put(wt / rel, content, ago)
-        sh(["git", "add", "-A"], wt, git_env(ago))
-        sh(["git", "commit", "-q", "-m", f"wip {iid}"], wt, git_env(ago))
-        if dirty_file:
-            put(wt / dirty_file, "（未提交草稿）\n", 2)
-        try:
-            (wt / "dev").symlink_to("../../dev")
-        except OSError:
-            pass
-
-    make_branch("issue-003", "feat/session-login-issue-003",
-                {"src/auth/session.py": "def sliding_expiry(sess): ...\n",
-                 "src/auth/logout.py": "def broadcast_logout(uid): ...\n"}, 4,
-                dirty_file="src/auth/NOTES.md")
-    make_branch("issue-005", "feat/session-login-issue-005",
-                {"src/auth/retry.py": "def backoff_retry(fn, n): ...\n"}, 40)
-    make_branch("issue-008", "feat/session-login-issue-008",
-                {"src/track/login_page.py": "def track_login(uid): ...\n"}, 42)
-    # main 再前进（此后建的分支不落后，之前的在制分支 ↓1）
-    put(repo / "README.md", "pandu 原型演示仓库\n\nchore: main 前进\ndocs: 接口现行态表更新\n")
-    sh(["git", "add", "-A"], repo, git_env(1))
-    sh(["git", "commit", "-q", "-m", "docs"], repo, git_env(1))
-    # 已完成票的残留分支（worktree 已清、分支未删）
-    sh(["git", "branch", "feat/session-login-issue-004", "main"], repo)
-    # 无对应票的孤儿分支
-    sh(["git", "branch", "feat/session-login-issue-099", "main"], repo)
-
-    # ================= nova（非 git 仓库：视图优雅降级） =================
-    repo2 = root / "nova"
-    nfeat = repo2 / "dev" / "features" / "billing" / "export-center"
-    for i, (iid, title) in enumerate([
-        ("issue-001", "导出任务队列"), ("issue-002", "CSV 分片写出"),
-        ("issue-003", "导出进度回执"), ("issue-004", "失败重试与告警"),
-        ("issue-005", "导出中心前端页"),
-    ]):
-        put(nfeat / "issues" / f"{iid}.md", issue_md(iid, title, "done"))
-    ev2 = []
-    for k, (host, model) in enumerate([("codex", "gpt-5.2"), ("zcode", "glm-4.7"), ("claude", "opus-4.6"),
-                                       ("zcode", "deepseek-v4"), ("codex", "gpt-5.2")]):
-        ev2.append((1500 - k * 140, {"event": "dispatch", "issue": f"issue-00{k+1}", "host": host, "model": model, "attempts": 1}))
-        ev2.append((1430 - k * 140, {"event": "merged", "issue": f"issue-00{k+1}", "host": host, "commit": f"abc00{k+1}"}))
-    ev2.append((60, {"event": "digest", "note": "5/5 全部合并，收尾总结已发"}))
-    write_journal(nfeat, ev2)
-
-    print(f"演示工作区已生成：{root}\n"
-          f"\n单仓库用法（推荐，日常就这一种）：\n"
-          f"  cd {root / 'pandu'}\n"
-          f"  python3 " + str(Path(__file__).resolve()) + "            # 状态句（需求/票进度）\n"
-          f"  python3 " + str(Path(__file__).resolve()) + " tree       # 分支树\n"
-          f"  python3 " + str(Path(__file__).resolve()) + " hosts      # 跨 agent 聚合\n"
-          f"  python3 " + str(Path(__file__).resolve()) + " replay     # 事件流回放\n"
-          f"\n跨项目用法（可选）：\n"
-          f"  python3 " + str(Path(__file__).resolve()) + f" status --registry {root / 'progress.projects.yml'}")
 
 
 
@@ -1750,131 +1493,91 @@ def swim_command(args):
     print(_json.dumps(build_swim_payload(repo), ensure_ascii=False))
 
 
-# ---------- 开发摘要（宿主模型生成项目管理总结） ----------
-
-_SUMMARY_PROMPT = (
-    "你是多宿主 AI 开发调度的项目管理助手。下面是「开发中」视图的真实数据事实（可能被截断）。"
-    "只基于这些事实，输出一份中文项目管理摘要，包含四段："
-    "【整体进展】一两句；【各需求】每个开发中需求一行，写阶段与进展；"
-    "【卡点与风险】等人/复跑打回/长期无分支的待合并票/跨需求依赖缺失等，无则写「无」；"
-    "【建议关注】最多三条。总计不超过 300 字，直接给结论，不写开场白和免责声明。\n\n=== 事实 ===\n"
-)
 
 
-def _summary_facts(payload):
-    """把泳道 payload 压成模型可读的事实清单（截断保护 6000 字）。"""
-    st = payload["stats"]
-    queued = sum((f["counts"].get("ready") or 0) for f in payload["features"] if f["active"])
-    lines = [f"仓库：{payload['repo']}；快照：{payload['generated_label']}；"
-             f"开发中需求 {st['developing_features']} 个；在制票 {st['active_issues']} 张；"
-             f"待派发 {queued} 张；跨需求依赖可解析 {st['resolved_cross']}、待核对 {st['unresolved_cross']}；"
-             f"里程碑引用 {st['milestone_refs']} 条"]
-    for f in payload["features"]:
-        if not f["active"]:
+# ---------- 冷启动续跑摘要包（resume-pack） ----------
+
+def build_resume_pack(repo, feature_dir=None):
+    """Compact cold-start context pack for a resumed/new session (replaces full re-reads)."""
+    repo = Path(repo).resolve()
+    features = [Path(feature_dir).resolve()] if feature_dir else find_features(repo)
+    campaigns = []
+    for feat in features:
+        if not feat.is_dir():
             continue
-        c = f["counts"]
-        progress = f"{c.get('done', 0)}/{c.get('total', 0)} 已验收"
-        if c.get("merged"):
-            progress += f"，{c['merged']} 已合入待验收"
-        lines.append(f"需求 {f['slug']}（{f['module']}）：{progress}")
-        for i in f["issues"]:
-            if i["status"] not in CANON_STATUSES and i["status"] != "confirmed":
-                continue
-            bits = [STATUS_LABEL.get(i["status"], i["status"])]
-            if i.get("branch"):
-                bits.append("分支 " + str(i["branch"]))
-            hosts = "、".join(sorted({a["host"] + "·" + a["source"] for a in i.get("agents", [])})) or "未绑定"
-            bits.append(hosts)
-            if i.get("verify_fails"):
-                bits.append(f"复跑打回 {i['verify_fails']} 次")
-            if i.get("review_rounds"):
-                bits.append(f"评审第 {i['review_rounds']} 轮")
-            if i.get("contract_error"):
-                bits.append("决定包契约错误：" + str(i["contract_error"])[:100])
-            elif i.get("human_note"):
-                bits.append("等人决定：" + str(i["human_note"])[:80])
-            lines.append(f"  - {i['id']} {str(i['title'])[:40]}：{'；'.join(bits)}")
-    unresolved = [e["ref"] for e in payload["dependencies"]
-                  if e["kind"] in ("external", "body") and not e["resolved"]]
-    if unresolved:
-        lines.append("待核对跨需求引用：" + "、".join(str(x) for x in unresolved[:8]))
-    return "\n".join(lines)[:6000]
+        events = load_events(feat)
+        issues = load_issues(repo, feat, events, {})
+        counts = {}
+        in_progress, next_runnable, merged_ids = [], [], []
+        done_or_merged = {item["id"] for item in issues if item.get("status") in ("merged", "done")}
+        for item in issues:
+            st = item.get("status") or "unknown"
+            counts[st] = counts.get(st, 0) + 1
+            if st in ("in-progress", "needs-human"):
+                in_progress.append({"id": item["id"], "status": st, "title": item.get("title", ""), "path": item.get("issue_path")})
+            elif st == "confirmed":
+                deps = item.get("blocked_by") or []
+                if all(d in done_or_merged for d in deps):
+                    next_runnable.append({"id": item["id"], "title": item.get("title", ""), "path": item.get("issue_path")})
+            elif st == "merged":
+                merged_ids.append(item["id"])
+        active_decisions = []
+        try:
+            import artifact_scope, human_decision
+            scope = artifact_scope.scope_key(feat)
+            active_decisions = [
+                {"id": d.get("id"), "status": d.get("status"), "issue": (d.get("scope") or {}).get("issue"), "question": d.get("question")}
+                for d in human_decision.active_for_feature(repo, scope)
+            ]
+        except Exception:
+            pass
+        cand_info = None
+        cand_path = feat / "integration" / "candidate.json"
+        if cand_path.is_file():
+            try:
+                cand = json.loads(cand_path.read_text(encoding="utf-8"))
+                cand_info = {
+                    "candidate": cand.get("candidate"),
+                    "branch": cand.get("integration_branch"),
+                    "mode": cand.get("mode"),
+                    "merged_commit": cand.get("merged_commit"),
+                }
+            except (OSError, ValueError):
+                pass
+        open_findings = []
+        rr_path = feat / "integration" / "review-receipt.json"
+        if rr_path.is_file():
+            try:
+                rr_doc = json.loads(rr_path.read_text(encoding="utf-8"))
+                open_findings = [
+                    {"id": f.get("id"), "severity": f.get("severity"), "location": f.get("location"), "message": f.get("message")}
+                    for f in (rr_doc.get("findings") or []) if f.get("status") != "closed"
+                ]
+            except (OSError, ValueError):
+                pass
+        specs = sorted(str(s.relative_to(repo)) for s in feat.glob("*tech-spec*.md"))
+        plan_file = feat / "acceptance-plan.yaml"
+        campaigns.append({
+            "feature_dir": str(feat.relative_to(repo)) if feat.is_relative_to(repo) else str(feat),
+            "counts": counts,
+            "in_progress": in_progress,
+            "next_runnable": next_runnable,
+            "merged": merged_ids,
+            "active_decisions": active_decisions,
+            "latest_candidate": cand_info,
+            "open_findings": open_findings,
+            "key_files": specs + ([str(plan_file.relative_to(repo))] if plan_file.is_file() else []),
+        })
+    return {"repo": str(repo), "campaigns": campaigns}
 
 
-def _read_env_file(path):
-    """KEY=VALUE 行解析（pandu 本地部署 local.env 形态）；文件缺失或坏行忽略。"""
-    out = {}
-    try:
-        for line in Path(path).read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, _, v = line.partition("=")
-            out[k.strip()] = v.strip().strip("'\"")
-    except OSError:
-        pass
-    return out
-
-
-def _summary_config(args, home=None):
-    """解析摘要模型配置：参数 > CH_PROGRESS_SUMMARY_* 环境变量 > 宿主配置 host.json /model
-    （api_key 按 api_key_ref_env 先查进程环境，再回退同目录 local.env）。"""
-    home = Path(home) if home else Path.home()
-    host = {}
-    try:
-        host = json.loads((home / ".config" / "pandu" / "host.json").read_text(encoding="utf-8")).get("model") or {}
-    except (OSError, json.JSONDecodeError, ValueError):
-        pass
-    base = (getattr(args, "base_url", None) or os.environ.get("CH_PROGRESS_SUMMARY_BASE_URL")
-            or host.get("base_url"))
-    model = (getattr(args, "model", None) or os.environ.get("CH_PROGRESS_SUMMARY_MODEL")
-             or host.get("model"))
-    ref = host.get("api_key_ref_env")
-    key = (getattr(args, "api_key", None) or os.environ.get("CH_PROGRESS_SUMMARY_API_KEY")
-           or (os.environ.get(ref) if ref else None))
-    if not key and ref:
-        key = _read_env_file(home / ".config" / "pandu" / "local.env").get(ref)
-    return base, model, key
-
-
-def _call_llm(base_url, api_key, model, prompt, timeout=90):
-    # deepseek-flash 等推理模型先产出 reasoning_content 再给正文：预算不足会 length 截断、正文为空。
-    # 返回 (正文, finish_reason)，截断状态交给调用方生成可诊断的报错。
-    req = urllib.request.Request(
-        base_url.rstrip("/") + "/chat/completions",
-        data=json.dumps({"model": model, "temperature": 0.3, "max_tokens": 8000,
-                         "messages": [{"role": "user", "content": prompt}]}).encode("utf-8"),
-        headers={"content-type": "application/json", "authorization": "Bearer " + api_key},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    choice = (data.get("choices") or [{}])[0]
-    msg = choice.get("message", {}) or {}
-    return (msg.get("content") or "").strip(), choice.get("finish_reason") or ""
-
-
-def summary_command(args):
+def resume_pack_command(args):
     repo = pick_repo(args)
-    out = {"repo": repo.name, "generated": time.time()}
-    base, model, key = _summary_config(args)
-    if not (base and model and key):
-        out.update(ok=False, error="未配置总结模型：需要 base_url/model/api_key"
-                   "（命令行参数、CH_PROGRESS_SUMMARY_* 环境变量，或宿主配置 host.json /model）")
-        print(json.dumps(out, ensure_ascii=False))
-        sys.exit(1)
-    try:
-        text, finish = _call_llm(base, key, model, _SUMMARY_PROMPT + _summary_facts(build_swim_payload(repo)))
-    except (urllib.error.URLError, urllib.error.HTTPError, OSError, KeyError, ValueError) as exc:
-        out.update(ok=False, error=f"模型调用失败：{exc}")
-        print(json.dumps(out, ensure_ascii=False))
-        sys.exit(1)
-    if not text:
-        reason = "（finish_reason: length，推理未在预算内完成）" if finish == "length" else f"（finish_reason: {finish or '未知'}）"
-        out.update(ok=False, error="模型返回正文为空" + reason + "；请重试，或在插件配置把 summary.model 换成非推理模型")
-        print(json.dumps(out, ensure_ascii=False))
-        sys.exit(1)
-    out.update(ok=True, summary=text, model=model)
-    print(json.dumps(out, ensure_ascii=False))
+    pack = build_resume_pack(repo, feature_dir=args.feature_dir)
+    if args.verbose:
+        print(json.dumps(pack, ensure_ascii=False, indent=2))
+    else:
+        print(json.dumps(pack, ensure_ascii=False, separators=(",", ":")))
 
 
 # ---------- 授权清场与崩溃恢复（永不合并代码） ----------
@@ -2144,12 +1847,11 @@ def main():
     p9.add_argument("--repo", help="仓库根目录（默认从当前目录向上找）")
     p9.set_defaults(func=swim_command)
 
-    p10 = sub.add_parser("summary", help="宿主模型生成开发摘要（项目管理视角）")
+    p10 = sub.add_parser("resume-pack", help="冷启动续跑紧凑上下文包（替代全量重读与事件回放）")
     p10.add_argument("--repo", help="仓库根目录（默认从当前目录向上找）")
-    p10.add_argument("--base-url", help="OpenAI 兼容端点（缺省读环境变量/宿主配置）")
-    p10.add_argument("--model", help="模型名（缺省读环境变量/宿主配置）")
-    p10.add_argument("--api-key", help="API Key（缺省读环境变量；优先用环境变量传密钥）")
-    p10.set_defaults(func=summary_command)
+    p10.add_argument("--feature-dir", help="限定单个 campaign 目录")
+    p10.add_argument("--verbose", action="store_true")
+    p10.set_defaults(func=resume_pack_command)
 
     p7 = sub.add_parser("close-and-clean", help="授权收尾/丢弃清理与 merged 票释放 worktree：默认 preview；apply 需 operation-id + confirm")
     p7.add_argument("--repo", help="仓库根目录（默认从当前目录向上找）")
@@ -2163,9 +1865,7 @@ def main():
     p7.add_argument("--confirm", help="preview 返回的完整状态确认指纹")
     p7.set_defaults(func=close_clean_command)
 
-    p5 = sub.add_parser("demo", help="生成演示工作区")
-    p5.add_argument("dir")
-    p5.set_defaults(func=demo_command)
+
 
     p8 = sub.add_parser("reconcile", help="默认只读聚合 cleanup/delivery/human_decision/runtime；--apply 需显式 --kind")
     p8.add_argument("--repo", help="仓库根目录（默认从当前目录向上找）")

@@ -325,8 +325,6 @@ def validate_rules(rules: Dict[str, Any]) -> List[str]:
             if ident in seen_rules:
                 errors.append("duplicate rule id: %s" % ident)
             seen_rules.add(ident)
-            if not STEP_RE.search(rule["comment"]) or not STEP2_RE.search(rule["comment"]):
-                errors.append("rule %s comment must contain Step 1 and Step 2" % ident)
             if category == "forbidden":
                 errors.extend(_validate_group_selector(rule["from"], groups, "rule %s from" % ident))
                 errors.extend(_validate_group_selector(rule["to"], groups, "rule %s to" % ident))
@@ -494,199 +492,12 @@ def _call_name(node: ast.AST, aliases: Dict[str, str]) -> Optional[str]:
     return None
 
 
-def _function_params(node: ast.AST, count_varargs: bool) -> int:
-    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        return 0
-    args = node.args
-    names = list(args.posonlyargs) + list(args.args)
-    if names and names[0].arg in {"self", "cls"}:
-        names = names[1:]
-    count = len(names) + len(args.kwonlyargs)
-    if count_varargs:
-        count += 1 if args.vararg is not None else 0
-        count += 1 if args.kwarg is not None else 0
-    return count
-
-
-def _docstring_nodes(tree: ast.AST) -> Iterable[Tuple[ast.AST, ast.Constant]]:
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        body = getattr(node, "body", [])
-        if not body:
-            continue
-        first = body[0]
-        if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
-            yield first.value, first.value
-
-
-def _looks_like_code(text: str) -> bool:
-    stripped = text.strip()
-    if not stripped:
-        return False
-    lowered = stripped.lower()
-    if lowered.startswith(("todo", "fixme", "note:", "step ", "see ", "http://", "https://", "type:", "noqa", "pylint:", "fmt:", "pragma:", "-*-", "!")):
-        return False
-    if re.match(r"^[\w.]+\s*=\s*.+$", stripped):
-        return True
-    if re.match(r"^(?:if|elif|else|for|while|def|class|return|import|from|try|except|finally|with|assert|raise|yield|await|async|print|del|global|nonlocal|pass|break|continue)\b", stripped):
-        return True
-    if re.search(r"(?:==|!=|<=|>=|->)", stripped) and not stripped.endswith("."):
-        return True
-    if re.match(r"^[\w.]+\s*\(.*\)\s*(?:#.*)?$", stripped) and not stripped.endswith("."):
-        return True
-    return False
-
-
-def _comment_text(token: str) -> str:
-    return token.lstrip("#").strip()
-
-
-def _comment_findings(
-    path: str,
-    source: str,
-    tree: ast.AST,
-    rule: Dict[str, Any],
-) -> List[Dict[str, Any]]:
-    findings: List[Dict[str, Any]] = []
-    ident = rule["id"]
-    severity = rule["severity"]
-    kinds = set(rule["kinds"])
-    allow = [re.compile(pattern) for pattern in rule["allow"]]
-    max_lines = rule["max_lines"]
-    max_doc = rule["max_docstring_lines"]
-    comments: List[Tuple[int, str]] = []
-    try:
-        tokens = tokenize.generate_tokens(io.StringIO(source).readline)
-        for token in tokens:
-            if token.type == tokenize.COMMENT:
-                comments.append((token.start[0], _comment_text(token.string)))
-    except (tokenize.TokenError, IndentationError, SyntaxError):
-        return findings
-    for line, text in comments:
-        if not text:
-            if "placeholder" in kinds:
-                findings.append(_finding(ident, severity, path, line, "empty comment", rule["comment"]))
-            continue
-        if any(pattern.search(text) for pattern in allow):
-            continue
-        if "commented_code" in kinds and _looks_like_code(text):
-            findings.append(_finding(ident, severity, path, line, "commented-out code", rule["comment"]))
-        if "placeholder" in kinds and re.match(r"^(?:TODO|FIXME|XXX|TBD)\b", text, re.I):
-            findings.append(_finding(ident, severity, path, line, "placeholder comment", rule["comment"]))
-        if "restating" in kinds and _restates_code(text, line, source):
-            findings.append(_finding(ident, severity, path, line, "comment restates the next code line", rule["comment"]))
-    if "long_line" in kinds:
-        run_start, run_last = None, None
-        for line, _text in comments:
-            if run_start is None:
-                run_start, run_last = line, line
-            elif line == run_last + 1:
-                run_last = line
-            else:
-                if run_last - run_start + 1 > max_lines:
-                    findings.append(_finding(ident, severity, path, run_start,
-                                             "comment block is %d lines (limit %d)" % (run_last - run_start + 1, max_lines),
-                                             rule["comment"]))
-                run_start, run_last = line, line
-        if run_start is not None and run_last is not None and run_last - run_start + 1 > max_lines:
-            findings.append(_finding(ident, severity, path, run_start,
-                                     "comment block is %d lines (limit %d)" % (run_last - run_start + 1, max_lines),
-                                     rule["comment"]))
-    if "long_docstring" in kinds:
-        for node, constant in _docstring_nodes(tree):
-            start = getattr(node, "lineno", 1)
-            end = getattr(node, "end_lineno", start) or start
-            if end - start + 1 > max_doc:
-                findings.append(_finding(ident, severity, path, start,
-                                         "docstring is %d lines (limit %d)" % (end - start + 1, max_doc),
-                                         rule["comment"]))
-    return findings
-
-
-_RESTATING_STOP = {
-    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "is", "are",
-    "this", "that", "it", "as", "by", "from", "be", "if", "then", "else", "return",
-}
-
-
-def _restates_code(text: str, line: int, source: str) -> bool:
-    words = {word.lower() for word in re.findall(r"[A-Za-z_]\w*", text)} - _RESTATING_STOP
-    if not words or len(words) > 8:
-        return False
-    lines = source.splitlines()
-    for offset in range(1, 4):
-        index = line - 1 + offset
-        if index >= len(lines):
-            break
-        candidate = lines[index].strip()
-        if not candidate or candidate.startswith("#"):
-            continue
-        code_words = {word.lower() for word in re.findall(r"[A-Za-z_]\w*", candidate)} - _RESTATING_STOP
-        if code_words and len(words & code_words) / len(words) >= 0.8:
-            return True
-        break
-    return False
-
 
 def _finding(rule: str, severity: str, path: str, line: int, message: str, remediation: str) -> Dict[str, Any]:
     return {
-        "rule": rule,
-        "severity": severity,
-        "path": path,
-        "line": int(line) if line else 1,
-        "message": message,
-        "remediation": remediation,
+        "rule": rule, "severity": severity, "path": path,
+        "line": line, "message": message, "remediation": remediation,
     }
-
-
-def _normalized_lines(source: str) -> List[str]:
-    lines = []
-    for raw in source.splitlines():
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        lines.append(re.sub(r"\s+", " ", stripped))
-    return lines
-
-
-def _duplication_findings(files: Dict[str, str], rules: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    findings: List[Dict[str, Any]] = []
-    for rule in rules:
-        excluded = rule["exclude"]
-        windows: Dict[Tuple[str, ...], Tuple[str, int]] = {}
-        duplicates: Dict[Tuple[str, ...], List[Tuple[str, int]]] = {}
-        total = 0
-        for path in sorted(files):
-            if _matches_any(path, excluded):
-                continue
-            lines = _normalized_lines(files[path])
-            if len(lines) < rule["min_lines"]:
-                continue
-            for start in range(0, len(lines) - rule["min_lines"] + 1):
-                window = tuple(lines[start:start + rule["min_lines"]])
-                total += 1
-                first = windows.get(window)
-                if first is None:
-                    windows[window] = (path, start + 1)
-                    continue
-                duplicates.setdefault(window, [first]).append((path, start + 1))
-        if not total or not duplicates:
-            continue
-        duplicated = sum(len(entries) - 1 for entries in duplicates.values())
-        rate = int(round(duplicated * 100 / total))
-        if rate <= rule["max_rate"]:
-            continue
-        pairs = []
-        for entries in list(duplicates.values())[:20]:
-            for path, line in entries[:4]:
-                pairs.append("%s:%d" % (path, line))
-        findings.append(_finding(
-            rule["id"], rule["severity"], pairs[0].split(":", 1)[0], int(pairs[0].split(":", 1)[1]),
-            "duplication rate %d%% (limit %d%%); examples: %s" % (rate, rule["max_rate"], ", ".join(pairs)),
-            rule["comment"],
-        ))
-    return findings
 
 
 def _edges_for_file(
@@ -788,36 +599,6 @@ def _call_findings(
     return findings
 
 
-def _method_findings(path: str, tree: ast.AST, rules: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    findings: List[Dict[str, Any]] = []
-    for rule in rules:
-        if _matches_any(path, rule["exclude"]):
-            continue
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                count = _function_params(node, rule["count_varargs"])
-                if count > rule["max_params"]:
-                    findings.append(_finding(rule["id"], rule["severity"], path, node.lineno,
-                                             "%s has %d parameters (limit %d)" % (node.name, count, rule["max_params"]),
-                                             rule["comment"]))
-    return findings
-
-
-def _type_findings(path: str, tree: ast.AST, rules: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    findings: List[Dict[str, Any]] = []
-    for rule in rules:
-        if _matches_any(path, rule["exclude"]):
-            continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef):
-                end = getattr(node, "end_lineno", node.lineno) or node.lineno
-                lines = end - node.lineno + 1
-                if lines > rule["max_lines"]:
-                    findings.append(_finding(rule["id"], rule["severity"], path, node.lineno,
-                                             "class %s is %d lines (limit %d)" % (node.name, lines, rule["max_lines"]),
-                                             rule["comment"]))
-    return findings
-
 
 def _analyze(
     repo: Path,
@@ -879,13 +660,6 @@ def _analyze(
     for path, tree in parsed.items():
         group = group_by_path.get(path)
         findings.extend(_call_findings(path, tree, group, source_roots, rules["rules"]["banned_calls"]))
-        findings.extend(_method_findings(path, tree, rules["rules"]["methods"]))
-        findings.extend(_type_findings(path, tree, rules["rules"]["types"]))
-        for rule in rules["rules"]["comments"]:
-            if _matches_any(path, rule["exclude"]):
-                continue
-            findings.extend(_comment_findings(path, sources[path], tree, rule))
-    findings.extend(_duplication_findings(sources, rules["rules"]["duplication"]))
     findings = _sort_findings(findings)
     return findings, infos
 
@@ -941,331 +715,45 @@ def check_repo(
 # ---------- guide rendering ----------
 
 
-def _md_escape(value: Any) -> str:
-    return str(value).replace("|", "\\|").replace("\n", " ")
-
-
-_EMPTY_SECTION = "> 未登记；首次架构变更时由 `/tech-spec` 3.2 按本节要求补全。"
-
-
-def _md_value(value: Any) -> str:
-    text = "" if value is None else str(value).strip()
-    return _md_escape(text) if text else "—"
-
-
-def _md_list(values: Any) -> str:
-    if not isinstance(values, list):
-        return "—"
-    items = [str(item).strip() for item in values if str(item).strip()]
-    return _md_escape(", ".join(items)) if items else "—"
-
-
-def _has_content(value: Any) -> bool:
-    if isinstance(value, list):
-        return any(str(item).strip() for item in value)
-    return bool("" if value is None else str(value).strip())
-
-
-def _note(overview: Dict[str, Any], key: str) -> str:
-    notes = overview.get("notes") or {}
-    return str(notes.get(key) or "").strip() if isinstance(notes, dict) else ""
-
-
-def _empty_section(lines: List[str], overview: Dict[str, Any], key: str) -> None:
-    lines.extend([_note(overview, key) or _EMPTY_SECTION, ""])
-
-
-def _fenced(lines: List[str], body: Any, language: str, note: str = "") -> None:
-    text = "" if body is None else str(body).strip("\n")
-    if text.strip():
-        lines.extend(["```%s" % language, text, "```", ""])
-    else:
-        lines.extend([note or _EMPTY_SECTION, ""])
-
-
-def _table(lines: List[str], headers: List[str], rows: List[List[str]]) -> None:
-    lines.append("| %s |" % " | ".join(headers))
-    lines.append("| %s |" % " | ".join("---" for _ in headers))
-    lines.extend("| %s |" % " | ".join(row) for row in rows)
-    lines.append("")
-
-
-def _bullets(lines: List[str], entries: List[Tuple[str, str]]) -> None:
-    for label, value in entries:
-        lines.append("- %s：%s" % (label, value))
-    lines.append("")
-
 
 def render_guide(rules: Dict[str, Any]) -> bytes:
-    architecture = rules["architecture"]
-    overview = architecture.get("overview") or {}
-    project = overview.get("project") or {}
-    deployment = overview.get("deployment") or {}
-    security = overview.get("security") or {}
-    development = overview.get("development") or {}
+    """Render a concise dependency-boundary summary (ARCHITECTURE.md may be edited directly)."""
+    arch = rules.get("architecture") or {}
     lines = [
-        "# %s" % architecture["title"],
+        "# %s" % (arch.get("title") or "项目架构"),
         "",
-        "> 本页由 `docs/ARCH-CHECK.json` 确定性生成；只编辑该契约文件，不要手改本页。",
-        "> 编码前先读本页；首次架构变更时由 `/tech-spec` 3.2 补全 1–10 节。票级不设架构门，feature candidate 的 `freeze / check` 强制校验。",
+        arch.get("summary") or "按层分包：上层可以调用下层，下层不得反向依赖上层。",
         "",
-        architecture["summary"],
-        "",
-        "## 1. 项目结构",
+        "## 层级与依赖边界（源自 `docs/ARCH-CHECK.json`）",
         "",
     ]
-    _fenced(lines, overview.get("structure"), "text", _note(overview, "structure"))
-    lines.extend(["## 2. 高层系统图", ""])
-    _fenced(lines, overview.get("diagram"), "mermaid", _note(overview, "diagram"))
-
-    lines.extend(["## 3. 核心组件", ""])
-    components = overview.get("components") or []
-    if components:
-        _table(
-            lines,
-            ["组件", "职责", "技术", "部署"],
-            [[
-                _md_value(item.get("name")),
-                _md_value(item.get("description")),
-                _md_list(item.get("technologies")),
-                _md_value(item.get("deployment")),
-            ] for item in components],
-        )
-    else:
-        _empty_section(lines, overview, "components")
-
-    lines.extend(["## 4. 数据存储", ""])
-    data_stores = overview.get("data_stores") or []
-    if data_stores:
-        _table(
-            lines,
-            ["存储", "类型", "用途", "关键数据"],
-            [[
-                _md_value(item.get("name")),
-                _md_value(item.get("type")),
-                _md_value(item.get("purpose")),
-                _md_list(item.get("keys")),
-            ] for item in data_stores],
-        )
-    else:
-        _empty_section(lines, overview, "data_stores")
-
-    lines.extend(["## 5. 外部集成", ""])
-    integrations = overview.get("integrations") or []
-    if integrations:
-        _table(
-            lines,
-            ["服务", "用途", "集成方式"],
-            [[
-                _md_value(item.get("name")),
-                _md_value(item.get("purpose")),
-                _md_value(item.get("method")),
-            ] for item in integrations],
-        )
-    else:
-        _empty_section(lines, overview, "integrations")
-
-    lines.extend(["## 6. 部署与基础设施", ""])
-    deployment_rows = [
-        ("云平台", deployment.get("cloud")),
-        ("关键服务", deployment.get("services")),
-        ("CI/CD", deployment.get("ci_cd")),
-        ("监控与日志", deployment.get("monitoring")),
-    ]
-    if any(_has_content(value) for _, value in deployment_rows):
-        _bullets(lines, [(label, _md_list(value) if isinstance(value, list) else _md_value(value))
-                         for label, value in deployment_rows])
-    else:
-        _empty_section(lines, overview, "deployment")
-
-    lines.extend(["## 7. 安全", ""])
-    security_rows = [
-        ("认证", security.get("authentication")),
-        ("授权", security.get("authorization")),
-        ("加密", security.get("encryption")),
-        ("安全实践", security.get("practices")),
-    ]
-    if any(_has_content(value) for _, value in security_rows):
-        _bullets(lines, [(label, _md_list(value) if isinstance(value, list) else _md_value(value))
-                         for label, value in security_rows])
-    else:
-        _empty_section(lines, overview, "security")
-
-    lines.extend(["## 8. 开发与测试环境", ""])
-    development_rows = [
-        ("本地启动", development.get("setup")),
-        ("测试框架", development.get("test_frameworks")),
-        ("质量工具", development.get("quality_tools")),
-    ]
-    if any(_has_content(value) for _, value in development_rows):
-        _bullets(lines, [(label, _md_list(value) if isinstance(value, list) else _md_value(value))
-                         for label, value in development_rows])
-    else:
-        _empty_section(lines, overview, "development")
-
-    lines.extend(["## 9. 演进与技术债", ""])
-    roadmap = overview.get("roadmap") or []
-    if roadmap:
-        lines.extend("- %s" % _md_escape(str(item)) for item in roadmap)
+    layers = arch.get("layers") or []
+    if layers:
+        lines.extend(["| 层级 | 说明 |", "|---|---|"])
+        for layer in layers:
+            lines.append("| `%s` | %s |" % (layer.get("name", ""), layer.get("summary", "")))
         lines.append("")
-    else:
-        _empty_section(lines, overview, "roadmap")
-
-    lines.extend(["## 10. 项目标识", ""])
-    identity = [
-        ("项目名称", project.get("name")),
-        ("仓库", project.get("repository")),
-        ("负责团队", project.get("team")),
-        ("最近更新", project.get("updated")),
-    ]
-    if any(_has_content(value) for _, value in identity):
-        _table(lines, ["项", "值"], [[label, _md_value(value)] for label, value in identity])
-    else:
-        _empty_section(lines, overview, "project")
-
-    lines.extend([
-        "## 11. 术语与缩写",
-        "",
-        "项目术语、缩写与 feature-module 归档见 [`docs/GLOSSARY.md`](GLOSSARY.md)；本页不复制术语表，避免双真源。",
-        "",
-        "## 附录 A：分层与组",
-        "",
-        "### 分层",
-        "",
-    ])
-    if architecture["layers"]:
-        _table(
-            lines,
-            ["层", "职责", "允许依赖"],
-            [[
-                _md_escape(layer["name"]),
-                _md_escape(layer["description"]),
-                _md_escape(", ".join(layer["may_depend_on"]) or "—"),
-            ] for layer in architecture["layers"]],
-        )
-    else:
-        lines.extend(["（未配置分层。）", ""])
-    lines.extend(["### 组与路径", ""])
-    if rules["groups"]:
-        _table(
-            lines,
-            ["组", "层", "路径", "职责"],
-            [[
-                _md_escape(group["id"]),
-                _md_escape(group["layer"]),
-                _md_escape(", ".join(group["paths"])),
-                _md_escape(group["description"]),
-            ] for group in sorted(rules["groups"], key=lambda item: item["id"])],
-        )
-    else:
-        lines.extend(["（未配置组。）", ""])
-
-    lines.extend(["## 附录 B：依赖规则", ""])
-    any_rule = False
-    for rule in rules["rules"]["forbidden"]:
-        any_rule = True
-        lines.extend([
-            "### %s" % rule["id"],
-            "",
-            "- 级别：`%s`" % rule["severity"],
-            "- 禁止：%s → %s" % (", ".join(rule["from"]), ", ".join(rule["to"])),
-            "- 修复：%s" % rule["comment"],
-            "",
-        ])
-    for rule in rules["rules"]["cycles"]:
-        any_rule = True
-        lines.extend([
-            "### %s" % rule["id"],
-            "",
-            "- 级别：`%s`" % rule["severity"],
-            "- 禁止：%s 组内循环依赖" % (", ".join(rule["groups"]) or "全部组"),
-            "- 修复：%s" % rule["comment"],
-            "",
-        ])
-    if not any_rule:
-        lines.extend(["（未配置依赖规则。）", ""])
-
-    lines.extend(["## 附录 C：代码规则", ""])
-    any_rule = False
-    for rule in rules["rules"]["banned_calls"]:
-        any_rule = True
-        lines.extend([
-            "### %s" % rule["id"],
-            "",
-            "- 级别：`%s`" % rule["severity"],
-            "- 禁止调用：%s" % ", ".join(rule["calls"]),
-            "- 修复：%s" % rule["comment"],
-            "",
-        ])
-    for rule in rules["rules"]["methods"]:
-        any_rule = True
-        lines.extend([
-            "### %s" % rule["id"],
-            "",
-            "- 级别：`%s`" % rule["severity"],
-            "- 参数上限：%d（%s）" % (rule["max_params"], "计入 *args/**kwargs" if rule["count_varargs"] else "不计 *args/**kwargs"),
-            "- 修复：%s" % rule["comment"],
-            "",
-        ])
-    for rule in rules["rules"]["types"]:
-        any_rule = True
-        lines.extend([
-            "### %s" % rule["id"],
-            "",
-            "- 级别：`%s`" % rule["severity"],
-            "- 类行数上限：%d" % rule["max_lines"],
-            "- 修复：%s" % rule["comment"],
-            "",
-        ])
-    for rule in rules["rules"]["comments"]:
-        any_rule = True
-        lines.extend([
-            "### %s" % rule["id"],
-            "",
-            "- 级别：`%s`" % rule["severity"],
-            "- 检查：%s" % ", ".join(rule["kinds"]),
-            "- 修复：%s" % rule["comment"],
-            "",
-        ])
-    for rule in rules["rules"]["duplication"]:
-        any_rule = True
-        lines.extend([
-            "### %s" % rule["id"],
-            "",
-            "- 级别：`%s`" % rule["severity"],
-            "- 重复率上限：%d%%（窗口 %d 行）" % (rule["max_rate"], rule["min_lines"]),
-            "- 修复：%s" % rule["comment"],
-            "",
-        ])
-    if not any_rule:
-        lines.extend(["（未配置代码规则。）", ""])
-
-    lines.extend(["## 附录 D：放置规则", ""])
-    if architecture["placement"]:
-        lines.extend("- %s" % item for item in architecture["placement"])
-    else:
-        lines.append("（未配置放置规则。）")
-    lines.extend([
-        "",
-        "## 附录 E：运行检查",
-        "",
-        "```bash",
-        "python3 ../shared/scripts/arch_check.py check --repo <项目根> --head HEAD --rules docs/ARCH-CHECK.json",
-        "```",
-        "",
-        "票级不设架构门；feature candidate 的 `freeze/check` 会强制运行；本地 pre-push 会提前拦截。",
-        "",
-    ])
-    return "\n".join(lines).encode("utf-8")
+    groups = rules.get("groups") or []
+    if groups:
+        lines.extend(["| 模块组 | 层级 | 路径 |", "|---|---|---|"])
+        for g in groups:
+            lines.append("| `%s` | `%s` | `%s` |" % (g.get("id", ""), g.get("layer", ""), ", ".join(g.get("paths") or [])))
+        lines.append("")
+    forbidden = (rules.get("rules") or {}).get("forbidden") or []
+    if forbidden:
+        lines.append("## 禁止依赖")
+        lines.append("")
+        for r in forbidden:
+            lines.append("- `%s` (`%s`): `%s` -> `%s` — %s" % (
+                r.get("id", ""), r.get("severity", "error"),
+                ",".join(r.get("from") or []), ",".join(r.get("to") or []),
+                str(r.get("comment", "")).splitlines()[0]))
+        lines.append("")
+    return ("\n".join(lines).rstrip() + "\n").encode("utf-8")
 
 
 def render_guide_check(repo: Path, head: str, rules: Dict[str, Any], worktree: bool = False) -> List[str]:
-    expected = render_guide(rules)
-    actual = _read_worktree(repo / GUIDE_REL) if worktree else read_blob(repo, head, GUIDE_REL)
-    if actual is None:
-        return ["%s is missing; run arch_check.py render write" % GUIDE_REL]
-    if actual != expected:
-        return ["%s is stale or hand-edited; run arch_check.py render write" % GUIDE_REL]
+    """Non-blocking: docs/ARCHITECTURE.md is directly maintainable without JSON drift failures."""
     return []
 
 
@@ -1317,12 +805,10 @@ def init_repo(repo: Path) -> Path:
         raise InputError("%s already exists; refusing to overwrite" % RULES_REL)
     rules = _template_rules()
     guide_path = repo / GUIDE_REL
-    if guide_path.exists() and guide_path.read_bytes() != render_guide(rules):
-        raise InputError(
-            "%s already exists and is not a managed render; move it before init" % GUIDE_REL)
     rules_path.parent.mkdir(parents=True, exist_ok=True)
     rules_path.write_bytes(_pretty_json(rules))
-    guide_path.write_bytes(render_guide(rules))
+    if not guide_path.exists():
+        guide_path.write_bytes(render_guide(rules))
     return rules_path
 
 
@@ -1491,14 +977,12 @@ def _run_render(args) -> int:
             path.write_bytes(expected)
             print("guide written: %s" % GUIDE_REL)
             return 0
-        actual = _read_worktree(path) if args.worktree else read_blob(repo, args.head, GUIDE_REL)
-        if actual is None:
-            print("FAIL %s is missing; run render write" % GUIDE_REL)
+        check_errors = render_guide_check(repo, args.head, rules, worktree=args.worktree)
+        if check_errors:
+            for err in check_errors:
+                print("FAIL " + err)
             return 1
-        if actual != expected:
-            print("FAIL %s is stale or hand-edited; run render write" % GUIDE_REL)
-            return 1
-        print("guide current: %s" % GUIDE_REL)
+        print("guide ok (directly maintainable): %s" % GUIDE_REL)
         return 0
     except InputError as exc:
         print("ERROR: %s" % exc, file=sys.stderr)

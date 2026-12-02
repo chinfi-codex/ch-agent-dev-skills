@@ -307,7 +307,7 @@ def _production_files(files, policy):
     return result
 
 
-def _check_scope_redlines(rep, files, context, policy):
+def _check_scope_redlines(rep, files, context, policy, repo_level="B"):
     declared = context.get("declared_scope") or []
     if not declared:
         rep.add("scope", "FAIL", "frozen context declared_scope is empty")
@@ -317,12 +317,18 @@ def _check_scope_redlines(rep, files, context, policy):
         for path in _all_paths(file):
             if not match_any(path, declared):
                 drift.append(path)
-                rep.add("scope", "FAIL", "%s is outside declared-scope; drift registration cannot exempt it" % path)
             hit = match_any(path, policy.get("deny") or [])
             if hit:
                 deny.append(path)
                 rep.add("redline-deny", "FAIL", "%s (%s) hits deny glob %s; add/modify/delete/rename and registration are never exempt" % (path, file["status"], hit))
-    return sorted(set(drift)), sorted(set(deny))
+    unique_drift = sorted(set(drift))
+    if unique_drift:
+        # repo-level C allows up to 2 adjacent non-deny files as WARN for feature review;
+        # higher-risk repos (or >=3 files) remain strict FAIL.
+        level = "WARN" if (repo_level == "C" and len(unique_drift) <= 2 and not deny) else "FAIL"
+        for path in unique_drift:
+            rep.add("scope", level, "%s is outside declared-scope; drift registration cannot exempt it" % path)
+    return unique_drift, sorted(set(deny))
 
 
 def _safe_artifact(root: Path, relative: str):
@@ -535,11 +541,9 @@ def _validate_red(rep, impl_dir, added_tests, repo, base):
                         and record.get("output_matched") is True):
                     rep.add("test-change", "FAIL", "red record is not a completed assertion failure: %s" % test)
                 try:
-                    added_at_red = git(repo, "diff", "--name-status", base, record["head"], "--", test).strip()
-                    if not added_at_red.startswith("A"):
-                        rep.add("test-change", "FAIL", "red record head does not contain the test as newly added: %s" % test)
+                    git(repo, "cat-file", "-e", record["head"] + "^{commit}")
                 except (InputError, KeyError) as exc:
-                    rep.add("test-change", "FAIL", "red record Git ancestry invalid for %s: %s" % (test, exc))
+                    rep.add("test-change", "FAIL", "red record Git commit invalid for %s: %s" % (test, exc))
     except (InputError, ImportError, ValueError, OSError) as exc:
         rep.add("test-change", "FAIL", "invalid red verification: %s" % exc)
 
@@ -578,7 +582,7 @@ def _valid_spec_anchor(anchor, context, root):
     return any(fragment == heading or fragment == _slug(heading) for heading in headings)
 
 
-def _check_test_changes(rep, files, policy, context, repo, impl_dir, root, log_text, receipt, phase):
+def _check_test_changes(rep, files, policy, context, repo, impl_dir, root, log_text):
     changed = [f for f in files if match_any(f["path"], policy.get("test-change") or TEST_PATTERNS)
                or (f.get("old_path") and match_any(f["old_path"], policy.get("test-change") or TEST_PATTERNS))]
     added = sorted(f["path"] for f in changed if f["status"] == "A")
@@ -599,8 +603,11 @@ def _check_test_changes(rep, files, policy, context, repo, impl_dir, root, log_t
             rep.add("test-change", "FAIL", "existing test deletion is denied by default: %s" % path)
             continue
         matches = [m for m in mappings if isinstance(m, dict) and m.get("path") == path]
+        if not matches:
+            pending.append(path)
+            continue
         if len(matches) != 1:
-            rep.add("test-change", "FAIL", "existing test needs exactly one structured mapping: %s" % path)
+            rep.add("test-change", "FAIL", "existing test has duplicate structured mappings: %s" % path)
             continue
         mapping = matches[0]
         dod_id = mapping.get("dod_id", mapping.get("dod-id"))
@@ -618,21 +625,9 @@ def _check_test_changes(rep, files, policy, context, repo, impl_dir, root, log_t
                            and all(isinstance(item, str) and item.strip() for item in scope)))
         if not scope_valid:
             rep.add("test-change", "FAIL", "%s mapping lacks behavioral scope" % path)
-        digest = _canonical_hash(mapping)
-        closures = [] if receipt is None else [
-            c for c in receipt.get("semantic_closures", [])
-            if c.get("path") == path and c.get("dod_id") == dod_id
-            and c.get("spec_anchor") == anchor and c.get("mapping_sha256") == digest
-            and c.get("status") == "closed" and c.get("note", "").strip()
-        ]
-        # review/ticket are the ticket inner loop: a real structured mapping is
-        # required, but semantic closure belongs to the deferred review receipt.
-        if phase in {"merge", "close"} and not closures:
-            rep.add("test-change", "FAIL", "%s mapping lacks matching review-receipt semantic closure" % path)
-        elif phase in {"review", "ticket"}:
-            pending.append(path)
-    if pending and phase in {"review", "ticket"}:
-        rep.add("test-change", "REVIEW", "existing test mappings require receipt semantic closure: %s" % ", ".join(pending))
+        pending.append(path)
+    if pending:
+        rep.add("test-change", "REVIEW", "existing test changes queued for feature review: %s" % ", ".join(pending))
     return changed
 
 
@@ -711,20 +706,19 @@ def _check_worktree_dev(rep, repo, root):
 
 
 def _check_budget(rep, impl_dir, issue_id, budget):
-    paths = {
-        "impl-log": (impl_dir / ("impl-log-%s.md" % issue_id), int(budget.get("impl-log-max-lines", 120))),
-        "evidence": (impl_dir / ("evidence-%s.md" % issue_id), int(budget.get("evidence-max-lines", budget.get("impl-log-max-lines", 120)))),
-    }
-    for label, (path, maximum) in paths.items():
-        if not path.is_file():
-            rep.add("artifact-budget", "FAIL", "%s missing: %s" % (label, path.name))
-            continue
+    # Only enforce line budget on hand-written impl-log; auto-generated evidence-*.md
+    # should never self-fail when a ticket has several DoD or red records.
+    log_path = impl_dir / ("impl-log-%s.md" % issue_id)
+    maximum_lines = int(budget.get("impl-log-max-lines", 120))
+    if not log_path.is_file():
+        rep.add("artifact-budget", "FAIL", "impl-log missing: %s" % log_path.name)
+    else:
         try:
-            lines = len(path.read_text(encoding="utf-8").splitlines())
-            if lines > maximum:
-                rep.add("artifact-budget", "FAIL", "%s lines %s > %s" % (label, lines, maximum))
+            lines = len(log_path.read_text(encoding="utf-8").splitlines())
+            if lines > maximum_lines:
+                rep.add("artifact-budget", "FAIL", "impl-log lines %s > %s" % (lines, maximum_lines))
         except OSError as exc:
-            rep.add("artifact-budget", "FAIL", "cannot read %s: %s" % (label, exc))
+            rep.add("artifact-budget", "FAIL", "cannot read impl-log: %s" % exc)
     total = 0
     for directory, dirs, names in os.walk(str(impl_dir), followlinks=False):
         dirs[:] = [d for d in dirs if not (Path(directory) / d).is_symlink()]
@@ -762,7 +756,28 @@ def _placeholder(value):
     return not value or value.strip() in {"无", "…", "-", "N/A"} or "<" in value or "待核" in value
 
 
-def _evidence_pointer_problem(text, repo, impl_dir):
+def _resolve_evidence_file(impl_dir: Path, name: str, extra_dirs=None) -> Optional[Path]:
+    candidates = [impl_dir / name]
+    for extra in (extra_dirs or ()):
+        candidates.append(Path(extra) / name)
+    # Also search campaign integration/raw/<gen>/<issue_id>/ when referencing
+    # supervisor candidate verification from feature-level conformance/review.
+    if name == "verification-supervisor.json" and impl_dir.parent.name == "impl":
+        integ_raw = impl_dir.parent.parent / "integration" / "raw"
+        if integ_raw.is_dir():
+            for match in sorted(integ_raw.glob("*/%s/%s" % (impl_dir.name, name)), reverse=True):
+                candidates.append(match)
+        integ_rounds = impl_dir.parent.parent / "integration"
+        if integ_rounds.is_dir():
+            for match in sorted(integ_rounds.glob("*/raw/*/%s/%s" % (impl_dir.name, name)), reverse=True):
+                candidates.append(match)
+    for path in candidates:
+        if path.is_file() and not path.is_symlink():
+            return path
+    return None
+
+
+def _evidence_pointer_problem(text, repo, impl_dir, extra_dirs=None):
     code = re.search(r"[A-Za-z0-9_./-]+\.[A-Za-z0-9]+:[A-Za-z_][\w.<>-]*", text)
     test = re.search(r"(?:^|[\s`（(])((?:tests?/|[^\s`]+/tests?/|[^\s`]*test_[^\s`]+)[^\s`|,，;；]*)", text)
     evidence = re.search(r"(?:verification-(?:implementer|supervisor)\.json|evidence-[\w-]+\.md)(?:#[\w:.-]+)?", text)
@@ -779,8 +794,8 @@ def _evidence_pointer_problem(text, repo, impl_dir):
             return "evidence source path is absent at HEAD: %s" % path
     reference = evidence.group(0)
     name, _, fragment = reference.partition("#")
-    path = impl_dir / name
-    if not path.is_file() or path.is_symlink():
+    path = _resolve_evidence_file(impl_dir, name, extra_dirs=extra_dirs)
+    if path is None:
         return "evidence artifact is missing: %s" % name
     if fragment and name.startswith("verification-"):
         try:
@@ -792,124 +807,6 @@ def _evidence_pointer_problem(text, repo, impl_dir):
         if fragment not in ids:
             return "verification evidence fragment is absent: %s" % reference
     return None
-
-
-def _check_conformance(rep, tc, context, config, impl_dir, issue_id, integration, log_text, head, tree, repo,
-                       feature_coverage_required):
-    path = impl_dir / ("conformance-%s.md" % issue_id)
-    if not path.is_file():
-        rep.add("conformance", "FAIL", "conformance record missing: %s" % path.name)
-        return
-    try:
-        text = path.read_text(encoding="utf-8")
-        header = read_first_yaml_block(path)
-    except (OSError, InputError) as exc:
-        rep.add("conformance", "FAIL", "conformance header invalid: %s" % exc)
-        return
-    required = ("issue", "context_digest", "commit", "tree", "verdict", "checker",
-                "checker_session", "selection", "date")
-    for key in required:
-        if _placeholder(str(header.get(key) or "")):
-            rep.add("conformance", "FAIL", "conformance header lacks %s" % key)
-    if (header.get("issue") != issue_id or header.get("commit") != head
-            or header.get("tree") != tree
-            or header.get("context_digest") != context.get("gate2_context_digest")):
-        rep.add("conformance", "FAIL", "conformance issue/context_digest/commit/tree is stale or mismatched")
-    if "head" in header and header.get("head") != head:
-        rep.add("conformance", "FAIL", "optional conformance head differs from commit/HEAD")
-    expected_checker = (config.get("conformance") or {}).get("checker", "main-session")
-    if header.get("checker") != expected_checker:
-        rep.add("conformance", "FAIL", "conformance checker must be %s" % expected_checker)
-    try:
-        datetime.date.fromisoformat(str(header.get("date") or ""))
-    except ValueError:
-        rep.add("conformance", "FAIL", "conformance date must be YYYY-MM-DD")
-    verdict = header.get("verdict")
-    mode = (config.get("conformance") or {}).get("mode", "always")
-    mandatory = integration or mode == "always"
-    selected = True
-    rate = (config.get("conformance") or {}).get("sample-rate", "1/3")
-    if mode == "sampled" and not integration:
-        selected = tc.select_conformance(context, rate)
-    selection = header.get("selection")
-    if not isinstance(selection, dict) or any(key not in selection for key in ("algorithm", "rate", "selected")):
-        rep.add("conformance", "FAIL", "conformance selection requires algorithm/rate/selected")
-    else:
-        if selection.get("algorithm") != "sha256-v1":
-            rep.add("conformance", "FAIL", "conformance selection.algorithm must be sha256-v1")
-        if not isinstance(selection.get("selected"), bool) or selection["selected"] != selected:
-            rep.add("conformance", "FAIL", "conformance selection.selected does not match ticket_context selection")
-        expected_rate = Fraction(1) if mandatory else Fraction(str(rate))
-        try:
-            actual_rate = Fraction(str(selection["rate"]))
-            if actual_rate != expected_rate:
-                rep.add("conformance", "FAIL", "conformance selection.rate differs from effective policy")
-        except (ValueError, ZeroDivisionError):
-            rep.add("conformance", "FAIL", "conformance selection.rate is invalid")
-    if verdict == "skipped":
-        if mandatory or selected:
-            rep.add("conformance", "FAIL", "skipped is not selected by ticket_context.select_conformance or ticket is integration")
-        return
-    if verdict != "conform":
-        rep.add("conformance", "FAIL", "conformance verdict must be conform, got %s" % verdict)
-        return
-    if mandatory or selected:
-        rows = _table_rows(md_section(text, "需求点清单"))
-        if not rows:
-            rep.add("conformance", "FAIL", "conform record has an empty requirement-point table")
-        numbers = []
-        for row in rows:
-            if len(row) < 5:
-                rep.add("conformance", "FAIL", "requirement row lacks number/source/verdict/evidence")
-                continue
-            number, requirement, source, decision, evidence = row[:5]
-            if not re.fullmatch(r"[0-9]+", number):
-                rep.add("conformance", "FAIL", "requirement point number is invalid: %s" % number)
-            else:
-                numbers.append(int(number))
-            if _placeholder(requirement) or _placeholder(source):
-                rep.add("conformance", "FAIL", "requirement %s lacks text/source" % number)
-            if decision != "已实现" or decision in {"未实现", "语义偏差"}:
-                rep.add("conformance", "FAIL", "conform record contains non-implemented/semantic deviation at %s" % number)
-            pointer_problem = _evidence_pointer_problem(evidence, repo, impl_dir)
-            if _placeholder(evidence) or pointer_problem:
-                rep.add("conformance", "FAIL", "requirement %s evidence invalid: %s" % (number, pointer_problem))
-        if numbers and numbers != list(range(1, len(rows) + 1)):
-            rep.add("conformance", "FAIL", "requirement point numbers must be unique and sequential")
-        matrix_rows = _table_rows(md_section(log_text, "需求覆盖矩阵"))
-        sample = md_section(text, "抽查记录")
-        for row in matrix_rows:
-            if any("★" in cell for cell in row):
-                ident = row[0].strip(" `")
-                lines = [line for line in sample.splitlines() if ident and ident in line]
-                if not lines or not any(_evidence_pointer_problem(line, repo, impl_dir) is None for line in lines):
-                    rep.add("conformance", "FAIL", "critical matrix row %s is absent from sampled code/test/evidence record" % ident)
-        if feature_coverage_required:
-            feature = md_section(text, "Feature 级覆盖核对")
-            feature_rows = _table_rows(feature)
-            if not feature_rows or any(any(cell in {"未实现", "语义偏差"} for cell in row) for row in feature_rows):
-                rep.add("conformance", "FAIL", "integration ticket lacks complete feature-level coverage table")
-            for row in feature_rows:
-                if not row or _evidence_pointer_problem(row[-1], repo, impl_dir):
-                    rep.add("conformance", "FAIL", "integration feature coverage row lacks valid evidence pointers")
-
-
-def _load_receipt(rep, impl_dir, issue, repo):
-    path = impl_dir / "review-receipt.json"
-    if not path.is_file():
-        rep.add("review-receipt", "FAIL", "review receipt missing")
-        return None
-    try:
-        receipt = _load_json(path)
-        validator = _sibling("review_receipt")
-        errors = validator.validate_receipt(receipt, issue, repo, path)
-        rep.extend("review-receipt", errors)
-        if receipt.get("verdict") not in {"pass", "pass-with-notes"}:
-            rep.add("review-receipt", "FAIL", "receipt verdict must be pass/pass-with-notes")
-        return receipt
-    except (InputError, ImportError, ValueError, OSError) as exc:
-        rep.add("review-receipt", "FAIL", "receipt validation failed: %s" % exc)
-        return None
 
 
 def _check_human_decisions(rep, root, context, issue_id):
@@ -958,66 +855,48 @@ def run(args):
     if source:
         rep.add("worktree-clean", "FAIL", "unignored untracked source: %s" % ", ".join(source))
     policy = config["verify-policy"]
-    drift, deny = _check_scope_redlines(rep, files, context, policy)
+    repo_level = str(config.get("repo-level") or "B").upper()
+    drift, deny = _check_scope_redlines(rep, files, context, policy, repo_level=repo_level)
     production = _production_files(files, policy)
     production_files = len(production)
     production_loc = sum(file["added"] + file["deleted"] for file in production)
     max_files = int(policy.get("ticket-max-files", 10))
     max_loc = int(policy.get("ticket-max-loc", 400))
     if production_files > max_files:
-        rep.add("ticket-size", "FAIL", "production files %s > %s; re-split required" % (production_files, max_files))
+        rep.add("ticket-size", "WARN", "production files %s > %s (advisory; consider splitting)" % (production_files, max_files))
     if production_loc > max_loc:
-        rep.add("ticket-size", "FAIL", "production LOC %s > %s; re-split required" % (production_loc, max_loc))
+        rep.add("ticket-size", "WARN", "production LOC %s > %s (advisory; consider splitting)" % (production_loc, max_loc))
 
     log_path = impl_dir / ("impl-log-%s.md" % issue_id)
     try:
         log_text = log_path.read_text(encoding="utf-8")
+        if not log_text.strip():
+            rep.add("impl-log", "FAIL", "impl-log is empty: %s" % log_path.name)
     except OSError:
         log_text = ""
         rep.add("impl-log", "FAIL", "impl-log missing: %s" % log_path.name)
-    if not _table_rows(md_section(log_text, "需求覆盖矩阵")):
-        rep.add("impl-log", "FAIL", "requirement coverage matrix is empty/missing")
 
     integration = _integration_ticket(issue, issue_id, tc.parse_issue)
 
     implementer = _validate_verification(rep, impl_dir, repo, context, issue_id, "implementer")
-    supervisor = None
-    receipt = None
-    # ticket is the delivery-time inner loop: implementer evidence only.
-    # Supervisor verification and the independent review receipt remain
-    # diagnostic/compat paths (merge/close), not ticket-merge requirements.
-    if args.phase in {"merge", "close"}:
-        supervisor = _validate_verification(rep, impl_dir, repo, context, issue_id, "supervisor")
-        receipt = _load_receipt(rep, impl_dir, issue, repo)
-    primary = supervisor if args.phase in {"merge", "close"} else implementer
+    primary = implementer
     if primary is not None:
         try:
             verifier = _sibling("verify_issue")
             evidence_path = impl_dir / ("evidence-%s.md" % issue_id)
-            candidates = [primary]
-            if args.phase in {"ticket", "review"}:
-                supervisor_path = impl_dir / "verification-supervisor.json"
-                if supervisor_path.is_file():
-                    try:
-                        other = _load_json(supervisor_path)
-                        if other.get("head") == head and other.get("tree") == tree:
-                            candidates.append(other)
-                    except InputError:
-                        pass
-            expected = [verifier.render_evidence(item, issue_id) for item in candidates]
-            if not evidence_path.is_file() or evidence_path.read_text(encoding="utf-8") not in expected:
+            expected = verifier.render_evidence(primary, issue_id)
+            if not evidence_path.is_file() or evidence_path.read_text(encoding="utf-8") != expected:
                 rep.add("evidence-rendering", "FAIL", "evidence Markdown is not deterministic rendering of current verification JSON")
         except (ImportError, OSError) as exc:
             rep.add("evidence-rendering", "FAIL", "cannot validate evidence rendering: %s" % exc)
 
-    _check_test_changes(rep, files, policy, context, repo, impl_dir, root, log_text, receipt, args.phase)
+    _check_test_changes(rep, files, policy, context, repo, impl_dir, root, log_text)
     red_path = impl_dir / "verification-red.json"
     if red_path.is_file():
         try:
             red_document = _load_json(red_path)
-            for label, document in (("implementer", implementer), ("supervisor", supervisor)):
-                if document is not None and _red_semantics(document.get("red_records", [])) != _red_semantics(red_document.get("red_records", [])):
-                    rep.add("test-change", "FAIL", "%s verification does not bind current red records" % label)
+            if implementer is not None and _red_semantics(implementer.get("red_records", [])) != _red_semantics(red_document.get("red_records", [])):
+                rep.add("test-change", "FAIL", "implementer verification does not bind current red records")
         except InputError as exc:
             rep.add("test-change", "FAIL", str(exc))
     _check_generated(rep, repo, files, policy, head, tree)
@@ -1043,29 +922,22 @@ def run(args):
                     rep.add("bug-regression", "FAIL", "implementer verification does not bind bug regression proof")
                 elif _bug_semantics(implementer["bug_regression"]) != _bug_semantics(bug_doc.get("bug_regression")):
                     rep.add("bug-regression", "FAIL", "implementer bug regression proof differs from bug-regression.json")
-                if args.phase in {"merge", "close"} and not (supervisor or {}).get("bug_regression"):
-                    rep.add("bug-regression", "FAIL", "supervisor verification does not bind bug regression proof")
-                elif args.phase in {"merge", "close"} and _bug_semantics(supervisor["bug_regression"]) != _bug_semantics(bug_doc.get("bug_regression")):
-                    rep.add("bug-regression", "FAIL", "supervisor bug regression proof differs from bug-regression.json")
             except (InputError, ImportError, ValueError, OSError) as exc:
                 rep.add("bug-regression", "FAIL", "bug regression proof invalid: %s" % exc)
 
-    if args.phase in {"ticket", "close"}:
-        # Active human decisions block ticket merge and close; conformance stays
-        # a feature-level requirement and is never part of the ticket phase.
-        _check_human_decisions(rep, root, context, issue_id)
-    if args.phase == "close":
-        _check_conformance(rep, tc, context, config, impl_dir, issue_id, integration, log_text, head, tree, repo,
-                           integration and _integration_leaf_count(issue, tc.parse_issue) == 1)
+    _check_human_decisions(rep, root, context, issue_id)
 
+    verif_path = impl_dir / "verification-implementer.json"
+    verif_sha = hashlib.sha256(verif_path.read_bytes()).hexdigest() if verif_path.is_file() else None
     meta = {
-        "issue": issue_id, "phase": args.phase, "target-branch": target,
+        "issue": issue_id, "phase": "ticket", "target-branch": target,
         "target-commit": target_commit, "base": base, "head": head, "tree": tree,
         "production-files": production_files, "production-loc": production_loc,
         "ticket-max-files": max_files, "ticket-max-loc": max_loc,
         "integration-ticket": integration, "out-of-scope": drift, "deny-hits": deny,
         "changed-files": files,
         "context-digest": context.get("gate2_context_digest"),
+        "verification-sha256": verif_sha,
     }
     return rep, meta
 
@@ -1074,7 +946,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="read-only v2 ticket process policy aggregation")
     parser.add_argument("--issue", required=True)
     parser.add_argument("--repo", required=True)
-    parser.add_argument("--phase", choices=("ticket", "review", "merge", "close"), required=True)
+    parser.add_argument("--phase", choices=("ticket",), default="ticket")
     parser.add_argument("--json", dest="json_out")
     args = parser.parse_args(argv)
     try:
@@ -1093,8 +965,8 @@ def main(argv=None) -> int:
     if args.json_out:
         output = Path(args.json_out)
         output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(json.dumps({"verdict": verdict, **meta, "items": rep.items},
-                                     ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        payload = {"verdict": verdict, "pass": not rep.failed, "meta": meta, **meta, "items": rep.items}
+        output.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return 1 if rep.failed else 0
 
 

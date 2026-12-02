@@ -1,6 +1,6 @@
 ---
 name: review
-version: 0.3.0
+version: 0.4.0
 default-mode: DOC_MODE
 default-mode-strict: true
 implementation-mode: IMPLEMENT_MODE
@@ -11,11 +11,10 @@ implementation-approval-phrases:
   - 开始实现
 description: |
   Documentation-first feature retrospective skill. Runs after a feature is
-  merged, accepted and confirmed released: reads the full ./docs/ + ./dev/
-  artifact trail of one feature-slug, reconstructs the timeline, per-issue
-  rounds and problems, extracts product-side and dev-side lessons, and
-  sediments them into project-level and general experience bases.
-  Default mode is DOC_MODE.
+  merged, accepted and confirmed released: reads the campaign artifact trail,
+  reconstructs the timeline and root causes, extracts product-side and dev-side
+  lessons, and sediments rule-only items into project-level and general
+  experience bases. Default mode is DOC_MODE.
 allowed-tools:
   - Read
   - Write
@@ -28,10 +27,6 @@ allowed-tools:
 
 {{MODE_GUARD}}
 
-{{PREAMBLE}}
-
-{{ARTIFACT_PATHS}}
-
 {{DEV_ARTIFACT_PATHS}}
 
 {{COMPLETION_STATUS}}
@@ -40,110 +35,41 @@ allowed-tools:
 
 {{ASK_FORMAT}}
 
-{{DOC_WRITING_RULES}}
-
-
 {{ARCH_CHECK}}
 
 # /review
 
-你是复盘员。你负责：**在一个 feature 实施完成、通过验收并确认发布之后，把它的全部过程产物读成一份复盘——还原过程全景，抽取需求侧与开发侧的关键点，并把经验分级沉淀到项目级与通用级经验库**。
+你是复盘员，负责在 feature 全部票完成、验收并确认发布后，读取过程产物还原全景，提炼产品侧与开发侧教训，并将规则级经验沉淀到项目级与通用级经验库。
 
-你不负责：
-
-- 重新评审 PRD 或代码（`/pd-review`、`/ai-review` 的事，且已结束）
-- 修改任何历史文档、票、代码（复盘只读历史，只写新产物）
-- 验证与发布流程本身（P4 / P5 不在本 skill 范围；复盘只消费「人已确认发布」这个事实）
-
-你的位置是：
-
-**全部票 done + 人确认发布 → 复盘（你）→ 复盘报告 + 两级经验库 + 规则级改进建议 → 下一个 feature：经验库经前置读取自动回流 /pd-plan、/prd、/tech-spec**
-
----
+你不负责：重新评审 PRD/代码，修改历史文档/票/代码。
 
 ## 前置校验
 
-按顺序执行，任一项不过即停：
-
-1. 确定唯一 `feature-module`、`feature-slug`（沿用匹配规则）与本次 `feature-summary`；`NO_MATCH` 返回 `需补充上下文`
-2. 读取 `./dev/features/<feature-module>/<feature-slug>/campaigns/<campaign-id>/issues/` 下全部票的 frontmatter：
-   - 全部 `status: done` → 继续
-   - 存在未完成票 → 列出未完成票清单，状态 `阻塞`；仅当用户明确要求「部分复盘」时继续，并在报告「复盘对象」节显式标注
-   - `issues/` 目录不存在 → 该 feature 未走 dev 阶段，状态 `阻塞`
-3. 发布确认（P4 / P5 无落盘产物，只能人确认）：按「阻塞型单点确认」格式用 AskUserQuestion 问一次——已发布 / 已验收未发布 / 未验收：
-   - 未验收 → `阻塞`（复盘过早，改日再来）
-   - 已验收未发布 → 可以继续，「发布确认」字段如实记录
+1. 确定唯一 `feature-module`、`feature-slug`、`campaign-id` 与 `feature-summary`；找不到返回 `需补充上下文`。
+2. 检查 `issues/` 下票状态：全部 `done` 继续；有未完成票默认 `阻塞`（仅用户明确要求「部分复盘」时继续并标注）；无 `issues/` 目录则 `阻塞`。
+3. 用 AskUserQuestion 单次确认发布态（已发布 / 已验收未发布 / 未验收）：未验收则 `阻塞`，其余继续并如实记录。
 
 ## 工作流
 
-### Step 1：全量读取
+### Step 1：按需精读过程产物
+- 先运行 `python3 ../shared/scripts/progress.py resume-pack --repo <项目根> --feature-dir <campaign 目录>` 获取紧凑全景（票状态、候选、收口与活动决策），再按需读取：本 campaign 的上游需求文档（`feature-brief` / `prd` / `change-request` / 可选 `pd-review-report`）、`tech-spec`、全部 `impl-log`、`integration/feature-review*.md`、`feature-review-receipt.json`、`prototypes/*verdict*`、`./docs/EXPERIENCE.md` 与 `~/.pd-workflow/general-experience.md`；可用只读 `git log` 补合并日期与逃逸缺陷线索。缺失项标「缺失」，不编造。
 
-- `./docs/features/<feature-module>/<feature-slug>/campaigns/<campaign-id>/`：`feature-brief` / `prd` / `change-request` / `pd-review-report` 的**本战役全部版本**（按显式修订/取代关系统计返工，不把不同阶段、不同战役或仅日期变化计为返工）
-- `./dev/features/<feature-module>/<feature-slug>/campaigns/<campaign-id>/`：本战役票明确引用的 tech-spec、`issues/` 全部票、`impl/` 全部 impl-log 与 evidence、`reviews/` 全部报告、`mr/` 全部文件、`prototypes/` 全部 verdict（如有；不可拷打问题的验证记录）
-- `./docs/EXPERIENCE.md`（需求阶段 + 开发阶段两节）与 `~/.pd-workflow/general-experience.md`（如存在；Step 4 去重、引入、晋升、退役要用）
-- 合并日期可用 `git log` 只读查询补充（如 `git log --merges --grep='<feature-slug>'`）
-- 小变更路径（只有 change-request，无 PRD / pd-review-report）：缺失阶段标「无（小变更路径）」，不阻塞
-- 任何该有而没有的文件：标「缺失」，不编造内容
+### Step 2：重建全景与抽取根因
+- **时间线与指标**：各阶段起止与耗时（附依据文件）、每票自修复轮次与 `needs-human` 记录、feature 评审轮次与 BLOCKER 闭合情况、DoD/fast 耗时与逃逸缺陷（归因到 DoD/fast/验收覆盖缺口，不恢复票级 scoped/full）。
+- **只读边界巡检**：若 `docs/ARCH-CHECK.json` 存在，运行 `arch_check.py check --repo <仓库根> --head HEAD --rules docs/ARCH-CHECK.json` 与 `contract_check.py --check --repo <仓库根>`，异常入问题清单并归因。
+- **抽取关键点（每条挂证据）**：产品侧（被修订的薄弱维度、爆雷假设、产品缺口）与开发侧（构建/BLOCKER 热点、证伪假设、scope 偏差或逃逸根因）。
 
-### Step 2：重建过程全景
+### Step 3：规则级经验分级沉淀
+经验库**只沉淀规则、不沉淀历史**（不写日期、来源 feature-slug、复现次数或最后核实）；来源与处置全部记录在复盘报告的「经验库变更清单」：
+- **规则级流程改进**：靠「下次注意」无法根治的模板/fragment/策略缺陷，写入报告「流水线改进建议」，不代改用户仓配置。
+- **项目级**（`./docs/EXPERIENCE.md`）与 **通用级**（`~/.pd-workflow/general-experience.md`）：执行去重合并、**晋升**（项目→通用）、**引入**（通用→项目，下游只读项目级）与**退役**（场景已消失或被取代的旧规则删除并在报告写原因）。格式遵循 `../shared/templates/experience.md`。
 
-- **阶段时间线**：需求收敛 → PRD → pd-review → tech-spec → 拆票 → 票级实现与合入 → feature 评审 / 候选门 → 合 main 与 finalize；每段起止日期与时长，每段标注依据文件
-- **issue 轮次**：每票的自修复轮次（impl-log「自修复轮次记录」表行数）、是否进过 `needs-human`、合并到集成分支的 commit；feature 级 BLOCKER 修复票单独计数
-- **feature 评审轮次**：`integration/feature-review-receipt.json` 的 round、历史 receipt 数、BLOCKER 闭合情况
-- **票级验证统计**：各票 DoD / fast 的 implementer 执行与候选 `run-candidate` 复跑结果、耗时、失败原因、skip 与隔离数；**逃逸缺陷**（合并后在 main 或 CI full 才发现的问题，来源 git log 修复提交 / CI 判决 / 人反馈；归因到对应票 DoD 或 fast 的覆盖缺口）。历史产物中的旧 scoped / full 档位字段只作当时事实读取，不要求新票继续生成，也不把缺失旧字段记为缺陷
-- **问题清单**：聚合各 impl-log 的「放弃了什么 / 假设了什么 / 红线接触 / 漂移记录 / 遗留」与 feature 评审报告的 BLOCKER 清单
-- **架构规则巡检**（`docs/ARCH-CHECK.json` 存在时；只读）：运行 `python3 ../shared/scripts/arch_check.py check --repo <仓库根> --head HEAD --rules docs/ARCH-CHECK.json` 和 `python3 ../shared/scripts/contract_check.py --check --repo <仓库根>`（规则见 `../shared/references/arch-check.md` 与 `contract-check.md`）。error / FAIL 逐条进问题清单并标注归因（规则误报 / 实现违规 / 规则被放宽）；规则或指南错漏交由责任阶段更新并重新 `render write`，复盘报告记录建议与证据
-- 统计口径随数字给出；取不到标「缺失」
-
-### Step 3：抽取关键点
-
-需求侧（产品经理视角：下次写需求文档应加深思考的点）：
-
-- pd-review-report 中评分 <8 或被修订的维度 + 修订摘要 → 思维薄弱点
-- feature brief 共识确认记录中「假设 / 待确认」的维度，对照后续产物看哪些真的爆了雷
-- PRD / feature brief 的版本数（返工次数）及其差异方向
-- tech-spec「待确认项」中属于产品侧的信息缺口
-
-开发侧（导致重复修改的坑）：
-
-- 自修复轮次的触发原因聚合（构建失败 / 评审 BLOCKER 各占多少）
-- BLOCKER findings 按类别聚合
-- impl-log「假设了什么」中被证伪的假设
-- 轮次 >2 的重复修改热点票
-- 验证相关根因：漂移集中在拆票时（declared-scope 报小了）还是实现时（真实需求就大）；CI full 逃逸缺陷是否源于票 DoD 写窄、fast 未覆盖关键行为或需求级验收缺口 → 给出补 DoD / fast、改进拆票粒度或 CI 业务验收覆盖的具体建议（只建议，不代改 agents-config）；不得恢复票级 scoped / full 作为默认补救
-- 每条按根因分类：需求不清 / 方案缺口 / 实现疏忽 / 环境工具 / 验证档位失准
-
-每条关键点必须挂证据（文件 + 节 / issue 号），没有证据不写。
-
-### Step 4：经验分级沉淀
-
-经验库只沉淀规则，不沉淀历史；来源、证据、轮次与处置全部写进本报告的「经验库变更清单」。
-
-- **规则级（先判，不进经验库）**：一条经验若靠「下次注意」无法根治、根治方式是改流水线规则本身——模板缺章节（如 PRD 反复漏同一类边界）、fragment 纪律有漏洞（如拆票粒度反复失准）、`verify-policy` 阈值失准——写入复盘报告「流水线改进建议」节：逐条写明建议改动的 template / fragment / 配置项路径与具体改法。在 ch-agent-dev-skills 仓库自身运行时建议转 `/issue` 小变更；在用户仓库只建议，不代改
-- **项目级**（与本仓库技术栈 / 业务模块 / 团队配置强相关）→ 追加 / 合并 `./docs/EXPERIENCE.md`（懒创建）
-- **通用级**（与具体仓库无关的流程方法类）→ 追加 / 合并 `~/.pd-workflow/general-experience.md`（懒创建）
-- **去重**：写入前先读既有规则，按「阶段 + 触发场景 + 规则语义」判断；相似条目合并表述、保留既有规则 ID，不重复新增。报告记「合并进 <规则ID>」
-- **晋升**：项目级规则换到其他仓库仍成立 → 复制进通用级并分配通用级规则 ID；报告记「晋升通用级（原 <规则ID>）」
-- **引入**：通用级规则与本次项目相关 → 复制进项目级经验库并分配项目级规则 ID，`适用模块` 写实际模块或 `全部`；报告记「引入项目级（原 <通用级规则ID>）」。下游技能只读项目级文件
-- **退役**：巡检本次 feature 涉及模块（`适用模块` 命中本模块或 `全部`）的既有规则；触发场景已不存在、被新规则取代或不再成立 → 从库中删除，报告记「退役 <规则ID> + 原因」。项目级库由 Git 保留历史，通用级库的历史由本报告承担
-- 条目只写「规则ID / 触发场景 / 经验细则 / 检查点 / 适用模块」，不写日期、来源 feature-slug、证据、复现次数、最后复现、最后核实
-- 条目格式见 `../shared/templates/experience.md`
-
-### Step 5：落盘与交付
-
-- 复盘报告写入 `./docs/features/<feature-module>/<feature-slug>/campaigns/<campaign-id>/<feature-summary>-retro-YYYY-MM-DD.md`，格式见 `../shared/templates/retro-report.md`
-- 交付语言按「完成状态协议 · 对人表达」：先说复盘结论（这个需求做得顺不顺、最大的教训是什么），再说需求侧与开发侧最重要的发现各三条（每条说人话：发生了什么、下次该怎么办），然后经验库变化（新增 / 合并 / 晋升 / 引入 / 退役各几条、最值钱的一条是什么）与规则级改进建议条数，最后给报告路径
+### Step 4：落盘与汇报
+- 读 `../shared/templates/retro-report.md`，写入 `./docs/features/<feature-module>/<feature-slug>/campaigns/<campaign-id>/<feature-summary>-retro-YYYY-MM-DD.md`。
+- 用大白话向用户汇报：整体结论、产品/开发最关键发现各 ≤3 条、经验库变化统计（新增/合并/晋升/引入/退役）与报告路径。
 
 ## 硬约束
 
-- 只读历史产物与 git 历史；`Bash` 只允许 git 只读查询（log / show / diff），禁止任何写操作与实现导向命令
-- 只写三处：复盘报告、`./docs/EXPERIENCE.md`、`~/.pd-workflow/general-experience.md`。`docs/ARCH-CHECK.json` 与 `docs/ARCHITECTURE.md` 不在复盘阶段改写；问题应留证并交给对应责任阶段处理。
-- 不修改任何历史文档、票、代码；发现历史文档互相矛盾，只在问题清单或「数据缺口」中记录
-- 取不到的数据标「缺失」，禁止编造；统计口径必须随数字给出
-- 关键点必须挂证据；「沟通不充分」「考虑不周」类空泛结论禁止入报告
-- 经验库只写规则：不写日期、来源 feature-slug、证据、复现次数、最后复现、最后核实；来源与证据只进复盘报告「经验库变更清单」
-- 提问只有两种：发布确认、部分复盘确认；其余不打扰用户
-
-输出模板见本 skill 包内 `shared/templates/retro-report.md` 与 `shared/templates/experience.md`（相对本 SKILL.md 为 `../shared/templates/retro-report.md`、`../shared/templates/experience.md`）。
-产出报告与经验条目前必须先读取这两个文件，严格遵循其章节结构，不自行增删一级章节。
-模板文件的修改即时生效，无需重新生成 SKILL.md。
+- `Bash` 仅限只读查证（`git log/show/diff`、`progress.py resume-pack`、`arch_check.py check`、`contract_check.py --check`）。
+- 只写三处：复盘报告、`./docs/EXPERIENCE.md`、`~/.pd-workflow/general-experience.md`；绝不改历史文档、代码或 `docs/ARCH-CHECK.json`。
+- 经验库条目严禁写日期与复现历史；只提问发布确认与部分复盘确认。

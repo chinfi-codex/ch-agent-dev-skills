@@ -1,38 +1,9 @@
 ## 前置说明
 
-- 先定位当前项目上下文：项目 `slug`、当前工作分支、当前 feature 名称或任务名
-- 开始判断或写作前，先读现有上下文文档；上游文档区分项目级与需求级：项目级取最新 `project memo`，需求级先定位唯一 `feature-slug` 和当前 `campaign-id`，按显式 upstream 读取上游文档
-- 读取顺序（需求级取当前 campaign 明确绑定版本；不存在的跳过）：`./docs/GLOSSARY.md` → 最新 `project memo` → `./docs/EXPERIENCE.md`（只取「需求阶段经验」节）→ 已绑定的 `feature brief` → 已绑定的 `PRD` → 对应的 `pd-review-report`
-- 经验库读法：只读 `EXPERIENCE.md` 的「需求阶段经验」节；按「适用模块」（`全部` 或本模块）与「触发场景」关键词筛行，命中即带进上下文，不读「开发阶段经验」节，不读通用级文件，不全量读
-- 会话内复用：本会话已读的上游文档，磁盘未变更（mtime 未变）时不重复全量读，沿用已读内容；有变更只重读变更文档
-- 经验库回流：命中的规则要落到本技能的具体动作——提问维度、假设清单、评审或文档检查点；不重复踩已记录的坑；规则与本次用户共识冲突时以共识为准，冲突点记入「待确认问题」
-- 特例：`/review` 按自身 Step 1 读取需求、开发两节与通用级规则库，用于去重、引入、晋升、退役，不受本节「只读需求阶段」限制
-- 所有正式产物统一写入 artifact 根目录，不把关键上下文散落在临时回复中
-- 行为边界：只做产品工作流内的判断、提问、整理与写作；不输出技术实现方案、数据库设计、API 设计、任务拆解；上下文不足先显式说明缺口，再进入单问题补充；发现已有文档与当前结论冲突，指出并在新产物中统一口径
+- 开始前先定位当前 `feature-module` / `feature-slug` / `campaign-id` 与上游文档。按需读取（不存在跳过，本会话内磁盘未变更不重复全量读）：`./docs/GLOSSARY.md` → 最新 `project memo` → `./docs/EXPERIENCE.md`（仅读「需求阶段经验」节，按适用模块与触发场景筛行；不读「开发阶段经验」节，不读通用级文件）→ 当前 campaign 显式绑定的上游文档（已有定稿 PRD 时不再默认回读 `feature brief`）。
+- 命中经验规则要落实到提问与检查点；与本次用户共识冲突时以共识为准并记入待确认项。
+- 行为边界：产品阶段只做需求判断、澄清与规格写作，不输出技术实现细节、数据库/API 设计或代码文件变动树。
 
-## `feature-module` 归档规则
-
-`feature-module` 是大功能块级分组标识（默认中文，如「交易链路」「性能优化」），命名与 `feature-slug` 同规：项目内唯一、稳定、一经建立不因标题调整而改变。需求级文档一律按 `./docs/features/<feature-module>/<feature-slug>/` 两级归档；一个 `feature-slug` 恰好归属一个 `feature-module`，先有模块、后有 slug。模块划分与归属登记在 `./docs/GLOSSARY.md` 的「feature-module 归档」节，模块发现 = 读该节 + `./docs/features/` 目录一层。
-
-- 模块新建与归属确认只有 `/pd-plan` 可执行，且必须经用户最终确认后才建目录；其余技能一律不得擅自新建模块或需求目录，但可在已确定需求下按当前交付创建 campaign 子目录
-- 归属判据是主价值归属：砍掉该需求，哪块业务能力受损最大就归哪个模块；跨模块大需求在 issue 层拆，不动模块归属
-
-## `feature-slug` 识别规则
-
-`feature-slug` 是需求级唯一稳定标识（默认中文），定位 `./docs/features/<feature-module>/<feature-slug>/`；一经建立不因标题调整而改变。用户直接给出 slug 时优先按其定位；否则在 `./docs/features/` 下做最多两层（模块层 / slug 层）的可解释匹配，只用可解释规则，不模糊猜测。输入来源：
-
-- `./docs/GLOSSARY.md` 的「别名/口语说法」「关联 feature-slug」列与「feature-module 归档」节的成员列
-- 目录名（模块层 + slug 层）；文档头部 `feature_slug` / `feature_name`；文档标题
-
-匹配结果三类：
-
-- `EXACT_MATCH`：唯一高置信命中——用一句大白话告诉用户当前需求定位到了哪个模块下的哪个需求（中文名），再继续
-- `AMBIGUOUS_MATCH`：多个合理候选——单问题确认，不自行选择
-- `NO_MATCH`：无可接受候选——`/pd-plan` 可作新需求处理（先确认 `feature-module` 归属，用户最终确认后再确认新 `feature-slug`）；`/prd`、`/pd-review` 不得擅自新建模块或需求目录，返回 `需补充上下文` 或 `阻塞`
-
-匹配到存量平铺目录（`features/` 直下一级 slug 目录、无模块层）时：可读可用，用大白话向用户说明这是旧结构、建议怎么迁（登记进术语表 + 移动目录），用户同意后再动，不自动迁移；新需求一律落两级结构。
-
-## `feature-summary` 使用规则
-
-- `feature-summary` 是需求级文档文件名中的中文摘要名（4-12 个汉字，简短可搜索），标识大功能下的具体子功能或本次子范围；不进目录名，不替代 `feature-slug`；同一 slug 下允许多个
-- 写需求级文档前必须同时确定唯一 `feature-module`、`feature-slug` 、`campaign-id` 与本次 `feature-summary`；用户只给大功能名且无法从上下文唯一推断时，先提问确认；向用户说明文档归档位置时三者一起用自然句说清，不贴占位符
+### `feature-module` / `feature-slug` / `feature-summary` 归档规则
+- 需求文档统一两级归档至 `./docs/features/<feature-module>/<feature-slug>/campaigns/<campaign-id>/`。模块与 slug 一经确定保持稳定；`feature-summary`（4–12 汉字）仅作文件名摘要标识本次子范围。
+- 先按用户指定路径、`GLOSSARY.md` 与 `./docs/features/` 目录匹配：唯一命中直接说明归属继续；多候选问人消歧；无匹配时 `/pd-plan` 与棕地小变更 `/issue` 均可在用户确认后新建模块或 `feature-slug` 并同步登记 `GLOSSARY.md`。存量平铺旧目录可读可用，不自动迁移。

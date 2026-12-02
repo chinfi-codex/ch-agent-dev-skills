@@ -434,38 +434,18 @@ coverage:
                                 self.root, strategy=strategy)
 
     def create_active_decision(self, ident="active-decision"):
-        # Active decisions originate before the ticket reaches done.  Create in
-        # that valid lifecycle state, then restore the freeze precondition.
-        self.write_issue("in-progress")
-        issue = self.fdir / "issues" / "issue-001-x.md"
-        plan = self.fdir / "acceptance-plan.yaml"
-        hd.request(self.root, {
-            "schema": hd.SCHEMA, "id": ident,
-            "scope": {"repo": ".", "feature": "mod/demo", "issue": "issue-001"},
-            "source": {"host": "zcode", "skill": "implement", "role": "development",
-                       "dispatch_id": "dispatch-1", "session_id": "session-1"},
-            "basis": {"issue_sha256": hashlib.sha256(issue.read_bytes()).hexdigest(),
-                      "head_commit": self.merged_commit,
-                      "report_sha256": hashlib.sha256(plan.read_bytes()).hexdigest()},
-            "question": {
-                "context": "候选仍有需要人裁决的范围问题。", "decision": "继续还是暂缓？",
-                "why": "两条路径的验收范围不同。", "recommendation": "hold",
-                "options": [
-                    {"id": "hold", "label": "暂缓", "description": "保留候选并等待裁决。",
-                     "route": {"action": "defer", "strategy": "none", "role": None, "tier": None,
-                               "next_status": "deferred", "prompt": None, "operation": None}},
-                    {"id": "continue", "label": "继续", "description": "按原候选继续核对。",
-                     "route": {"action": "continue", "strategy": "resume", "role": "development",
-                               "tier": "default", "next_status": "in-progress", "prompt": "继续核对。",
-                               "operation": None}},
-                ],
-            },
-            "evidence": [{"path": "dev/features/mod/demo/acceptance-plan.yaml",
-                          "sha256": hashlib.sha256(plan.read_bytes()).hexdigest(),
-                          "summary": "验收计划与候选范围。"}],
-            "presentation": {"header": "候选裁决"}, "expires_at": None,
-        }, main_session=True, now="2026-11-15T00:00:00Z")
-        self.write_issue("done")
+        # Create an open blocking human decision using the simplified 3-state API.
+        hd.ask(
+            self.root, "mod/demo", issue="issue-001", kind="scope", decision_id=ident,
+            title="候选裁决",
+            question="候选仍有需要人裁决的范围问题，继续还是暂缓？",
+            reason="两条路径的验收范围不同。",
+            recommended="hold",
+            options=[
+                {"id": "hold", "label": "暂缓", "description": "保留候选并等待裁决。"},
+                {"id": "continue", "label": "继续", "description": "按原候选继续核对。"},
+            ],
+        )
 
     # ---- common candidate freeze ----
     def write_change_request(self, retain="[]", replace="{}", retire="[]"):
@@ -769,15 +749,13 @@ baseline_ac:
             },
         }
 
-    def test_arch_check_gate_binds_rules_and_guide(self):
+    def test_arch_check_gate_binds_rules_without_guide_drift_block(self):
         head = self._write_arch_rules(self._base_arch_rules())
         report = fc.Report()
         meta = fc._check_arch_rules(report, self.wt, head)
         self.assertFalse(report.failed, report.items)
         self.assertEqual(meta["rules"], "docs/ARCH-CHECK.json")
         self.assertEqual(len(meta["rules_sha256"]), 64)
-        self.assertEqual(meta["guide"], "docs/ARCHITECTURE.md")
-        self.assertEqual(len(meta["guide_sha256"]), 64)
 
     def test_arch_check_gate_reports_forbidden_dependency(self):
         rules = self._base_arch_rules()
@@ -809,8 +787,26 @@ baseline_ac:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.candidate["arch_check"]["rules"], "docs/ARCH-CHECK.json")
         self.assertEqual(len(self.candidate["arch_check"]["rules_sha256"]), 64)
-        self.assertEqual(self.candidate["arch_check"]["guide"], "docs/ARCHITECTURE.md")
-        self.assertEqual(len(self.candidate["arch_check"]["guide_sha256"]), 64)
+
+    def test_unified_review_report_satisfies_conformance_without_duplicate_file(self):
+        self.freeze()
+        self.write_evidence([self.auto_result(), self.human_result(True)])
+        integ = self.fdir / "integration"
+        (integ / "conformance-feature.md").unlink()
+        spec_rel = next(self.fdir.glob("*tech-spec*.md")).relative_to(self.root).as_posix()
+        row = f"| 1 | 核心功能 | {spec_rel}#3-behavior | issue-001 | 已实现 | `src/a.py:run` `src/test_a.py` `verification-supervisor.json#DoD-1` |\n"
+        report = integ / "feature-review.md"
+        report.write_text(
+            "# Feature Review\n\n## 需求覆盖核对\n\n| # | 需求点 | 来源 | 票 | 判定 | 核对依据 |\n|---|---|---|---|---|---|\n" + row,
+            encoding="utf-8",
+        )
+        # Re-issue review receipt bound to the updated unified feature-review.md
+        receipt, errors = rr.create_feature_receipt(
+            self.fdir, self.wt, integ / "feature-review-input.json", report=report,
+            output=integ / "feature-review-receipt.json")
+        self.assertEqual(errors, [])
+        res = self.check("verify")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
     def test_arch_check_gate_skips_without_rules(self):
         report = fc.Report()

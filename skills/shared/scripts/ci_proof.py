@@ -747,6 +747,7 @@ def main(argv=None):
     common.add_argument("--base-url", help="Defaults to GITEA_URL/GITLAB_URL or the provider public host")
     common.add_argument("--token-env", help="Read token from this environment variable (never from CLI)")
     common.add_argument("--timeout", type=float, default=10.0)
+    common.add_argument("--verbose", action="store_true", help="Print full indented JSON including executed list")
     cap = sub.add_parser("capabilities", parents=[common])
     cap.add_argument("--workflow", required=True)
     cap.add_argument("--branch", required=True)
@@ -770,7 +771,10 @@ def main(argv=None):
             result = capabilities(args.provider, args.repository, base_url=base_url,
                                   workflow=args.workflow, branch=args.branch, mode=args.mode,
                                   token=token, timeout=args.timeout)
-            print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
+            if args.verbose:
+                print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
+            else:
+                print(json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
             return 0 if result["ok"] else 1
         result = fetch_proof(args.provider, args.repository, args.workflow, args.run_id,
                              base_url=base_url, token=token, repo=args.repo,
@@ -778,7 +782,15 @@ def main(argv=None):
                              expected_tree=args.tree, expected_attempt=args.attempt,
                              expected_event=args.event, artifact_name=args.artifact,
                              output=args.output, timeout=args.timeout)
-        print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
+        if args.verbose:
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
+        else:
+            compact = dict(result)
+            verdict = compact.get("verdict")
+            if isinstance(verdict, dict) and isinstance(verdict.get("executed"), list):
+                compact["verdict"] = dict(verdict, executed_count=len(verdict["executed"]))
+                compact["verdict"].pop("executed", None)
+            print(json.dumps(compact, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
         return 0
     except (CIProofError, OSError, ValueError) as exc:
         print("ci-proof: %s" % exc, file=sys.stderr)

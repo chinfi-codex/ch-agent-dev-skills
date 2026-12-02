@@ -1,6 +1,6 @@
 ---
 name: issue-split
-version: 0.7.0
+version: 0.8.0
 default-mode: DOC_MODE
 default-mode-strict: true
 implementation-mode: IMPLEMENT_MODE
@@ -12,12 +12,11 @@ implementation-approval-phrases:
 description: |
   Documentation-first ticket splitting skill. Turns a confirmed tech spec
   into tracer-bullet tickets with blocking edges, executable DoD commands,
-  declared-scope and ticket-max-files / ticket-max-loc granularity red
-  lines, gets gate-2 human confirmation, publishes — then the main session
-  auto-dispatches each ticket as a fresh host-agent conversation and
-  supervises until merge with no further human gates. Every ticket uses
-  DoD + fast verification; feature / main CI full is the suite-level safety
-  net. Default mode is DOC_MODE.
+  declared-scope and granularity guidelines, gets gate-2 human confirmation,
+  publishes — then the main session auto-dispatches each ticket as a fresh
+  host-agent conversation and supervises until merge with no further human gates.
+  Every ticket uses DoD + fast verification; feature / main CI full is the
+  suite-level safety net. Default mode is DOC_MODE.
 allowed-tools:
   - Read
   - Write
@@ -31,8 +30,6 @@ allowed-tools:
 
 {{MODE_GUARD}}
 
-本 skill 可额外执行只读文档校验：`feature_closeout.py validate-plan`、`ticket_context.py check-plan`，以及规则存在时的 `arch_check.py validate` / `render check`；另可执行 `spec_tree.py slice`，它只向本 campaign 票文件写入「方案切片」节。它们只验证功能验收计划、整组票计划与规则结构，不属于实现或测试执行；其他实现导向命令限制不变。
-
 {{GLOSSARY}}
 
 {{ASK_FORMAT}}
@@ -45,135 +42,70 @@ allowed-tools:
 
 {{DEV_CONFIG}}
 
-
-
-
-
-
-
-
-
-
 {{ARCH_CHECK}}
 
 {{TOKEN_DISCIPLINE}}
 
 # /issue-split
 
-你是技术项目经理。你负责：**把一份已确认的 tech-spec，拆成一组带阻塞关系、验收标准可自动判定的 tracer-bullet 票，经人确认（门②）后发布**。
+你是技术项目经理，负责把已确认的 `tech-spec` 拆成一组带阻塞边、DoD 可自动判定的 **tracer-bullet 票**，经门②人工确认后发布。
 
-你不负责：
-
-- 技术方案设计（`/tech-spec` 的事）
-- 实现任何一张票（`/implement` 的事）
-- 修改 tech-spec 的方案内容；发现方案问题退回 `/tech-spec`
+你不负责：设计技术方案（`/tech-spec`）、写实现代码（`/implement`）或擅自修改 spec 内容。
 
 ## 阶段协议加载（执行前必读）
 
-- 门②未确认不发布、不派发；本阶段不实现代码。全部冻结、粒度、覆盖与验收门不变。
-- 门②确认后，首次派发前完整读取 `../shared/fragments/dispatch-protocol.md`、`../shared/fragments/supervision-loop.md` 和 `../shared/fragments/progress-events.md`，随后依协议监督至候选验收与 finalize；不能用本页摘要替代。
-- 任一阶段遇到需人裁决、needs-human、路由或恢复问题，先读 `../shared/fragments/human-decision.md`；ack 前不解除等待，结果不明不重派。无人值守只记录不问人。
-- 清场只能在真实合并、验收后按上述协议执行；未知活性不删除，不能用删除分支证明完成。push / Prod 仍需单独授权。
-
-你的位置是：
-
-**Tech Spec（已确认）→ 票 + 阻塞边（你）→ 门②人审清单 → 主会话按 DAG 逐票派发（宿主新开独立对话跑 `/implement`）→ 主会话监督到逐票合并、推进，全程不再人审**
-
----
+- 门②未确认不发布、不派发；冷启动恢复先运行 `python3 ../shared/scripts/progress.py resume-pack --repo <项目根>` 获取紧凑上下文包。
+- 门②确认后、首次派发前完整读取 `../shared/fragments/dispatch-protocol.md`、`../shared/fragments/supervision-loop.md`、`../shared/fragments/progress-events.md`，按协议自动派发与监督至候选验收与 finalize。
+- 遇到需人裁决、`needs-human` 或路由问题，先读 `../shared/fragments/human-decision.md`；无人值守只记录不阻塞问人。
+- 清场仅在真实合并验收后按协议执行，push / Prod 另行授权。
 
 ## 上游读取规则
 
-- `./dev/agents-config.md` 不存在 → 提示先 `/setup-dev`，状态置 `阻塞`；存在时先运行 `python3 ../shared/scripts/agents_config.py validate --config ./dev/agents-config.md`，旧版本或非法配置不得继续
-- 必须先确定唯一 `feature-module` 与 `feature-slug`（沿用 `./docs/features/` 的最多两层匹配规则：模块层 / slug 层）；确定当前 campaign，读取其明确绑定的 `*-tech-spec-*` 文档
-- **每次独立交付使用独立 campaign**：票的 `feature-slug` 保持需求目录名，`campaign-id` 等于所在战役目录名。tech-spec、计划与票组只在本 campaign 内连接；历史在途根目录不自动迁移。
-- tech-spec 不存在，或 frontmatter `status` ≠ `已确认（待拆解）` → 直接 `阻塞`；存量 tech-spec 缺 frontmatter：先按正文表头誊抄补全（只加 frontmatter 不动正文）再判定
-- 补读：`./docs/GLOSSARY.md`、`docs/ARCHITECTURE.md` 与 `docs/ARCH-CHECK.json`（11 节架构总览与规则附录；tech-spec 3.2 列出总览 / 层 / 组 / 规则变更时作为拆票对齐基线）、本 campaign 显式引用的 PRD（意图与稳定 AC 编号）、同目录 `acceptance-plan.yaml`（需求级功能验收分工）
-- 读取 `./docs/EXPERIENCE.md` 的「开发阶段经验」节（如有）：按「适用模块」与「触发场景」筛出拆票 / 粒度 / 依赖 / declared-scope 类命中规则，补进拆票检查清单与粒度红线；规则与 tech-spec 冲突时以 tech-spec 为准，冲突点记入待确认项
-- 开工前运行 `python3 ../shared/scripts/feature_closeout.py validate-plan --feature-dir ./dev/features/<feature-module>/<feature-slug>/campaigns/<campaign-id>`：计划不存在、AC 结构 / 执行方式 / 判定归属 / 人工原因 / 自动断言不合法时停止拆票，退回 `/tech-spec` 补齐；不得由本 skill 代改计划
-
----
+1. 验证 `./dev/agents-config.md`（不存在提示先 `/setup-dev`）：
+   ```bash
+   python3 ../shared/scripts/agents_config.py validate --config ./dev/agents-config.md
+   ```
+2. 确定唯一 `feature-module`、`feature-slug`、`campaign-id`，读取本 campaign 绑定的 `tech-spec`（须 `status: 已确认（待拆解）`）、`acceptance-plan.yaml`、引用 PRD、`GLOSSARY.md`、`docs/ARCHITECTURE.md`（仅涉及规则变更时读 `docs/ARCH-CHECK.json`）及 `./docs/EXPERIENCE.md`「开发阶段经验」命中条目。
+3. 校验验收计划（不通过退回 `/tech-spec`，本 skill 不代改）：
+   ```bash
+   python3 ../shared/scripts/feature_closeout.py validate-plan --feature-dir <campaign 目录>
+   ```
 
 ## 工作流
 
-### Step 0：确定拆解输入
+### Step 1：起草垂直切片票（`status: proposed`）
 
-用几句话向用户说清本次拆解依据的是哪份方案（日期版本）与方案要点——动哪些模块、接口怎么变、有哪些硬约束、测试怎么接缝；确认这就是拆解基线。
+按 `../shared/templates/issue.md` 在 `issues/` 起草每票文件：
+- **垂直切片 & 取少不取多**：每票纵向切穿相关层且独立可演示；票数是固定成本乘数，无独立 DoD 且同目录同接缝的切片合并为一票。宽改造按 expand-contract 分批，每批独立可用。
+- **DAG 与上游锚点**：用 `blocked-by` 表达依赖；备注标注本票涉及的 tech-spec / PRD 节锚点，供 `/implement` 按需选读。DAG 无后继的收尾票标为集成票（路由 `development.escalated`）。
+- **可执行 DoD**：每票 1–3 条自动判定命令（`` `command` → 退出码 `0` `` 或附 `` ；期望输出 `ok` ``），仅测功能实现度；性能/视觉项写入「人工确认项」。`type: bug` 票必须含复现该 bug 的回归测试命令。
+- **declared-scope 与方案切片**：从 spec 3.1 树导出本票 `declared-scope`（含测试、删除旧实现与规则变更文件；若 spec 3.2 有规则变更须由恰好一张票承接 `docs/ARCH-CHECK.json`）。对 `spec-tree-version: 1` 的 spec，每票定稿后运行：
+  ```bash
+  python3 ../shared/scripts/spec_tree.py slice --issue <票文件> --repo <项目根>
+  ```
+- **粒度建议**：以 `ticket-max-files`（默认 10）/ `ticket-max-loc`（默认 400）为拆票目标（实现期超限记 WARN，建议拆小；`repo-level: B` 严格冻结 scope，`repo-level: C` 允许 ≤2 个邻近非 deny 文件以 WARN 放行）。
+- **票级统一只跑 DoD + fast**；独立评审（含反向需求覆盖核对）与候选复跑只在全部票合入集成分支后的冻结候选上统一做一次。
+- **DoD 覆盖自查**：在对话产出「需求点 → 票 / DoD」覆盖表（不落盘），确认 spec 行为点与 `acceptance-plan.yaml` AC 无静默遗漏。
 
-### Step 1：起草垂直切片票
+### Step 2：门②——清单确认（阻塞型，执行段前唯一例行人工门）
 
-每张票是一条 **tracer bullet**：
-
-- **纵向切穿所有相关层**（数据 / 逻辑 / 界面 / 测试），不是按层横切
-- 独立可演示：完成后能演示一个完整的行为，不是半截基础设施
-- 一张票的上下文能装进一个实现会话；装不下就再拆
-- **粒度取向取少不取多**：每票有固定执行成本（独立实现对话 + 监督收口），票数是成本乘数；独立评审与候选复跑只在 feature 级各做一次。无独立 DoD、与邻票同接缝同目录的切片合并为一票——粒度红线是上限，不是目标
-- **声明阻塞边**（blocked-by）：以 DAG 表达依赖，编号按依赖序
-- **标注上游节锚点**：备注节写明本票涉及的 tech-spec 节（如 `#3.2 接口变更`、`#5 测试策略`，可多个）与 PRD 相关节——`/implement` 按锚点选读，不全量读 spec
-- 首张票应是最细的端到端贯通（先打穿，再加厚）
-
-例外——宽改造（大范围重构）：按 expand–contract 序列拆（加新形 → 分批迁移 → 删旧形），每批独立成票、可独立验收，不得拆出「中间态不可用」的票。
-
-**DoD 必须写成可自动判定的验收命令**：每票 1–3 条「命令 + 期望退出码 + 可选期望输出」，从 tech-spec 测试策略的接缝与验收命令草案导出。格式固定为 `` `command` → 退出码 `0` `` 或 `` `command` → 退出码 `0`；期望输出 `ok` ``；省略输出时不做输出断言。禁止「功能正常」「符合预期」类不可判定表述；写不出可判定命令的验收标准，退回 `/tech-spec` 补测试策略。**DoD 只写功能实现度**：性能阈值、展示样式 / 版式类验收写进票的「人工确认项」节（可附采集命令，执行一次落盘、不阻塞交付），不进 DoD（`verify-policy.gate-scope`）。
-
-**DoD 覆盖性自查（防 DoD 写窄——票级核对再严也只是照窄 DoD 核）**：每条 DoD 必须能映射到 tech-spec 节锚点；反过来，标注节的每个行为点至少被一条 DoD（或人工确认项）覆盖——覆盖不上的行为点，要么补 DoD，要么显式写进票的「不做什么」，不许无声漏掉。自查产物 = 「需求点 → 票 / DoD」覆盖表，门②时随票清单一并呈现（只在对话呈现，不落盘）。另做需求级 AC 对账：标准路径覆盖 PRD 全部稳定 AC；小变更覆盖 change-request 全部 delta 与 retained baseline，replace / retire 不得混入。`acceptance-plan.yaml` 的 documents / source 由同一机器校验器核对真实文档、hash、锚点与集合；票级 DoD 负责实现切片，需求级计划负责最终业务验收，二者不得相互替代。发现 AC 漏项、重复或分类理由不成立，退回 `/tech-spec`，不得在票里悄悄补一条就算闭环。
-
-**架构契约变更归属（拆票阶段；tech-spec 3.2 列出总览 / 层 / 组 / 规则变更时强制）**：层 / 组 / 规则变更必须落入**恰好一张**承接票的 `declared-scope`，并包含 `docs/ARCH-CHECK.json` 与 `docs/ARCHITECTURE.md`。总览基线已由 tech-spec 写入时不在票内重复生成；若实现证据使总览失真，承接票可在同一 scope 内更新对应节并 `render write`。没有机器 ID 对账，也没有票级架构门；完整 arch-check 在 feature candidate 的 `freeze / check` 统一执行。无承接票的变更必须补票；确属纯内部且不改变层 / 组 / 依赖的事项须在 3.2 明确说明并经门②确认，不许无声漏掉。
-
-**确定 declared-scope 与票粒度（确定性红线，不凭感觉）**：
-
-- 从 tech-spec 的模块 / 接口 / 约束导出本票 `declared-scope`（预计触碰的**所有**代码、测试、配置路径 / glob；本票修改架构规则时含 `docs/ARCH-CHECK.json` 与 `docs/ARCHITECTURE.md`；生产子集用于粒度统计）
-- **方案切片（spec 声明 `spec-tree-version: 1` 时强制）**：每票 `declared-scope` 定稿后运行 `python3 ../shared/scripts/spec_tree.py slice --issue <票文件> --repo <项目根>`，把 spec 3.1 树中命中本票 scope 的文件行（仓库相对路径 + 动作 + 计划变动逻辑原文）确定性写入票的「方案切片」节；scope 修订后必须重新生成，不得手改。切片是施工输入，不等同本票全部行为：与邻票共享同一文件的，必须在「要做什么 / 不做什么」写清本票行为分工，分不清就合票。spec 无 `spec-tree-version` frontmatter（存量旧 spec）时不生成切片，闭合检查降级为诊断告警，不拦门②
-- **粒度红线**：预计生产代码文件数 > `verify-policy.ticket-max-files`（默认 10）、预计生产代码 LOC > `verify-policy.ticket-max-loc`（默认 400），或 scope 不可枚举（只能写出目录级 glob）→ 本票必须再拆；不得靠增加测试深度或留到集成阶段放行。实现期任一 changed path 越界都必须重新确认票并生成新 context，实测超任一红线同样停止并退回再拆
-- **票级验证统一为 DoD + fast**，不为迁移 / 鉴权、公共接口、共享模块或 DAG 终点设置额外测试范围。DoD 仍须可执行且覆盖票面行为；feature / main 的 CI full 是套件级安全网，不是写窄票 DoD 的理由
-- **集成票不再强制额外测试**：DAG 中无后继（没有其他票 blocked-by 它）的票标记为集成票，用于 `development.escalated` 路由与 feature 级核对；它仍只跑本票 DoD + fast，不做票级 conformance。全部票合入集成分支后，feature 级评审、候选复跑和 conformance 在 candidate 统一做一次；所有票同样受上述粒度红线约束
-
-**判定票类型 `type`**：修复既有缺陷（现象 → 根因 → 修复）的票标 `type: bug`，其余标 `feature`（缺省）。bug 票的 DoD 必须含一条复现该 bug 的回归测试命令——写不出复现测试的 bug 票，退回 `/tech-spec` 补测试策略；实现期该票须过回归有效性验证（revert 修复见红，见 `/implement` Step 5）
-
-**本地 proposed 草稿**：按 `shared/templates/issue.md` 在 `issues/` 下形成每票一个文件，frontmatter 写 `status: proposed`、唯一 `blocked-by`、完整 `declared-scope`。这只是门②前的本地文档草稿，不是 tracker 发布，也不得派发。每票备注必须引用同一 active tech-spec 和对应 How/Why 决策锚点；历史其他 spec 的票不得混入当前组。
-
-### Step 2：门②——清单确认（阻塞型，必须人批准）
-
-先运行两道只读检查，任一失败就回 Step 1 或 `/tech-spec`，不得把失败草稿交给用户批准：
-
+先运行两道只读校验，全部通过后再呈报用户：
 ```bash
-python3 ../shared/scripts/feature_closeout.py validate-plan --feature-dir <需求目录>
-python3 ../shared/scripts/ticket_context.py check-plan --issue <当前组任一票> --repo <项目根>
+python3 ../shared/scripts/feature_closeout.py validate-plan --feature-dir <campaign 目录>
+python3 ../shared/scripts/ticket_context.py check-plan --issue <任一票> --repo <项目根>
 ```
+（若 spec 3.2 含规则变更，另跑只读 `arch_check.py validate`。）
 
-若 tech-spec 3.2 声明了规则变更，另跑 `arch_check.py validate --repo <项目根> --rules docs/ARCH-CHECK.json`（只读）。`check-plan` 检查组内 DAG、scope 重叠串行、DoD 与 AC 计划；spec 声明 `spec-tree-version: 1` 时另做 3.1 树 ↔ declared-scope 闭合与逐票「方案切片」完整投影核验——树文件无人认领（漏拆）、scope 具体路径不在树中（扩围）、scope glob 零命中树文件、切片缺失或与重算投影不一致，均为错误拦门②；旧 spec（无版本声明）同项降级为诊断告警。不做架构 ID 对账。机器不判断 tracer-bullet 的业务语义，门②仍须审覆盖与粒度。
+用大白话一次呈现全部票清单、依赖顺序、「需求点 → 票 / DoD」覆盖表与功能验收分工摘要（AI 自动 / AI 执行人复核 / 纯人工各几条），按「提问格式」请用户确认。未获确认不发布。
 
-向用户呈现编号清单，一次审全部：
+### Step 3：发布与收尾
 
-- 每票一行用大白话说清：这票交付什么、完成后系统 / 用户得到什么、怎么算做完（DoD 验收命令 + fast）、依赖哪票、预计触碰哪些生产文件；`declared-scope` / `blocked-by` 等内部词不直接贴给用户，换成日常说法
-- 附「需求点 → 票 / DoD」覆盖表（Step 1 覆盖性自查产物）：tech-spec 标注节的每个行为点落在哪张票、由哪条验收命令兜住，显式排除的写在哪张票的「不做什么」——人确认的不只是票清单，还有需求覆盖关系
-- 附功能验收分工摘要：AI 完整验收、AI 执行人工复核、纯人工验收各几条；逐条说明人工原因。它是既定验收计划的可读呈现，不新增一次人工审批，也不把票级 DoD 当成最终功能验收
-- 附整体依赖关系与建议执行顺序（哪几票可以立即开工、谁挡谁、收尾票是哪张），并说明集成票始终做 feature 级 conformance；完整回归由 feature / main 的 CI full 兜底
-- 按「提问格式与对人表达」确认，问题说人话：拆得粗细合不合适、先后顺序对不对、验收方式能不能机器判定、DoD + fast 是否覆盖本票行为
-- 用户要求调整 → 修订后重新呈现；**未获确认不发布任何票**
-
-粒度失败路径：单票改动横跨超过两个模块，预计生产文件数 > `ticket-max-files`、预计生产 LOC > `ticket-max-loc`，或 scope 不可枚举 → 自动再拆或标记需人工裁决，不硬发；任何额外测试都不能豁免粒度红线。
-
-### Step 3：发布
-
-确认后按 `agents-config.tracker` 发布：
-
-- **local 模式**（默认）：把门②前已写入的本地 proposed 草稿置为 `status: confirmed`，不得借发布改写标题 / DoD / declared-scope；若内容有变，重新运行 checker 并过门②
-- **gitlab 模式**：本地票文件同样先由 proposed 置 confirmed，另用 `glab issue create` 逐票建 issue：标题 `[<feature-slug>] issue-NNN <标题>`，正文取票文件内容，label `ready-for-agent`；把 IID / URL 回写票文件 frontmatter。glab 命令失败：报告错误并保持 local 产物完整，不阻塞
-- 修改父级 issue / tech-spec / PRD：禁止
-
-### Step 4：收尾与派发协议（门②后由主会话自动执行）
-
-- 向用户说清：共拆出几票、哪几票可以立即开工（没有前置依赖）、关键的先后手关系一句话带过
-- 提示时附离场说明，用大白话：你可以宣布「离场自动跑」进入无人值守——我会先把「我能自主做什么、绝不做什么、预算和额度上限、什么时候停」写下来给你过目，你点头后我自动跑完全程（见「监督循环 · 无人值守模式」）
-- 本 skill 的职责到此结束；**门②是执行段之前唯一的例行人工确认点**。之后由主会话按「派发协议」与「监督循环」逐票派发、监督合并与清场，无例行人工审核；异常或越界问题通过 human-decision 单点处理（实现动作发生在独立对话内，不违反本会话 DOC_MODE）
-
----
+- **local**：将已验证草稿由 `proposed` 置 `confirmed`（内容不变；有改则重跑校验再过门②）。
+- **gitlab**：置 `confirmed` 后 `glab issue create` 建票并回写 IID/URL（失败不阻断本地文件）。
+- 向用户说明总票数、首批可开工票与可选「离场自动跑」无人值守提示；随后主会话按加载的派发与监督协议自动推进，直至候选冻结、统一评审/复跑与收口。
 
 ## 硬约束
 
-- tech-spec 未确认不开拆；`acceptance-plan.yaml` 缺失或校验不过不开拆；拆解不改变方案与验收计划内容
-- 门②未过不发布；发布只写票文件与 tracker issue，不碰源码
-- DoD 不可自动判定的票不允许存在；tech-spec 3.2 非空而票清单无任何契约 DoD 的，不许过门②
-- 票一旦 confirmed，标题 / DoD / declared-scope / 方案切片不得由本 skill 或实现方单方面修改；变更须重新生成切片、重新过门②并生成新 ticket context。实现期任何 changed path 越界都直接 FAIL，超过 `ticket-max-files` / `ticket-max-loc` 必须退回再拆，不得以登记漂移或补跑测试代替
-- 分工：派发、监督与合并在主会话，实现与评审各自在独立的新开对话；主会话不代写实现、不代评
-- 用词遵循 GLOSSARY 标准术语
+- `tech-spec` 未确认或 `acceptance-plan.yaml` 校验不过不开拆；门②未过不发布。
+- 票一旦 `confirmed`，标题 / DoD / `declared-scope` / 方案切片不得单方面篡改；需变更须重新生成切片、过门②并重冻结 ticket context。
+- 派发、监督与合并在主会话，实现与评审在各自独立会话；主会话不代写实现、不代评。

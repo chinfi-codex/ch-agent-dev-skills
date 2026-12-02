@@ -132,36 +132,7 @@ class ArchCheckTest(unittest.TestCase):
         findings, _infos, _ = self.check(value)
         self.assertFalse(any(item["path"].startswith("dev/") or item["path"].startswith(".local/") for item in findings))
 
-    def test_max_params_and_class_lines(self):
-        self.write("app/services/y.py", "def run(a, b, c):\n    return a\n\n\nclass Big:\n    x = 1\n    y = 2\n    z = 3\n")
-        value = rules()
-        value["rules"]["methods"] = [rule("max-params", max_params=2, exclude=[], count_varargs=False)]
-        value["rules"]["types"] = [rule("max-class", severity="warn", max_lines=3, exclude=[])]
-        findings, _infos, _ = self.check(value)
-        self.assertTrue(any(item["rule"] == "max-params" and item["line"] == 1 for item in findings))
-        self.assertTrue(any(item["rule"] == "max-class" for item in findings))
-
-    def test_comment_rules(self):
-        self.write("app/services/y.py", "def f():\n    # return 1\n    # TODO: remove\n    \"\"\"long\n    doc\n    \"\"\"\n    return 1\n")
-        value = rules()
-        value["rules"]["comments"] = [rule(
-            "comments", severity="warn",
-            kinds=["commented_code", "placeholder", "long_docstring"],
-            max_lines=2, max_docstring_lines=1, exclude=[], allow=[])]
-        findings, _infos, _ = self.check(value)
-        messages = [item["message"] for item in findings if item["rule"] == "comments"]
-        self.assertTrue(any("commented-out" in message for message in messages))
-        self.assertTrue(any("placeholder" in message for message in messages))
-        self.assertTrue(any("docstring" in message for message in messages))
-
-    def test_duplication(self):
-        self.write("app/services/y.py", "def one():\n    a = 1\n    a = a + 1\n    a = a * 2\n    return a\n\n\ndef two():\n    a = 1\n    a = a + 1\n    a = a * 2\n    return a\n")
-        value = rules()
-        value["rules"]["duplication"] = [rule("dup", severity="warn", max_rate=10, min_lines=4, exclude=[])]
-        findings, _infos, _ = self.check(value)
-        self.assertTrue(any(item["rule"] == "dup" for item in findings))
-
-    def test_render_write_and_check(self):
+    def test_render_write_and_nonblocking_check(self):
         value = rules()
         (self.root / "docs").mkdir()
         (self.root / "docs/ARCH-CHECK.json").write_text(json.dumps(value), encoding="utf-8")
@@ -173,51 +144,12 @@ class ArchCheckTest(unittest.TestCase):
             [sys.executable, "-I", str(SCRIPT), "render", "check", "--repo", str(self.root), "--worktree"],
             capture_output=True, text=True)
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        # Hand-editing ARCHITECTURE.md is allowed and no longer blocks closeout.
         (self.root / "docs/ARCHITECTURE.md").write_text("hand edit\n", encoding="utf-8")
-        stale = subprocess.run(
+        manual = subprocess.run(
             [sys.executable, "-I", str(SCRIPT), "render", "check", "--repo", str(self.root), "--worktree"],
             capture_output=True, text=True)
-        self.assertEqual(stale.returncode, 1)
-
-    def test_render_includes_eleven_section_overview(self):
-        value = rules()
-        value["architecture"]["overview"] = {
-            "project": {"name": "Demo", "repository": "git@example.com:demo.git",
-                        "team": "core", "updated": "2026-11-19"},
-            "structure": "demo/\n  app/",
-            "diagram": "flowchart LR\n  A --> B",
-            "components": [{"name": "API", "description": "entry", "technologies": ["Flask"], "deployment": "container"}],
-            "data_stores": [{"name": "main", "type": "PostgreSQL", "purpose": "business", "keys": ["orders"]}],
-            "integrations": [{"name": "pay", "purpose": "collect", "method": "REST"}],
-            "deployment": {"cloud": "aliyun", "services": ["ACK"], "ci_cd": "GitLab CI", "monitoring": "Prometheus"},
-            "security": {"authentication": "OIDC", "authorization": "RBAC", "encryption": "TLS", "practices": ["no secrets"]},
-            "development": {"setup": "make dev", "test_frameworks": ["pytest"], "quality_tools": ["ruff"]},
-            "roadmap": ["split reports"],
-        }
-        text = ac.render_guide(value).decode("utf-8")
-        for heading in ("## 1.", "## 2.", "## 3.", "## 4.", "## 5.", "## 6.",
-                        "## 7.", "## 8.", "## 9.", "## 10.", "## 11.",
-                        "## 附录 A", "## 附录 E"):
-            self.assertIn(heading, text)
-        self.assertIn("flowchart LR", text)
-        self.assertIn("GitLab CI", text)
-        self.assertIn("docs/GLOSSARY.md", text)
-        self.assertNotIn("未登记", text)
-        self.assertEqual(ac.validate_rules(value), [])
-
-    def test_overview_notes_mark_sections_not_applicable(self):
-        value = rules()
-        value["architecture"]["overview"] = {
-            "notes": {
-                "data_stores": "不适用：纯静态工具仓，无持久化存储。",
-                "integrations": "不适用：不调用外部服务。",
-            },
-        }
-        text = ac.render_guide(value).decode("utf-8")
-        self.assertIn("不适用：纯静态工具仓，无持久化存储。", text)
-        self.assertIn("不适用：不调用外部服务。", text)
-        self.assertNotIn("## 4. 数据存储\n\n> 未登记", text)
-        self.assertEqual(ac.validate_rules(value), [])
+        self.assertEqual(manual.returncode, 0, manual.stdout + manual.stderr)
 
     def test_overview_rejects_fence_injection(self):
         value = rules()
@@ -225,29 +157,22 @@ class ArchCheckTest(unittest.TestCase):
         errors = ac.validate_rules(value)
         self.assertTrue(any("triple-backtick" in error for error in errors))
 
-    def test_init_renders_skeleton_and_refuses_unmanaged_guide(self):
-        (self.root / "docs").mkdir()
-        ac.init_repo(self.root)
-        text = (self.root / "docs/ARCHITECTURE.md").read_text(encoding="utf-8")
-        self.assertIn("## 11. 术语与缩写", text)
-        self.assertIn("未登记", text)
-
-    def test_init_refuses_unmanaged_architecture_md(self):
+    def test_init_preserves_existing_manual_architecture_md(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "docs").mkdir()
-            (root / "docs/ARCHITECTURE.md").write_text("# legacy\n", encoding="utf-8")
-            with self.assertRaises(ac.InputError):
-                ac.init_repo(root)
+            (root / "docs/ARCHITECTURE.md").write_text("# manual architecture\n", encoding="utf-8")
+            ac.init_repo(root)
+            self.assertTrue((root / "docs/ARCH-CHECK.json").is_file())
+            self.assertEqual((root / "docs/ARCHITECTURE.md").read_text(encoding="utf-8"), "# manual architecture\n")
 
-    def test_validate_rejects_unknown_group_and_missing_steps(self):
+    def test_validate_rejects_unknown_group(self):
         value = rules()
         bogus = rule("bogus", **{"from": ["missing"], "to": ["missing"]})
-        bogus["comment"] = "no steps"
+        bogus["comment"] = "disallow dependency"
         value["rules"]["forbidden"] = [bogus]
         errors = ac.validate_rules(value)
         self.assertTrue(any("unknown group" in error for error in errors))
-        self.assertTrue(any("Step 1" in error and "Step 2" in error for error in errors))
 
     def test_schema_rejects_unknown_field(self):
         value = rules()

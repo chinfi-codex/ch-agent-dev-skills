@@ -120,7 +120,7 @@
     "conformance": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["mode", "sample-rate", "checker"],
+      "required": ["checker"],
       "properties": {
         "mode": {"enum": ["always", "sampled"]},
         "sample-rate": {"type": ["string", "number"]},
@@ -264,7 +264,7 @@
       "additionalProperties": false,
       "required": ["review-trust"],
       "properties": {
-        "review-trust": {"enum": ["host-verified", "operator-attested"]},
+        "review-trust": {"enum": ["host-verified", "session-isolated", "operator-attested"]},
         "require-host-capabilities": {"type": "boolean"},
         "require-protected-branch": {"type": "boolean"},
         "require-expected-sha": {"type": "boolean"},

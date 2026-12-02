@@ -58,7 +58,7 @@
       "items": {"$ref": "#/definitions/implementer"}
     },
     "reviewer": {"$ref": "#/definitions/identity"},
-    "trust": {"enum": ["host-verified", "operator-attested"]},
+    "trust": {"enum": ["host-verified", "session-isolated", "operator-attested"]},
     "attestation": {
       "anyOf": [
         {"type": "null"},

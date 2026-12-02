@@ -95,7 +95,7 @@ class AgentsConfigTest(unittest.TestCase):
                 bad["dispatch"]["hosts"]["codex"]["supervisor"] = bad_route
                 with self.assertRaises(ac.ConfigError):
                     ac.validate_config(bad)
-        for host in ("claude-code", "zcode", "dsh"):
+        for host in ("claude-code", "dsh"):
             with self.subTest(host=host):
                 bad = copy.deepcopy(raw)
                 bad["dispatch"]["hosts"][host]["supervisor"] = route
@@ -118,10 +118,10 @@ class AgentsConfigTest(unittest.TestCase):
         parsed = ac.read_first_yaml_block(TEMPLATE)
         self.assertEqual(parsed["schema-version"], 2)
         self.assertEqual(parsed["quality-gate"]["fast"], "pytest -q <相关测试文件>")
-        self.assertEqual(parsed["conformance"]["sample-rate"], "1/3")
+        self.assertEqual(parsed["conformance"]["checker"], "main-session")
         self.assertEqual(parsed["verify-policy"]["gate-scope"]["non-gating"], ["perf", "display"])
         self.assertNotIn("main-drift-ignore", parsed["feature-closeout"])
-        self.assertEqual(len(parsed["dispatch"]["hosts"]), 4)
+        self.assertEqual(len(parsed["dispatch"]["hosts"]), 3)
         validated = ac.validate_config(parsed)
         self.assertEqual(validated["tracker"], "gitlab")
         self.assertEqual(validated["feature-closeout"]["ci"]["provider"], "gitlab")

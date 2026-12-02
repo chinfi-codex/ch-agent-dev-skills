@@ -336,11 +336,30 @@ def validate(schema: Any, instance: Any, path: str = "$") -> List[str]:
     return _validate(schema, instance, path, root, set())
 
 
+_SCHEMA_CACHE: Dict[str, tuple] = {}
+
+
 def load_validate(schema_path: Any, instance: Any) -> List[str]:
-    """Load *schema_path* as UTF-8 JSON and return ``validate`` results."""
+    """Load *schema_path* as UTF-8 JSON (cached by path + mtime/size) and validate."""
     path = Path(schema_path)
+    key = str(path.resolve())
+    try:
+        st = path.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError as exc:
+        raise SchemaError("cannot load schema %s: %s" % (path, exc))
+    cached = _SCHEMA_CACHE.get(key)
+    if cached is not None and cached[0] == stamp:
+        schema = cached[1]
+        root = schema if isinstance(schema, dict) else {}
+        return _validate(schema, instance, "$", root, set())
     try:
         schema = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError) as exc:
         raise SchemaError("cannot load schema %s: %s" % (path, exc))
-    return validate(schema, instance)
+    _check_schema(schema)
+    if not isinstance(schema, (dict, bool)):
+        raise SchemaError("root schema must be an object or boolean")
+    _SCHEMA_CACHE[key] = (stamp, schema)
+    root = schema if isinstance(schema, dict) else {}
+    return _validate(schema, instance, "$", root, set())
