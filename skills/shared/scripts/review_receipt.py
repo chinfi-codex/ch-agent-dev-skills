@@ -182,6 +182,14 @@ def _validate_identity(identity, expected_role, dispatch, label):
         resolved = dc.resolve(dispatch, identity["host"], expected_role, tier)
     except (ImportError, ValueError, KeyError, TypeError) as exc:
         return ["%s dispatch resolve failed: %s" % (label, exc)]
+    if identity.get("host") == "orca":
+        try:
+            _sibling("orca_review").read(identity, {"dispatch": dispatch})
+        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+            return ["%s Orca identity invalid: %s" % (label, exc)]
+        if identity.get("role") != expected_role:
+            return ["%s role mismatch" % label]
+        return []
     for key in ("host", "model", "effort"):
         if identity.get(key) != resolved.get(key):
             errors.append("%s %s does not match dispatch_config.resolve" % (label, key))

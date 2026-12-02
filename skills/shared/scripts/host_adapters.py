@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 HOSTS = ("claude-code", "codex", "zcode", "dsh")
 ALIASES = {"claude": "claude-code", "claude-code": "claude-code",
-           "deepseek": "dsh", "dsh": "dsh", "codex": "codex", "zcode": "zcode"}
+           "deepseek": "dsh", "dsh": "dsh", "codex": "codex", "zcode": "zcode", "orca": "orca"}
 STATE_HOST = {"claude-code": "claude", "codex": "codex", "zcode": "zcode", "dsh": "deepseek"}
 CAPABILITIES = ("independent_session", "resume_session", "session_activity",
                 "worktree_reachable", "browser", "runtime")
@@ -217,6 +217,9 @@ def session_resource_state(repo, subject, worktrees=(), config=None, probes=None
                 blockers.append("会话活性未知，阻止删除 worktree：%s" % key)
             if host in ("codex", "dsh") and reachable != "available":
                 blockers.append("Codex/DSH 外部 worktree 不可达，保留唯一分支：%s" % key)
+    if "orca" in ((config or {}).get("dispatch", {}).get("hosts", {})):
+        import orca_review
+        blockers.extend(orca_review.resource_blockers(worktrees))
     return {"status": "blocked" if blockers else "available",
             "sessions": sessions, "blockers": list(dict.fromkeys(blockers))}
 
@@ -394,6 +397,9 @@ def read_native_review_session(host, reviewer, native_proof=None, config=None):
     """Read the real native session; host-probes/probe booleans are never consulted."""
     host = canonical_host(host)
     native_proof = native_proof or {}
+    if host == "orca":
+        import orca_review
+        return orca_review.read(reviewer, config)
     session_id = _session_id(reviewer)
     if not session_id:
         raise HostCapabilityError("reviewer 缺少 session ID")
@@ -510,6 +516,9 @@ def write_review_binding(host, reviewer, implementer, review, config=None):
     applies it; subsequent ``verify_review_session`` still requires real reads.
     """
     host = canonical_host(host)
+    if host == "orca":
+        import orca_review
+        return orca_review.write_binding(reviewer, implementer, _review_binding(review), config)
     if not isinstance(reviewer, dict) or not isinstance(implementer, dict) or not isinstance(review, dict):
         raise HostCapabilityError("reviewer/implementer/review 必须是对象")
     session_id = _session_id(reviewer)
@@ -632,7 +641,7 @@ def verify_review_session(host, reviewer, implementer, native_proof=None, config
     try:
         record = read_native_review_session(host, reviewer, native_proof, config)
     except (HostCapabilityError, OSError, subprocess.SubprocessError, ValueError) as exc:
-        if trust == "host-verified":
+        if trust == "host-verified" or host == "orca":
             raise HostCapabilityError("host-verified 拒绝：无法原生证明 reviewer session：" + str(exc)) from exc
         if ((config or {}).get("enforcement") or {}).get("require-host-capabilities") is not False:
             raise HostCapabilityError(
@@ -657,6 +666,7 @@ def verify_review_session(host, reviewer, implementer, native_proof=None, config
     if not supplied or supplied != digest:
         raise HostCapabilityError("native proof/hash 与实时原生 session 不匹配")
     return {"ok": True, "verified": True, "verification": "host-verified",
+            **({"proof_source": "orca-local-structured-dispatch"} if host == "orca" else {}),
             "cooperative": False, "host": host, "session": reviewer_session,
             "role": role, "review": expected_binding, "native_hash": digest,
             "native_session": record}

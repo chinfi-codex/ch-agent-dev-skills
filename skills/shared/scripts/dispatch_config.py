@@ -15,6 +15,7 @@ if _SCRIPT_DIR not in sys.path:
 from process_check import InputError, read_first_yaml_block
 
 HOSTS = ("codex", "claude-code", "zcode", "dsh")
+EXECUTION_HOSTS = HOSTS + ("orca",)
 TIERS = ("default", "escalated")
 EFFORTS = {"low", "medium", "high", "xhigh", "max", "ultra", "disabled", "enabled", "off"}
 ABSTRACT_MODELS = {"default", "escalated", "economy", "main", "inherit"}
@@ -85,12 +86,12 @@ def validate(config: dict, catalogs: dict | None = None, *, host: str | None = N
     hosts = _mapping(dispatch.get("hosts"), "dispatch.hosts")
     if not hosts:
         raise ConfigError("dispatch.hosts 至少配置一个宿主")
-    unknown = sorted(set(hosts) - set(HOSTS))
+    unknown = sorted(set(hosts) - set(EXECUTION_HOSTS))
     if unknown:
         raise ConfigError(f"dispatch.hosts 含未知宿主: {', '.join(unknown)}")
 
     if host is not None:
-        if host not in HOSTS:
+        if host not in EXECUTION_HOSTS:
             raise ConfigError(f"未知宿主: {host}")
         if host not in hosts:
             raise ConfigError(f"当前宿主 {host} 未配置；不得跨宿主套用模型")
@@ -98,6 +99,13 @@ def validate(config: dict, catalogs: dict | None = None, *, host: str | None = N
 
     validated = {"schema-version": 1, "executor": "subagent", "parallel-max": parallel, "hosts": {}}
     for host, raw_host in hosts.items():
+        if host == "orca":
+            import orca_routes
+            try:
+                validated["hosts"][host] = orca_routes.validate(raw_host)
+            except ValueError as exc:
+                raise ConfigError(str(exc)) from exc
+            continue
         path = f"dispatch.hosts.{host}"
         host_config = _mapping(raw_host, path)
         _keys(host_config, {"supervisor-review", "supervisor", "development", "native_session_command"}, path)
@@ -158,6 +166,9 @@ def resolve(dispatch: dict, host: str, role: str, tier: str = "default") -> dict
     if tier not in TIERS:
         raise ConfigError(f"未知开发档位: {tier}")
     host_config = dispatch["hosts"][host]
+    if host == "orca":
+        import orca_routes
+        return orca_routes.resolve(host_config, role, tier)
     config_role = "development" if role == "development" else "supervisor-review"
     if role == "supervisor" and "supervisor" in host_config:
         config_role = "supervisor"
@@ -210,6 +221,8 @@ def render(dispatch: dict, host: str, dsh_profile: str = "headless") -> dict[str
     if host not in dispatch["hosts"]:
         raise ConfigError(f"当前宿主 {host} 未配置；不得跨宿主套用模型")
     host_config = dispatch["hosts"][host]
+    if host == "orca":
+        raise ConfigError("Orca uses native worker-start, not static render")
     supervisor = host_config["supervisor-review"]
     routes = {
         "supervisor-review": supervisor,
@@ -332,7 +345,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("validate", "resolve", "render"))
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--host", choices=HOSTS)
+    parser.add_argument("--host", choices=EXECUTION_HOSTS)
     parser.add_argument("--role", choices=("supervisor", "review", "development"))
     parser.add_argument("--tier", choices=TIERS, default="default")
     parser.add_argument("--catalog", type=Path, help="可选：{host: {model: [effort...]}} 实时模型目录")

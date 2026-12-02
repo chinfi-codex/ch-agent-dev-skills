@@ -199,7 +199,8 @@
             "codex": {"$ref": "#/definitions/codex-host-routes"},
             "claude-code": {"$ref": "#/definitions/host-routes"},
             "zcode": {"$ref": "#/definitions/host-routes"},
-            "dsh": {"$ref": "#/definitions/host-routes"}
+            "dsh": {"$ref": "#/definitions/host-routes"},
+            "orca": {"type": "object"}
           }
         }
       }

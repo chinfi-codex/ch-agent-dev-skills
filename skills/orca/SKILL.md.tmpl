@@ -39,12 +39,16 @@ disable-model-invocation: true
 
 |角色|主选|有序 fallback|
 |---|---|---|
-|主监督、独立评审|Antigravity 内 Gemini 4 Neon，high|Antigravity 内 Opus 5.5，默认 effort|
-|开发|Codex 内 GPT 6.2 Sol，high|Grok 4.7，high → Antigravity 内 Sonnet 5.5，默认 effort → DeepSeek Flash，max|
+|主监督、独立评审|Antigravity 内 Gemini 4 Neon，high|Antigravity 内 Opus 5.5，high|
+|开发|Codex 内 GPT 6.2 Sol，high|Grok 4.7，high → Antigravity 内 Sonnet 5.5，high → DeepSeek Flash，max|
 
 名称是选择意图。启动前由真实 CLI 目录/help 和 Orca 能力解析准确 ID；不猜模型 ID、不编造 provider 参数、不静默降低 effort。DeepSeek 所用 CLI 必须支持本次模型/effort，未证明则报告 unavailable。记录实际生效路由，不能只凭请求参数声称成功。
 
 主监督和评审必须是不同会话，评审还须独立于所有实现者。当前主会话不是指定监督模型时，按 Orca 官方接续方式交接给指定模型，确认接收后停止旧协调者派发；无法接续则报告，不声称配置已切换当前模型。
+
+## 原生证据适配
+
+派发前读取 references/native-review.md，按主线新增的 Orca 路由与 scope/result 协议操作。共享脚本以 host=orca 校验原生 structured Dispatch，执行 CLI 单独记录；不要把 Antigravity 写成其他宿主。只有本地 structured worker 已适配，其他模式明确拒绝。
 
 ## 执行主线
 

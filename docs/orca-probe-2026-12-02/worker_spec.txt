@@ -1,0 +1,6 @@
+这是 Orca 原生接口探测子任务。
+要求：
+1. 不要读取、修改或创建任何项目文件，不要修改配置或执行 Git 命令。
+2. 除按注入的 Orca 原生派发协议执行 worker_done 上报命令外，不要调用其他任何工具。
+3. 将 worker_done（--outcome succeeded）的正文和你的最终回复均设为纯文本：PROBE_CHILD_OK
+Placement: this machine (local), the user named it.

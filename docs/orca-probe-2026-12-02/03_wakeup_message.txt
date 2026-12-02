@@ -1,0 +1,6 @@
+──── From: STRUCTWORKER_AD85FF1C-0E30-41BB-BE5B-4914EDF5F324 (structworker_ad85ff1c-0e30-41bb-be5b-4914edf5f324) (worker_done) ────
+Subject: Probe child ok
+PROBE_CHILD_OK
+[Payload: {"taskId":"task_e97ecdf5c313","dispatchId":"ctx_265b05c0602b","outcome":"succeeded"}]
+[To give this worker more work: orca orchestration send --to dispatch:ctx_265b05c0602b --subject "..." --body "..."]
+────────────────────────────────────────────────────────────

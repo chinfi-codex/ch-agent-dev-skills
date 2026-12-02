@@ -1,0 +1,80 @@
+{
+  "id": "f9aacb0f-1ff8-46e8-90b9-28a4d1157112",
+  "ok": true,
+  "result": {
+    "state": "ready",
+    "runId": "run_d407e8163e6f",
+    "taskId": "task_19b6beeaa484",
+    "dispatchId": "ctx_f8b6e74292e7",
+    "stage": "input_accepted",
+    "turnStart": "observed",
+    "setup": {
+      "requested": "not_applicable",
+      "effective": "not_applicable",
+      "source": "existing_worktree",
+      "hookFound": false,
+      "startupPolicy": "start-immediately",
+      "state": "not_applicable"
+    },
+    "launch": {
+      "requested": {
+        "agent": "antigravity",
+        "model": "gemini-4-neon-high",
+        "effort": "high"
+      },
+      "effective": {
+        "agent": "antigravity",
+        "model": "gemini-4-neon",
+        "effort": "high"
+      }
+    },
+    "mode": {
+      "mode": "structured",
+      "preferred": "structured",
+      "reason": "user_default",
+      "detail": "Started a structured chat session worker, the default for new agent tabs in your settings."
+    },
+    "timeoutMs": 60000,
+    "effects": [
+      {
+        "kind": "worktree",
+        "action": "reused",
+        "id": "a50af3fa-85c5-404b-a480-ef24724aed4c::/Users/chenhuizhang/Desktop/ch-agent-dev-skills"
+      },
+      {
+        "kind": "setup",
+        "action": "not_applicable",
+        "state": "not_applicable"
+      },
+      {
+        "kind": "terminal",
+        "role": "agent",
+        "action": "created",
+        "id": "structworker_aafd049f-81b8-4537-839f-379b7c35a573",
+        "sessionId": "d30badec-f9ae-45d5-9092-a0a1abb10e11",
+        "surface": "background"
+      },
+      {
+        "kind": "dispatch_input",
+        "role": "agent",
+        "id": "structworker_aafd049f-81b8-4537-839f-379b7c35a573",
+        "state": "accepted"
+      }
+    ],
+    "residualResources": [],
+    "next": "Orca wakes you when workers report; end your turn when you're done.",
+    "keepOpenByDefault": false,
+    "run": {
+      "id": "run_d407e8163e6f",
+      "objective": "Orca adapter synthetic protocol smoke probe 20261202",
+      "created": false
+    },
+    "mutation": {
+      "requestId": "5fdd8cab-354e-48e2-8777-ccfbbc1e8831",
+      "replayed": false
+    }
+  },
+  "_meta": {
+    "runtimeId": "f8bbc8d7-4ead-4c24-b914-b0a7dd1acbd6"
+  }
+}

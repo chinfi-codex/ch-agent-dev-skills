@@ -1,0 +1,190 @@
+{
+  "mode": "post-release",
+  "synthetic_protocol_test": true,
+  "config": {
+    "dispatch": {
+      "schema-version": 1,
+      "executor": "subagent",
+      "parallel-max": 1,
+      "hosts": {
+        "orca": {
+          "roles": {
+            "supervisor": {
+              "primary": {
+                "agent-cli": "antigravity",
+                "model": "gemini-4-neon-high",
+                "effort": "high",
+                "effective-model": "gemini-4-neon",
+                "effective-effort": "high"
+              },
+              "fallback": []
+            },
+            "supervisor-review": {
+              "primary": {
+                "agent-cli": "antigravity",
+                "model": "gemini-4-neon-high",
+                "effort": "high",
+                "effective-model": "gemini-4-neon",
+                "effective-effort": "high"
+              },
+              "fallback": []
+            },
+            "development": {
+              "primary": {
+                "agent-cli": "antigravity",
+                "model": "gemini-4-neon-high",
+                "effort": "high",
+                "effective-model": "gemini-4-neon",
+                "effective-effort": "high"
+              },
+              "fallback": []
+            },
+            "development-escalated": {
+              "primary": {
+                "agent-cli": "antigravity",
+                "model": "gemini-4-neon-high",
+                "effort": "high",
+                "effective-model": "gemini-4-neon",
+                "effective-effort": "high"
+              },
+              "fallback": []
+            }
+          }
+        }
+      }
+    },
+    "enforcement": {
+      "review-trust": "host-verified"
+    }
+  },
+  "reviewer": {
+    "host": "orca",
+    "role": "review",
+    "agent": "supervisor-review",
+    "session": "d30badec-f9ae-45d5-9092-a0a1abb10e11",
+    "dispatch_id": "ctx_f8b6e74292e7",
+    "model": "gemini-4-neon",
+    "effort": "high"
+  },
+  "implementer": {
+    "host": "orca",
+    "role": "development",
+    "agent": "development",
+    "session": "synthetic-implementer-session-probe-only"
+  },
+  "review": {
+    "head": "probe-head",
+    "tree": "probe-tree",
+    "feature": "probe-only",
+    "round": 1,
+    "main_head": "probe-base",
+    "report_sha256": "probe-report",
+    "context_digest": "probe-context"
+  },
+  "steps": [
+    {
+      "step": "orca_review.read",
+      "ok": true,
+      "result": {
+        "session": "d30badec-f9ae-45d5-9092-a0a1abb10e11",
+        "role": "supervisor-review",
+        "model": "gemini-4-neon",
+        "effort": "high",
+        "review": {
+          "round": 1,
+          "feature": "probe-only",
+          "head": "probe-head",
+          "tree": "probe-tree",
+          "report_sha256": "probe-report",
+          "context_digest": "probe-context"
+        },
+        "dispatch_id": "ctx_f8b6e74292e7",
+        "run_id": "run_d407e8163e6f",
+        "task_id": "task_19b6beeaa484",
+        "agent_cli": "antigravity",
+        "proof_source": "orca-local-structured-dispatch"
+      }
+    },
+    {
+      "step": "host_adapters.write_review_binding",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "written": true,
+        "requires_native_apply": false,
+        "host": "orca",
+        "session": "d30badec-f9ae-45d5-9092-a0a1abb10e11",
+        "review": {
+          "round": 1,
+          "feature": "probe-only",
+          "head": "probe-head",
+          "tree": "probe-tree",
+          "report_sha256": "probe-report",
+          "context_digest": "probe-context"
+        },
+        "native_session": {
+          "session": "d30badec-f9ae-45d5-9092-a0a1abb10e11",
+          "role": "supervisor-review",
+          "model": "gemini-4-neon",
+          "effort": "high",
+          "review": {
+            "round": 1,
+            "feature": "probe-only",
+            "head": "probe-head",
+            "tree": "probe-tree",
+            "report_sha256": "probe-report",
+            "context_digest": "probe-context"
+          },
+          "dispatch_id": "ctx_f8b6e74292e7",
+          "run_id": "run_d407e8163e6f",
+          "task_id": "task_19b6beeaa484",
+          "agent_cli": "antigravity",
+          "proof_source": "orca-local-structured-dispatch"
+        },
+        "channel": "orca-worker-result-readback"
+      }
+    },
+    {
+      "step": "host_adapters.verify_review_session",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "verified": true,
+        "verification": "host-verified",
+        "proof_source": "orca-local-structured-dispatch",
+        "cooperative": false,
+        "host": "orca",
+        "session": "d30badec-f9ae-45d5-9092-a0a1abb10e11",
+        "role": "supervisor-review",
+        "review": {
+          "round": 1,
+          "feature": "probe-only",
+          "head": "probe-head",
+          "tree": "probe-tree",
+          "report_sha256": "probe-report",
+          "context_digest": "probe-context"
+        },
+        "native_hash": "4c542cd7bbca23e6f4eea9257fa531f1bca776cd03a204d9d5513f5322a0d8d3",
+        "native_session": {
+          "session": "d30badec-f9ae-45d5-9092-a0a1abb10e11",
+          "role": "supervisor-review",
+          "model": "gemini-4-neon",
+          "effort": "high",
+          "review": {
+            "round": 1,
+            "feature": "probe-only",
+            "head": "probe-head",
+            "tree": "probe-tree",
+            "report_sha256": "probe-report",
+            "context_digest": "probe-context"
+          },
+          "dispatch_id": "ctx_f8b6e74292e7",
+          "run_id": "run_d407e8163e6f",
+          "task_id": "task_19b6beeaa484",
+          "agent_cli": "antigravity",
+          "proof_source": "orca-local-structured-dispatch"
+        }
+      }
+    }
+  ]
+}

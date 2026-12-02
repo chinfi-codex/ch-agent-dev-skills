@@ -1,0 +1,164 @@
+{
+  "dispatch_show": {
+    "id": "e70c06b7-c858-4e82-ab01-b11a0ad7beff",
+    "ok": true,
+    "result": {
+      "dispatch": {
+        "id": "ctx_265b05c0602b",
+        "run_id": "run_e1f3d9ee1a2d",
+        "task_id": "task_e97ecdf5c313",
+        "contract_version": 1,
+        "launch_token_hash": null,
+        "assignee_handle": "structworker_ad85ff1c-0e30-41bb-be5b-4914edf5f324",
+        "assignee_pane_key": "structured-agent-session-cfc6737e-091b-48f0-8f5e-73b7d1b366db:e8f03d59-4f82-4246-8b7c-e0d5db07d8cc",
+        "assignee_orca_session_id": "cfc6737e-091b-48f0-8f5e-73b7d1b366db",
+        "capability_hash": null,
+        "process_incarnation": "structured:cfc6737e-091b-48f0-8f5e-73b7d1b366db",
+        "capability_revoked_at": "2026-12-02T01:19:34.458Z",
+        "retry_of_dispatch_id": null,
+        "creator_dispatch_id": null,
+        "creator_handle": null,
+        "creator_pane_key": null,
+        "creator_orca_session_id": "49029d98-42ba-4f1f-8603-6a628115a783",
+        "creator_turn_source": null,
+        "origin_ref": null,
+        "host_scope": "{\"kind\":\"local\",\"hostId\":\"local\"}",
+        "status": "completed",
+        "failure_count": 0,
+        "last_failure": null,
+        "termination_reason": null,
+        "depth": 1,
+        "consumer_generation": 1,
+        "dispatched_at": "2026-12-02 01:19:25",
+        "completed_at": "2026-12-02T01:19:34.458Z",
+        "created_at": "2026-12-02 01:19:25",
+        "last_heartbeat_at": null,
+        "follow_up_of_dispatch_id": null,
+        "follow_up_mail_at": null,
+        "for_message_id": null,
+        "chat_lineage": null,
+        "progress_note": null,
+        "progress_updated_at": null
+      }
+    }
+  },
+  "task_list": {
+    "id": "572a820a-d6e0-4fce-8714-7c9f226026fc",
+    "ok": true,
+    "result": {
+      "runId": "run_e1f3d9ee1a2d",
+      "legacyReadOnly": false,
+      "tasks": [
+        {
+          "id": "task_e97ecdf5c313",
+          "run_id": "run_e1f3d9ee1a2d",
+          "parent_id": null,
+          "created_by_terminal_handle": null,
+          "created_by_pane_key": null,
+          "created_by_process_incarnation": null,
+          "created_by_run_generation": 1,
+          "task_title": "probe-child-ok",
+          "display_name": "probe-child-ok",
+          "spec": "这是 Orca 原生接口探测子任务。\n要求：\n1. 不要读取、修改或创建任何项目文件，不要修改配置或执行 Git 命令。\n2. 除按注入的 Orca 原生派发协议执行 worker_done 上报命令外，不要调用其他任何工具。\n3. 将 worker_done（--outcome succeeded）的正文和你的最终回复均设为纯文本：PROBE_CHILD_OK\nPlacement: this machine (local), the user named it.\n",
+          "status": "completed",
+          "deps": "[]",
+          "result": "{\"provenance\":\"worker_report\",\"outcome\":\"succeeded\",\"messageId\":\"msg_25b4ae9c1699\",\"reportedBy\":\"structworker_ad85ff1c-0e30-41bb-be5b-4914edf5f324\",\"subject\":\"Probe child ok\",\"body\":\"PROBE_CHILD_OK\",\"completedBy\":\"structworker_ad85ff1c-0e30-41bb-be5b-4914edf5f324\",\"filesModified\":[],\"reportPath\":null,\"completedAt\":\"2026-12-02T01:19:34.457Z\"}",
+          "created_at": "2026-12-02 01:19:25",
+          "completed_at": "2026-12-02T01:19:34.459Z"
+        }
+      ],
+      "count": 1
+    }
+  },
+  "run_show": {
+    "id": "690b9d77-c546-4748-9068-b7cd09010108",
+    "ok": true,
+    "result": {
+      "run": {
+        "id": "run_e1f3d9ee1a2d",
+        "objective": "orca-native-probe-20261202",
+        "coordinator_handle": null,
+        "consumer_generation": 1,
+        "legacy": 0,
+        "created_at": "2026-12-02T01:19:07Z",
+        "updated_at": "2026-12-02T01:19:07Z"
+      },
+      "removedWork": {
+        "coverage": "complete",
+        "recordedSince": "2026-11-27T01:56:20Z",
+        "tasks": 0,
+        "dispatches": 0,
+        "workers": 0,
+        "terminals": 0,
+        "activeWorkersAtRemoval": 0,
+        "lastRemovedAt": null
+      }
+    }
+  },
+  "inbox": {
+    "id": "1c04c423-6316-43ba-a628-7ea3aaf901bc",
+    "ok": true,
+    "result": {
+      "messages": [
+        {
+          "id": "msg_25b4ae9c1699",
+          "run_id": "run_e1f3d9ee1a2d",
+          "delivery_contract": "current_delivery",
+          "from_handle": "structworker_ad85ff1c-0e30-41bb-be5b-4914edf5f324",
+          "to_handle": "run:run_e1f3d9ee1a2d",
+          "subject": "Probe child ok",
+          "body": "PROBE_CHILD_OK",
+          "type": "worker_done",
+          "priority": "normal",
+          "thread_id": null,
+          "payload": "{\"taskId\":\"task_e97ecdf5c313\",\"dispatchId\":\"ctx_265b05c0602b\",\"outcome\":\"succeeded\"}",
+          "read": 1,
+          "sequence": 99,
+          "created_at": "2026-12-02T01:19:34Z",
+          "delivered_at": "2026-12-02T01:19:34Z",
+          "sender_pane_key": "structured-agent-session-cfc6737e-091b-48f0-8f5e-73b7d1b366db:e8f03d59-4f82-4246-8b7c-e0d5db07d8cc",
+          "pointer_enter_pending": 0,
+          "pointer_pty_id": null,
+          "pointer_process_incarnation": null
+        }
+      ],
+      "count": 1
+    }
+  },
+  "agent_show_pre_release": {
+    "id": "78b4bb28-4cf2-4896-a851-b4d4f0e47bbe",
+    "ok": true,
+    "result": {
+      "orcaSessionId": "cfc6737e-091b-48f0-8f5e-73b7d1b366db",
+      "kind": "chat",
+      "places": [
+        {
+          "orcaSessionId": "cfc6737e-091b-48f0-8f5e-73b7d1b366db",
+          "kind": "chat",
+          "agent": "antigravity",
+          "state": "done",
+          "worktreeId": "a50af3fa-85c5-404b-a480-ef24724aed4c::/Users/<REDACTED_USER>/Desktop/ch-agent-dev-skills",
+          "workspace": "main",
+          "repo": "ch-agent-dev-skills",
+          "hostId": "local",
+          "paneKey": "structured-agent-session-cfc6737e-091b-48f0-8f5e-73b7d1b366db:4854b59b-e412-4563-a7dc-fdce6a87c39f",
+          "title": "probe-child-ok",
+          "lastAssistantMessage": "PROBE_CHILD_OK",
+          "updatedAt": 1796174377274
+        }
+      ]
+    }
+  },
+  "worker_read_summary": {
+    "id": "5bd5b8f8-aef0-4c1f-8e1f-767365cad73d",
+    "ok": true,
+    "source": "transcript",
+    "sourceIdentity": "qconzi2ObvOtDNZHenS2QbAK1tt5W9ZO",
+    "provider": "antigravity",
+    "returnedMessageCount": 3,
+    "toolCallsObserved": [
+      "orca orchestration send --from orca_session_id:cfc6737e-091b-48f0-8f5e-73b7d1b366db --type worker_done --subject \"Probe child ok\" --body \"PROBE_CHILD_OK\" --task-id task_e97ecdf5c313 --dispatch-id ctx_265b05c0602b --outcome succeeded"
+    ],
+    "assistantFinalText": "PROBE_CHILD_OK"
+  }
+}

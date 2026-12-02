@@ -549,6 +549,11 @@ def _identity(args, runner):
         "effort": getattr(args, "effort", None) or source.get("effort") or os.environ.get("AGENT_EFFORT") or "unspecified",
         "role": role,
     }
+    if result["host"] == "orca" and (runner == "implementer" or source.get("dispatch_id")):
+        dispatch_id = source.get("dispatch_id")
+        if not isinstance(dispatch_id, str) or not dispatch_id.startswith("ctx_"):
+            raise VerificationError("Orca runner identity requires dispatch_id")
+        result["dispatch_id"] = dispatch_id
     tier = getattr(args, "tier", None) or source.get("tier")
     if runner == "implementer":
         result["tier"] = tier or "default"

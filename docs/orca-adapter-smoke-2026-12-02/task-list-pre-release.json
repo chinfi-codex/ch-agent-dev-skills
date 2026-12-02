@@ -1,0 +1,31 @@
+{
+  "id": "6a0f7f72-93fd-412e-b20c-308b9297b57d",
+  "ok": true,
+  "result": {
+    "runId": "run_d407e8163e6f",
+    "legacyReadOnly": false,
+    "tasks": [
+      {
+        "id": "task_19b6beeaa484",
+        "run_id": "run_d407e8163e6f",
+        "parent_id": null,
+        "created_by_terminal_handle": null,
+        "created_by_pane_key": null,
+        "created_by_process_incarnation": null,
+        "created_by_run_generation": 1,
+        "task_title": "Orca adapter synthetic protocol smoke probe",
+        "display_name": "Orca adapter synthetic protocol smoke probe",
+        "spec": "Synthetic Orca review adapter protocol smoke probe ONLY. Do NOT perform a real code review. Do NOT modify any repository files, configuration, or Git state. Do NOT access secrets.\n\nRequired scope marker (exact single line):\nAGENT_DEV_REVIEW_SCOPE:{\"role\":\"review\",\"head\":\"probe-head\",\"tree\":\"probe-tree\",\"feature\":\"probe-only\",\"round\":1,\"main_head\":\"probe-base\",\"worktree\":\"/Users/chenhuizhang/Desktop/ch-agent-dev-skills\"}\n\nInstructions:\n1. Do not read or edit any files and do not perform any real review.\n2. Immediately finish and report via the native Orca worker_done protocol (using the Task and Dispatch IDs from your preamble) with outcome succeeded.\n3. The worker_done body MUST be ONLY the following exact single line with no extra text, no quotes, and no code fences:\nAGENT_DEV_REVIEW_RESULT:{\"head\":\"probe-head\",\"tree\":\"probe-tree\",\"feature\":\"probe-only\",\"round\":1,\"main_head\":\"probe-base\",\"report_sha256\":\"probe-report\",\"context_digest\":\"probe-context\"}\n4. End your turn immediately after sending worker_done.\nPlacement: this machine (local), the user named it.\n",
+        "status": "completed",
+        "deps": "[]",
+        "result": "{\"provenance\":\"worker_report\",\"outcome\":\"succeeded\",\"messageId\":\"msg_2b79f2cd67dd\",\"reportedBy\":\"structworker_aafd049f-81b8-4537-839f-379b7c35a573\",\"subject\":\"Probe complete\",\"body\":\"AGENT_DEV_REVIEW_RESULT:{\\\"head\\\":\\\"probe-head\\\",\\\"tree\\\":\\\"probe-tree\\\",\\\"feature\\\":\\\"probe-only\\\",\\\"round\\\":1,\\\"main_head\\\":\\\"probe-base\\\",\\\"report_sha256\\\":\\\"probe-report\\\",\\\"context_digest\\\":\\\"probe-context\\\"}\",\"completedBy\":\"structworker_aafd049f-81b8-4537-839f-379b7c35a573\",\"filesModified\":[],\"reportPath\":null,\"completedAt\":\"2026-12-02T01:37:59.110Z\"}",
+        "created_at": "2026-12-02 01:37:38",
+        "completed_at": "2026-12-02T01:37:59.111Z"
+      }
+    ],
+    "count": 1
+  },
+  "_meta": {
+    "runtimeId": "f8bbc8d7-4ead-4c24-b914-b0a7dd1acbd6"
+  }
+}

@@ -97,6 +97,7 @@
         "host": {"type": "string", "minLength": 1},
         "agent": {"type": "string", "minLength": 1},
         "session": {"type": "string", "minLength": 1},
+        "dispatch_id": {"type": "string", "minLength": 1},
         "model": {"type": "string", "minLength": 1},
         "effort": {"type": "string", "minLength": 1},
         "role": {"enum": ["development", "supervisor", "review"]},

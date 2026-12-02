@@ -1,0 +1,22 @@
+{
+  "id": "52760301-6a39-47fa-8675-728e9dffb74d",
+  "ok": true,
+  "result": {
+    "run": {
+      "id": "run_e1f3d9ee1a2d",
+      "objective": "orca-native-probe-20261202",
+      "coordinator_handle": null,
+      "consumer_generation": 1,
+      "legacy": 0,
+      "created_at": "2026-12-02T01:19:07Z",
+      "updated_at": "2026-12-02T01:19:07Z"
+    },
+    "mutation": {
+      "requestId": "b5055429-08b6-40e1-992f-a7f1f0782192",
+      "replayed": false
+    }
+  },
+  "_meta": {
+    "runtimeId": "f8bbc8d7-4ead-4c24-b914-b0a7dd1acbd6"
+  }
+}

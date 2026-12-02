@@ -1,0 +1,29 @@
+{
+  "worker_list_post_release": {
+    "id": "f4eb24e4-1f62-42ca-b2c8-0b41cd910ec9",
+    "ok": true,
+    "counts": {
+      "released": 1
+    },
+    "worker": {
+      "dispatchId": "ctx_265b05c0602b",
+      "workerState": "succeeded",
+      "dispatchStatus": "completed",
+      "terminalState": "released",
+      "projectionProvider": null,
+      "liveness": {
+        "verdict": "exited",
+        "source": "resource_release"
+      }
+    }
+  },
+  "agent_show_post_release": {
+    "id": "49adbf52-785f-4e2e-a996-135e75f904c9",
+    "ok": true,
+    "result": {
+      "orcaSessionId": "cfc6737e-091b-48f0-8f5e-73b7d1b366db",
+      "kind": "chat",
+      "places": []
+    }
+  }
+}

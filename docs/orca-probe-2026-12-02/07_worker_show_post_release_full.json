@@ -1,0 +1,198 @@
+{
+  "id": "7526b603-1ebf-416e-89db-e8d72cfc12f2",
+  "ok": true,
+  "result": {
+    "dispatch": {
+      "id": "ctx_265b05c0602b",
+      "runId": "run_e1f3d9ee1a2d",
+      "taskId": "task_e97ecdf5c313",
+      "task_id": "task_e97ecdf5c313",
+      "contractVersion": 1,
+      "assigneeHandle": "structworker_ad85ff1c-0e30-41bb-be5b-4914edf5f324",
+      "assigneePaneKey": "structured-agent-session-cfc6737e-091b-48f0-8f5e-73b7d1b366db:e8f03d59-4f82-4246-8b7c-e0d5db07d8cc",
+      "processIncarnation": "structured:cfc6737e-091b-48f0-8f5e-73b7d1b366db",
+      "capabilityRevokedAt": "2026-12-02T01:19:34.458Z",
+      "retryOfDispatchId": null,
+      "creatorDispatchId": null,
+      "followUpOf": null,
+      "hostScope": {
+        "kind": "local",
+        "hostId": "local"
+      },
+      "status": "completed",
+      "failureCount": 0,
+      "lastFailure": null,
+      "terminationReason": null,
+      "depth": 1,
+      "dispatchedAt": "2026-12-02 01:19:25",
+      "completedAt": "2026-12-02T01:19:34.458Z",
+      "createdAt": "2026-12-02 01:19:25",
+      "lastHeartbeatAt": null,
+      "progressNote": null,
+      "progressUpdatedAt": null
+    },
+    "worker": {
+      "dispatchId": "ctx_265b05c0602b",
+      "runtimeEpoch": "f8bbc8d7-4ead-4c24-b914-b0a7dd1acbd6",
+      "state": "succeeded",
+      "stage": "settled",
+      "worktreeId": "a50af3fa-85c5-404b-a480-ef24724aed4c::/Users/<REDACTED_USER>/Desktop/ch-agent-dev-skills",
+      "agentTerminalHandle": "structworker_ad85ff1c-0e30-41bb-be5b-4914edf5f324",
+      "setupState": "not_applicable",
+      "effects": [
+        {
+          "kind": "worktree",
+          "action": "reused",
+          "id": "a50af3fa-85c5-404b-a480-ef24724aed4c::/Users/<REDACTED_USER>/Desktop/ch-agent-dev-skills"
+        },
+        {
+          "kind": "setup",
+          "action": "not_applicable",
+          "state": "not_applicable"
+        },
+        {
+          "kind": "terminal",
+          "role": "agent",
+          "action": "created",
+          "id": "structworker_ad85ff1c-0e30-41bb-be5b-4914edf5f324",
+          "sessionId": "cfc6737e-091b-48f0-8f5e-73b7d1b366db",
+          "surface": "background"
+        },
+        {
+          "kind": "dispatch_input",
+          "role": "agent",
+          "id": "structworker_ad85ff1c-0e30-41bb-be5b-4914edf5f324",
+          "state": "accepted"
+        }
+      ],
+      "residualResources": [
+        {
+          "kind": "terminal",
+          "role": "agent",
+          "action": "created",
+          "id": "structworker_ad85ff1c-0e30-41bb-be5b-4914edf5f324",
+          "sessionId": "cfc6737e-091b-48f0-8f5e-73b7d1b366db",
+          "surface": "background"
+        }
+      ],
+      "startOptions": {
+        "worktree": "current",
+        "mode": {
+          "mode": "structured",
+          "preferred": "structured",
+          "reason": "user_default",
+          "detail": "Started a structured chat session worker, the default for new agent tabs in your settings."
+        },
+        "resolvedWorktreeId": "a50af3fa-85c5-404b-a480-ef24724aed4c::/Users/<REDACTED_USER>/Desktop/ch-agent-dev-skills",
+        "name": null,
+        "repo": null,
+        "baseBranch": null,
+        "terminal": null,
+        "agent": "antigravity",
+        "launch": {
+          "requested": {
+            "agent": "antigravity",
+            "model": "claude-opus-5-5-high",
+            "effort": "high"
+          },
+          "effective": {
+            "agent": "antigravity",
+            "model": "claude-opus-5-5",
+            "effort": "high"
+          }
+        },
+        "timeoutMs": 60000,
+        "setup": "not_applicable",
+        "setupSource": "existing_worktree"
+      },
+      "lastError": null,
+      "createdAt": "2026-12-02 01:19:25",
+      "updatedAt": "2026-12-02T01:19:34.460Z"
+    },
+    "projection": {
+      "id": "ctx_265b05c0602b",
+      "dispatchId": "ctx_265b05c0602b",
+      "taskId": "task_e97ecdf5c313",
+      "runId": "run_e1f3d9ee1a2d",
+      "role": "worker",
+      "parent": null,
+      "provider": null,
+      "host": {
+        "kind": "local",
+        "id": "local"
+      },
+      "workspace": {
+        "id": "a50af3fa-85c5-404b-a480-ef24724aed4c::/Users/<REDACTED_USER>/Desktop/ch-agent-dev-skills",
+        "kind": "folder_or_worktree"
+      },
+      "stage": {
+        "worker": "succeeded",
+        "dispatch": "completed",
+        "detail": "settled",
+        "activity": "unknown"
+      },
+      "outcome": "succeeded",
+      "liveness": {
+        "verdict": "exited",
+        "source": "resource_release"
+      },
+      "evidence": {
+        "durable": true,
+        "liveStatus": "unavailable",
+        "lastObservedAt": null
+      },
+      "resource": {
+        "state": "released",
+        "id": "wtr_e586f12f4d65",
+        "ownerDispatchId": "ctx_265b05c0602b",
+        "releaseState": "released",
+        "terminalState": "released"
+      },
+      "nextAction": {
+        "kind": "none",
+        "argv": []
+      },
+      "attention": {
+        "categories": [
+          "root_completion"
+        ],
+        "requiresAction": false
+      }
+    },
+    "handedOnTo": null,
+    "terminalResource": {
+      "id": "wtr_e586f12f4d65",
+      "ownershipState": "released",
+      "releaseState": "released",
+      "retainedReason": null,
+      "terminalHandle": "structworker_ad85ff1c-0e30-41bb-be5b-4914edf5f324",
+      "worktreeId": "a50af3fa-85c5-404b-a480-ef24724aed4c::/Users/<REDACTED_USER>/Desktop/ch-agent-dev-skills",
+      "endpointId": "f8bbc8d7-4ead-4c24-b914-b0a7dd1acbd6",
+      "endpointIncarnation": "structured:cfc6737e-091b-48f0-8f5e-73b7d1b366db",
+      "originDispatchId": "ctx_265b05c0602b",
+      "ownerDispatchId": "ctx_265b05c0602b",
+      "priorOwnerDispatchIds": [],
+      "releaseRequestedAt": "2026-12-02 01:20:24",
+      "releaseCompletedAt": "2026-12-02 01:20:25",
+      "releaseError": null,
+      "recoveryAttemptCount": 0,
+      "lastRecoveryAt": null,
+      "autoReleaseAt": null,
+      "archive": {
+        "source": "transcript",
+        "status": "captured"
+      }
+    },
+    "terminal": null,
+    "observation": {
+      "status": "exited",
+      "exactWorker": true,
+      "addressable": false
+    },
+    "autoReleaseAt": null,
+    "coordinatedFrom": null
+  },
+  "_meta": {
+    "runtimeId": "f8bbc8d7-4ead-4c24-b914-b0a7dd1acbd6"
+  }
+}

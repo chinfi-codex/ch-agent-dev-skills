@@ -1,0 +1,20 @@
+{
+  "id": "89df55f9-bf4e-46e6-b26a-a8bb2f75217a",
+  "ok": true,
+  "result": {
+    "dispatchId": "ctx_f8b6e74292e7",
+    "state": "released",
+    "processAction": "closed_agent_terminal",
+    "archive": {
+      "source": "transcript",
+      "status": "captured"
+    },
+    "mutation": {
+      "requestId": "733e5f3e-373c-424e-a5d0-b3e02983d6ad",
+      "replayed": false
+    }
+  },
+  "_meta": {
+    "runtimeId": "f8bbc8d7-4ead-4c24-b914-b0a7dd1acbd6"
+  }
+}
