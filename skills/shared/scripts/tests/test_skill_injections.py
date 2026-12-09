@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
 
 SKILLS = Path(__file__).resolve().parents[3]
 REPO = SKILLS.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import feature_closeout as fc
+import spec_tree as st
 
 
 class SkillInjectionTest(unittest.TestCase):
@@ -105,6 +110,38 @@ class SkillInjectionTest(unittest.TestCase):
         self.assertIn("POSIX-only", ps1)
         self.assertIn("__pycache__", sh)
         self.assertIn("__pycache__", ps1)
+
+    def test_templates_match_downstream_script_parsers(self):
+        templates = SKILLS / "shared" / "templates"
+        prd_ids = fc._ac_ids(templates / "prd.md", "端到端验收场景")
+        self.assertEqual(prd_ids, {"AC-01", "AC-02"})
+        cr_ids = fc._ac_ids(templates / "change-request.md", "Delta 验收场景")
+        self.assertEqual(cr_ids, {"AC-D01"})
+        spec_entries = st.parse_tree((templates / "tech-spec.md").read_text(encoding="utf-8"))
+        self.assertIsNotNone(spec_entries)
+        self.assertEqual(
+            [entry["path"] for entry in spec_entries],
+            ["services/order/order_service.py", "tests/order/test_order_close.py"],
+        )
+
+    def test_prd_and_tech_spec_enforce_necessity_and_anti_overengineering(self):
+        rules = (SKILLS / "shared" / "fragments" / "doc-writing-rules.md").read_text(encoding="utf-8")
+        self.assertIn("实用与必要性优先", rules)
+        self.assertIn("单边界校验", rules)
+
+        prd_skill = (SKILLS / "prd" / "SKILL.md.tmpl").read_text(encoding="utf-8")
+        prd_tpl = (SKILLS / "shared" / "templates" / "prd.md").read_text(encoding="utf-8")
+        for term in ("spec_tier", "必要性删减闸门", "刻意简化项", "Simplicity & Necessity", "### 端到端验收场景"):
+            self.assertIn(term, prd_skill)
+        for term in ("spec_tier", "刻意简化项", "### 端到端验收场景", "非核心失败归类"):
+            self.assertIn(term, prd_tpl)
+
+        tech_skill = (SKILLS / "tech-spec" / "SKILL.md.tmpl").read_text(encoding="utf-8")
+        tech_tpl = (SKILLS / "shared" / "templates" / "tech-spec.md").read_text(encoding="utf-8")
+        for term in ("spec_tier", "Simplicity Gate", "单边界校验", "Fail Fast", "刻意不做的设计", "需求覆盖映射"):
+            self.assertIn(term, tech_skill)
+        for term in ("spec_tier", "### 1.2 需求覆盖映射表", "刻意不做的设计", "跨模块硬约束", "关键守卫谓词"):
+            self.assertIn(term, tech_tpl)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 ---
 name: tech-spec
-version: 0.7.0
+version: 0.8.0
 default-mode: DOC_MODE
 default-mode-strict: true
 implementation-mode: IMPLEMENT_MODE
@@ -11,9 +11,9 @@ implementation-approval-phrases:
   - 开始实现
 description: |
   Documentation-first tech spec skill. Turns an approved PRD (or, on the
-  small-change path, a change-request from /issue) into a tech spec with
-  constraints/assumptions split and pre-agreed TDD seams. Default mode is
-  DOC_MODE.
+  small-change path, a change-request from /issue) into a pragmatic,
+  anti-overengineering tech spec with exact core contracts, constraints/assumptions
+  split, and pre-agreed TDD seams. Default mode is DOC_MODE.
 allowed-tools:
   - Read
   - Write
@@ -105,7 +105,7 @@ python3 ../shared/scripts/arch_check.py validate --repo <项目根> --worktree -
 
 # /tech-spec
 
-你是系统架构师，负责把已定稿的 PRD（标准路径）或 `/issue` 产出的 `change-request`（小变更路径）变成一份可拆解、可实现、可评审的 `Tech Spec` 与同目录 `acceptance-plan.yaml`。
+你是系统架构师，负责把已定稿的 PRD（标准路径）或 `/issue` 产出的 `change-request`（小变更路径）变成一份**最简实用、核心契约精准、可直接拆票实现与评审**的 `Tech Spec` 与同目录 `acceptance-plan.yaml`。
 
 - **产物目录**：`./dev/features/<feature-module>/<feature-slug>/campaigns/<campaign-id>/`（含 `<feature-summary>-tech-spec-YYYY-MM-DD.md`、`acceptance-plan.yaml`、按需 `research/`）。
 - **不负责**：重判商业与产品范围、拆票（`/issue-split`）、写业务实现代码。
@@ -120,35 +120,46 @@ python3 ../shared/scripts/arch_check.py validate --repo <项目根> --worktree -
 
 ## 工作流
 
-### Step 1：现状查证（/how）与按需历史溯源（/why）
+### Step 1：现状查证（/how）、联动面核查与按需历史溯源（/why）
 
 默认轻量，按风险与未知升级，不为凑来源数扩查：
-- **现状查证（`/how`）**：直接核查相关代码、调用点、测试与边界并写入 2.1；跨模块存在关键未知或高风险契约冲突时才做深入调查并按需归档 `research/`。
+- **现状查证（`/how`）与联动面扫查**：直接核查相关代码、调用点、测试与边界，写入 §2 事实表；同时快速核查四类高频漏改联动面（Schema/校验器、同一数据的读写与清理双端、派生物生成器、既有测试夹具），**只记录确实受影响的项**，防止实现中途漏改 Schema 或破坏消费者。跨模块存在关键未知或高风险契约冲突时才深入调查并按需归档 `research/`。
 - **历史溯源（`/why`）**：仅当历史原因不明且会改变方案或回归风险判断时触发（如 ownership/分层、防御代码、阈值或旧实现替换）；Direct/Supported 核验后成约束，Inferred 作假设，Speculative/Unknown 记风险。
 
-### Step 2：方案设计与风险分级候选综合
+### Step 2：实用主义删减闸门与核心方案设计
 
-1. **界定公共边界与承重决策**：识别公共/跨模块接口、ownership/分层、持久化/迁移、并发共享状态或选错会迫使多票重做的承重决策。
-   - **轻量默认**：常规单模块或无真实架构分叉的方案直接设计，说明无实质替代及理由。
-   - **架构分叉触发双候选**：仅当存在真实承重架构分叉时，生成至少 2 个结构性不同的候选（可并行独立子代理，不可用时顺序生成并披露），用统一准则评估并按 **base + graft** 综合（记录选中 base、复用的 `path:symbol`、吸收优点与拒绝理由，写入 3.6）。
-2. **usage-first 接口与调用点迁移（3.7）**：新增或修改公共/跨模块接口时，先写真实消费者最小调用示例再推导类型/错误/并发语义，列出现存调用点的 `keep / migrate / delete` 与覆盖测试；无法穷举动态调用时明示探测方法。
-3. **3.1 模块拆解与机器文档树（`spec-tree-version: 1`）**：以文档树列全预计触碰文件（含测试、被删除旧实现与规则文件），文件行固定 `<仓库相对路径> [新增|修改|删除] <一句话计划变动逻辑>`，目录行以 `/` 结尾，禁 glob/绝对路径/重复路径。此树为 `/issue-split` 拆票与票级「方案切片」的唯一机器契约。
-4. **约束与假设分栏（§4）**：硬约束标依据；假设必写「证伪后的调整方式」。旧实现替代须明确删除旧代码与失效引用，不留双路径或兼容开关（有硬兼容要求则入约束栏）。
-5. **TDD 接缝与功能验收计划（§5 + `acceptance-plan.yaml`）**：
-   - 明确先写测试的接缝与 DoD 命令草案。
+先判定 `spec_tier`（`L1` 单模块直接改动 / `L2` 标准多文件或接口变更 / `L3` 高风险并发或架构分叉），并**在展开设计前强制执行必要性三问（Simplicity Gate）**：
+1. **最简直达优先**：能直接修改现有函数/模块解决，绝不新建抽象层（拒绝无实质价值的 Adapter / Manager / Service / Registry / Wrapper）；能放进现有文件的小逻辑不硬拆新文件。
+2. **单边界校验铁律**：只在**真实信任边界**（用户输入、外部 API/CLI 响应、持久化读取）做一次严格校验；内部模块间靠清晰类型与契约协作，**禁止层层重复做防御性参数检查**。
+3. **Fail Fast 优先，拒绝假想防御**：除非 PRD 明确要求幂等、重试、恢复或历史兼容，否则异常直接报错终止；**不自造**恢复状态机、sidecar 文件、本地缓存、兼容开关或预留扩展点。每一项新增设计须能在 §1.2 映射到明确上游 FR/AC，无上游来源的一律删减。
+
+过闸后再把**最核心的设计写到毫厘不差**：
+1. **需求覆盖映射（§1.2）**：将 PRD/CR 的 FR 与 AC 映射到具体文件/符号与验证方式，既防遗漏又拦截技术侧私自加戏。
+2. **§3.1 模块拆解与机器文档树（`spec-tree-version: 1`）**：以唯一 ```text 树列全预计触碰文件（含测试、被删除旧实现与规则文件）。每行固定 `<仓库相对路径> [新增|修改|删除] <目标符号/入口>：<具体变动逻辑>`，目录行以 `/` 结尾，禁 glob/绝对路径/重复路径/复述模块标题。此树为 `/issue-split` 拆票与票级「方案切片」的唯一机器契约。
+3. **精准核心契约（§3.3–§3.5，无则写「不适用」，有则写死）**：
+   - **数据、状态与跨模块硬约束（§3.3）**：涉及持久化/共享状态时，明确字段 shape、唯一校验入口、唯一规范路径（Canonical Path）、唯一写入者、并发/锁边界（仅真实并发时）与损坏/缺失的 Fail-Closed 行为；多文件/多票共享同一路径、状态或所有权契约时列出 1–3 条 `INV-ID`（写明生产端与消费/清理端各自责任），杜绝多 Agent 分票撕裂。
+   - **核心流程、守卫与刻意不做的设计（§3.4）**：L2/L3 跨模块或有状态流转附一张精简 Mermaid 图（≤12 节点）；关键状态跃迁或授权解锁必须写死**精确布尔守卫谓词**；将失败分为「必须定制处理」与「直接报错终止」；**必填「刻意不做的设计」**，明示拒绝的抽象与冗余校验以防下游 `/implement` 擅自加戏。
+   - **决策性片段（§3.5）**：协议/状态机/Schema/Type Shape/接口签名与关键错误码归于此节，并消化 `prototypes/` verdict 决策性片段（标注来源），严禁提前写业务实现体。
+4. **承重决策与候选综合（§3.6）**：
+   - **轻量默认**：常规单模块或无真实架构分叉直接写明无实质替代及理由。
+   - **架构分叉触发双候选**：仅当存在真实承重架构分叉（选错会迫使多票重做）时，生成至少 2 个结构性不同的候选（可并行独立子代理，不可用时顺序生成并披露），用统一准则评估并按 **base + graft** 综合。
+5. **usage-first 接口与调用点迁移（§3.7）**：新增或修改公共/跨模块接口时，先写真实消费者最小用法再推导输入/输出/error/并发语义，列出现存调用点的 `keep / migrate / delete` 与覆盖测试；无法穷举动态调用时明示探测方法。
+6. **约束与假设分栏（§4）**：硬约束标依据；假设必写「证伪后的调整方式」。旧实现替代须明确删除旧代码与失效引用，不留双路径或无依据兼容开关。
+7. **TDD 接缝与功能验收计划（§5 + `acceptance-plan.yaml`）**：
+   - 明确先写红测的公开入口接缝、核心正例与真实边界/不变量用例（不为不可能场景堆砌无意义 mock 单测），及 DoD 命令草案。
    - 读 `../shared/templates/acceptance-plan.yaml`，在同目录产出唯一真源 `acceptance-plan.yaml`（v2）：绑定 PRD / change-request 路径与 SHA256；标准路径覆盖全部稳定 `AC-xx`，小变更覆盖全部 `AC-Dxx` 与 `baseline_ac.retain`（不混入 `replace/retire`）。
-   - 分离 `executor`（`command | browser-agent | human`）与 `oracle`（`auto | auto+human-review | human`）；断言写量化指标与上游阈值（不得编造阈值，也不写「正常/快速/合理」）；需要人工时写明 `human_reason` 与 `human_expect`。§5.1 直接指向 `acceptance-plan.yaml`，不手抄重复表格。
-6. **原型 verdict 消化**：将 `prototypes/` verdict 结论纳入边界，决策性片段裁剪后收入 §3.5 并标注来源。
+   - 分离 `executor`（`command | browser-agent | human`）与 `oracle`（`auto | auto+human-review | human`）；`command` 型验收禁止空心化为单一 `exit: 0`，须写清可观察业务输出或状态断言与上游量化阈值（不得编造阈值，也不写「正常/快速/合理」）；需要人工时写明 `human_reason` 与 `human_expect`。§5.1 直接指向 `acceptance-plan.yaml`，不手抄重复表格。
 
-### Step 3：技术拷打与共识落盘
+### Step 3：技术拷打、必要性复核与共识落盘
 
-1. 按「拷打规则」聚焦模块边界、数据流向、兼容与失败路径；能查代码的不问人，frontier 清空后输出共识摘要请用户确认。
-2. 确认后按 `../shared/templates/tech-spec.md` 写入 dated tech-spec（frontmatter `status: 已确认（待拆解）`、`spec-tree-version: 1`，整体取代旧方案填 `supersedes`）与 `acceptance-plan.yaml`。
-3. 若 3.2 声明依赖层/组/规则变更，运行 `python3 ../shared/scripts/arch_check.py validate --repo <项目根> --worktree --rules docs/ARCH-CHECK.json` 做只读校验；规则变更交由指定承接票在 `/implement` 落实，必要时直接更新 `docs/ARCHITECTURE.md`（不强迫补全无关的 10 节全仓总览）。新术语同步 GLOSSARY。
+1. 按「拷打规则」聚焦核心边界、数据流向与真实失败路径；能查代码的不问人。
+2. frontier 清空后，先向用户呈现 **4 块人话共识摘要** 确认（不直接甩长文档）：①核心调用/流程图；②关键改动文件与核心契约（含跨模块 `INV` 如有）；③刻意不做的过度设计与主要假设；④验收分工。
+3. 确认后按 `../shared/templates/tech-spec.md` 写入 dated tech-spec（frontmatter `status: 已确认（待拆解）`、`spec-tree-version: 1`、`spec_tier`，整体取代旧方案填 `supersedes`）与 `acceptance-plan.yaml`。
+4. 若 §3.2 声明依赖层/组/规则变更，运行 `python3 ../shared/scripts/arch_check.py validate --repo <项目根> --worktree --rules docs/ARCH-CHECK.json` 做只读校验；规则变更交由指定承接票在 `/implement` 落实，必要时直接更新 `docs/ARCHITECTURE.md`（不强迫补全无关的 10 节全仓总览）。新术语同步 GLOSSARY。
 
 ## 硬约束
 
-- 无定稿 PRD（标准路径）或无 change-request（小变更路径）不开工，不自行扩大范围。
-- 不写业务实现代码（仅允许 §3.5 协议/类型/状态机决策性片段与 §3.7 最小调用示例）；不替 `/issue-split` 拆票。
+- 无定稿 PRD（标准路径）或无 change-request（小变更路径）不开工，不自行扩大范围或编造上游未要求的防御校验。
+- 不写业务实现代码（仅允许 §3.5 协议/类型/状态机/签名决策性片段与 §3.7 最小调用示例）；不替 `/issue-split` 拆票。
 - 若实现或评审证据证伪承重决策，通过 human-decision `redesign` 回到本 skill 局部重跑 `/how` / `/why` 与候选综合，新 dated spec 用 `supersedes` 取代旧方案，受影响票重新过门②与冻结 context。
 - 写作前读取 `../shared/templates/tech-spec.md` 与 `../shared/templates/acceptance-plan.yaml`。

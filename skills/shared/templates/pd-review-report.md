@@ -36,9 +36,10 @@ upstream:
 
 ## 维度评分（0-10）
 
-| 维度 | 评分 | 主要问题 | 已补动作 |
+| 维度 | 评分 | 主要问题 | 已补 / 已删动作 |
 | --- | --- | --- | --- |
 | Goal Completeness | | | |
+| Simplicity & Necessity | | | |
 | Scope Completeness | | | |
 | Rule Completeness | | | |
 | State / Exception Completeness | | | |
