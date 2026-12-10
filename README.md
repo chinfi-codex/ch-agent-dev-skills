@@ -24,4 +24,4 @@ skills/ 下每个 skill 一个目录：SKILL.md.tmpl 是源码，SKILL.md 是生
 
 ### Orca 专用协调入口
 
-在 Orca 内显式使用 [orca skill](skills/orca/SKILL.md)，复用项目主线完成协调、派发、监督和收口。独立运行的其他 agent 禁用此 skill；不通过通用 sync 脚本分发。该入口不依赖已放弃的 Orca 自建运行层分支，且不绕过现有宿主身份和质量门禁。
+在 Orca 内显式使用 [orca skill](skills/orca/SKILL.md)，复用项目主线完成协调、派发、监督和收口。独立运行的其他 agent 禁用此 skill（`disable-model-invocation`，仅显式调用）；随 `sync.sh` 与其他 skill 一同分发到各宿主。该入口不依赖已放弃的 Orca 自建运行层分支，且不绕过现有宿主身份和质量门禁。
