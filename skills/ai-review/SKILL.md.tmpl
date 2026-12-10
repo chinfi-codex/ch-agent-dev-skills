@@ -71,7 +71,7 @@ allowed-tools:
 不重复票级门禁机械检查，聚焦跨票语义与正确性：
 - **反向需求覆盖（合并原 conformance）**：将 Step 1 枚举的每个 AC 与核心行为点逐条核对 candidate 代码、测试与 `verification-supervisor.json#DoD`，写入报告 `## 需求覆盖核对` 表（6 列：`# | 需求点 | 来源 | 票 | 判定 | 核对依据`），覆盖全部候选票，不得留空或无有效证据指针。`未实现` 或 `语义偏差` 记为 BLOCKER。
 - **跨票接口与架构边界**：`arch_check.py check` 无 error；跨模块调用、错误语义、ownership 与并发契约未被拆票破坏；规则放宽/删除有明确依据；`docs/ARCHITECTURE.md` 无明显失真。
-- **测试质量与替代清理**：既有测试修改对应真实 DoD/spec 行为变化、无弱化或删除测试；新增测试具见红证据；被替代的旧实现与失效引用已清理、无双路径；派生物生成器洁净。
+- **测试质量、防膨胀与替代清理**：对照 `review-handoff.json` 的 `test_delta` / `test_disposition` 逐条复核 `declared-retire` 与 `contract-evolve`，确认现役行为覆盖守恒、无断言弱化；新增/纯追加测试具见红证据；拦截票号/阶段命名常驻文件、独立退役墓碑脚本（应入 `ARCH-CHECK.json` `lifecycle: removed`）、未清零 `[临时]` 残留与文档全文扫词脆弱断言；被替代旧实现与失效引用已清理、无双路径；派生物生成器洁净。
 - 性能/视觉无功能错误时记 Medium 建议，不作 BLOCKER。
 
 ## Step 4：产出统一报告与 Receipt 输入
@@ -96,4 +96,4 @@ BLOCKER 不回退已 merged 票，主会话开修复票（frontmatter `review-fi
 
 - 只评不改：仅写评审报告与 receipt 输入，不改代码/票/证据/决策。
 - 评审会话必须独立于主会话与全部 implementer；候选、tree、plan、preview 或身份校验失败即停。
-- 需求未实现/语义偏差、跨票契约破坏、旧实现双路径残留、无依据改弱测试、arch-check error 均列 BLOCKER。
+- 需求未实现/语义偏差、跨票契约破坏、旧实现双路径残留、无依据改弱测试或退役删测致覆盖缺口、arch-check error 均列 BLOCKER。

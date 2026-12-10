@@ -395,6 +395,37 @@ quoted: 'it''s # fine'  # comment outside quotes
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('"schema-version": 2', result.stdout)
 
+    def test_test_governance_optional_defaults_and_validation(self):
+        legacy = ac.validate_config(fixture())
+        self.assertEqual(legacy["verify-policy"]["test-governance"]["mode"], "legacy")
+        self.assertEqual(legacy["verify-policy"]["test-governance"]["transient-dir"], "tests/transient")
+
+        semantic = fixture()
+        semantic["verify-policy"]["test-governance"] = {
+            "mode": "semantic-tiered",
+            "allow-append-without-review": True,
+            "allow-declared-retire": True,
+            "require-red-on-append": True,
+            "max-new-test-files-per-ticket": 1,
+            "transient-dir": "tests/transient",
+            "forbid-added-globs": ["tests/*.py"],
+            "forbid-added-name-patterns": [r"(^|[_-])issue[-_]?[0-9]+"],
+            "quarantine-file": "tests/test_quarantine.yaml",
+        }
+        validated = ac.validate_config(semantic)
+        self.assertEqual(validated["verify-policy"]["test-governance"]["mode"], "semantic-tiered")
+        self.assertEqual(validated["verify-policy"]["test-governance"]["quarantine-file"], "tests/test_quarantine.yaml")
+
+        bad_regex = copy.deepcopy(semantic)
+        bad_regex["verify-policy"]["test-governance"]["forbid-added-name-patterns"] = ["[unclosed"]
+        with self.assertRaisesRegex(ac.ConfigError, "invalid regex"):
+            ac.validate_config(bad_regex)
+
+        bad_path = copy.deepcopy(semantic)
+        bad_path["verify-policy"]["test-governance"]["transient-dir"] = "../escape"
+        with self.assertRaisesRegex(ac.ConfigError, "repository-relative"):
+            ac.validate_config(bad_path)
+
 
 if __name__ == "__main__":
     unittest.main()

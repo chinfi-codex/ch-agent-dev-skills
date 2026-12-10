@@ -51,7 +51,7 @@ allowed-tools:
 
 **不逐条做 14 轮阻塞提问**，按确定性分两批确认：
 1. **汇总确认卡（一次性确认全部已有明确推荐值的项）**：
-   - `tracker`（`gitlab` / `local`）、`main-branch`、`ocr.mode`（默认 `delegate`）、`quality-gate.fast`（从项目测试框架推导）、`verify-policy`（`ticket-max-files: 10` / `ticket-max-loc: 400` 建议阈值、`deny`、`test-change`、`generated-refresh`、`attribution: quarantine`）、`host-budget`（镜像已有值或 `ncpu-2` / `max-runs: 2`）、`dispatch.hosts`（各宿主 `supervisor-review` 与 `development.default / escalated` 具体 `model + effort`）、`enforcement.review-trust`（Orca 选 `host-verified`，常规独立对话选 `session-isolated`，手工另开对话选 `operator-attested`）、`max-fix-rounds` / `retention`。
+   - `tracker`（`gitlab` / `local`）、`main-branch`、`ocr.mode`（默认 `delegate`）、`quality-gate.fast`（从项目测试框架推导）、`verify-policy`（`ticket-max-files: 10` / `ticket-max-loc: 400` 建议阈值、`deny`、`test-change`、`test-governance` [默认 `semantic-tiered`、可选 `forbid-added-globs` 与 `quarantine-file`]、`generated-refresh`、`attribution: quarantine`）、`host-budget`（镜像已有值或 `ncpu-2` / `max-runs: 2`）、`dispatch.hosts`（各宿主 `supervisor-review` 与 `development.default / escalated` 具体 `model + effort`）、`enforcement.review-trust`（Orca 选 `host-verified`，常规独立对话选 `session-isolated`，手工另开对话选 `operator-attested`）、`max-fix-rounds` / `retention`。
    - 用户可直接回复「按推荐确认」或仅指出需修改的条目。
 2. **关键歧义项单点确认（仅针对无法安全自动推断的项）**：
    - **`repo-level`**（不由 skill 猜默认）：`A`（飞行软件/涉密，只读禁止 `/implement`）/ `B`（型号配套工具，严格范围与完整门禁）/ `C`（内部效率工具，允许 ≤2 个邻近非 deny 文件告警放行与轻量收口）。

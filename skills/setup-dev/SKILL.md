@@ -88,7 +88,7 @@ allowed-tools:
 核心执行纪律：
 - **票级内环固定 `DoD + fast`**：由 `verify_issue.py` 真实执行并落盘结构化证据；禁止票级跑 `scoped` / `full`。`full` 仅有远端 CI 入口，本机永不补跑 `full`。
 - **拆票与范围**：`ticket-max-files`（默认 10）/ `ticket-max-loc`（默认 400）为超限预警（`WARN`），避免为凑上限把机械改动强拆成多票。`verify-policy.deny` 绝对禁止（命中即 `FAIL`）；`repo-level: C` 允许 ≤2 个相邻非 deny 支撑文件记 `WARN` 供评审确认，`B` 级仓保持严格 scope。
-- **测试纪律**：新增测试须有 `verify_issue.py red` 真实断言见红记录（不强制单独造纯失败前置 commit）；禁止删除既有测试；既有测试修改在 feature 评审统一核对 `git diff -- tests/`。`generated-refresh` 按配置核验生成物。
+- **测试纪律（防膨胀语义分层）**：优先原地扩展既有领域测试（`append-only` 免映射，同走 `verify_issue.py red --selector` 见红）；退役/归并删除须在 `tech-spec §3.1` 声明 `[删除]`/`[临时]` 并由 feature 评审核验覆盖守恒；严禁未声明删除或弱化既有测试；过渡/并行切片放 `transient-dir` 标 `[临时]` 并在 `freeze` 前归零。`generated-refresh` 按配置核验生成物。
 - **单源合并与并行**：`ticket-context.json` 只冻结门②静态契约；提交并验证后直接 `delivery.py merge`，**无需无意义 `rebase`**。并行票改动文件不相交且 `merge-tree` 无冲突时直接三方合入集成分支，仅真实冲突/文件重叠才需 `delivery.rebase` 重验。
 - **候选级统一审验与分级**：独立评审（含反向需求覆盖核对）、去重 `run-candidate`（整候选 `fast` 只跑 1 遍）与业务 AC 在冻结候选执行一次；`repo-level: C` 单票小改免独立 `conformance-feature.md`。各 closeout 模式细则按当前配置仅按需读 `../shared/references/closeout-modes.md`。
 - **派发与信任**：`supervisor-review` 用于监督/独立评审，`development.default / escalated` 用于实现。先用 `dispatch_config.py validate/resolve` 校验当前宿主路由（Codex 可选配 `supervisor` 路由；Orca 按 `skills/orca/` 原生结构化派发）。独立评审强制写查分离（`reviewer.session != implementer.session`）。
@@ -116,7 +116,7 @@ allowed-tools:
 
 **不逐条做 14 轮阻塞提问**，按确定性分两批确认：
 1. **汇总确认卡（一次性确认全部已有明确推荐值的项）**：
-   - `tracker`（`gitlab` / `local`）、`main-branch`、`ocr.mode`（默认 `delegate`）、`quality-gate.fast`（从项目测试框架推导）、`verify-policy`（`ticket-max-files: 10` / `ticket-max-loc: 400` 建议阈值、`deny`、`test-change`、`generated-refresh`、`attribution: quarantine`）、`host-budget`（镜像已有值或 `ncpu-2` / `max-runs: 2`）、`dispatch.hosts`（各宿主 `supervisor-review` 与 `development.default / escalated` 具体 `model + effort`）、`enforcement.review-trust`（Orca 选 `host-verified`，常规独立对话选 `session-isolated`，手工另开对话选 `operator-attested`）、`max-fix-rounds` / `retention`。
+   - `tracker`（`gitlab` / `local`）、`main-branch`、`ocr.mode`（默认 `delegate`）、`quality-gate.fast`（从项目测试框架推导）、`verify-policy`（`ticket-max-files: 10` / `ticket-max-loc: 400` 建议阈值、`deny`、`test-change`、`test-governance` [默认 `semantic-tiered`、可选 `forbid-added-globs` 与 `quarantine-file`]、`generated-refresh`、`attribution: quarantine`）、`host-budget`（镜像已有值或 `ncpu-2` / `max-runs: 2`）、`dispatch.hosts`（各宿主 `supervisor-review` 与 `development.default / escalated` 具体 `model + effort`）、`enforcement.review-trust`（Orca 选 `host-verified`，常规独立对话选 `session-isolated`，手工另开对话选 `operator-attested`）、`max-fix-rounds` / `retention`。
    - 用户可直接回复「按推荐确认」或仅指出需修改的条目。
 2. **关键歧义项单点确认（仅针对无法安全自动推断的项）**：
    - **`repo-level`**（不由 skill 猜默认）：`A`（飞行软件/涉密，只读禁止 `/implement`）/ `B`（型号配套工具，严格范围与完整门禁）/ `C`（内部效率工具，允许 ≤2 个邻近非 deny 文件告警放行与轻量收口）。

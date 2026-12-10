@@ -147,6 +147,7 @@
         "pass": {"type": "boolean"},
         "attempt": {"type": "integer", "minimum": 1},
         "test_paths": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "selector": {"type": "string", "minLength": 1},
         "skip_proof": {
           "type": "object",
           "additionalProperties": false,

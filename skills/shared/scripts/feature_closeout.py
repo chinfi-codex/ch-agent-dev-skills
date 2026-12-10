@@ -27,6 +27,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_scope
@@ -1155,6 +1156,8 @@ def build_review_handoff(fdir: Path, repo: Path, integ: Path, old: dict,
         "previous": previous,
         "repairs": repairs,
         "closure_rows": closure_rows,
+        "test_delta": (cand.get("test_hygiene") or {}).get("test_delta"),
+        "test_disposition": (cand.get("test_hygiene") or {}).get("test_disposition") or [],
     }
 
 
@@ -1191,6 +1194,44 @@ def _atomic_freeze_artifacts(integ: Path, plan: dict, cand: dict, handoff: dict)
 
 
 # ---------- freeze ----------
+
+
+def _load_spec_entries_for_feature(fdir: Path, plan: Optional[dict]):
+    spec_name = str((plan or {}).get("tech_spec") or "").strip()
+    if not spec_name:
+        return None
+    spec_path = fdir / spec_name
+    if not spec_path.is_file():
+        return None
+    try:
+        st = importlib.import_module("spec_tree")
+        _, entries = st.parse_tree_from_spec(spec_path)
+        return entries
+    except Exception:
+        return None
+
+
+def _check_test_hygiene(rep: Report, fdir: Path, repo: Path, review_base: str,
+                        candidate_head: str, cfg: dict, plan: Optional[dict]):
+    """Run deterministic candidate test hygiene checks (transient cleanup, quarantine TTL, delta)."""
+    try:
+        th = importlib.import_module("test_hygiene")
+    except ImportError as exc:
+        rep.add("test-hygiene", "FAIL", f"test_hygiene unavailable: {exc}")
+        return None
+    policy = (cfg or {}).get("verify-policy") or {}
+    spec_entries = _load_spec_entries_for_feature(fdir, plan)
+    try:
+        result = th.check_candidate_hygiene(repo, review_base, candidate_head, spec_entries, policy)
+    except (ValueError, OSError, TypeError) as exc:
+        rep.add("test-hygiene", "FAIL", f"test-hygiene check failed: {exc}")
+        return None
+    for item in result["items"]:
+        rep.add(item["check"], item["level"], item["msg"])
+    return {
+        "test_delta": result["test_delta"],
+        "test_disposition": result["test_disposition"],
+    }
 
 
 def _check_arch_rules(rep: Report, repo: Path, head: str):
@@ -1366,6 +1407,9 @@ def freeze(args) -> Report:
         rep.add("main-sync", "FAIL", f"{main} 尚未同步进集成分支（merge-base {merge_base[:8]} ≠ {main} {main_head[:8]}）；"
                                      f"先在集成 worktree git merge {main}")
 
+    effective_review_base = stack_base["commit"] if stack_base is not None else main_head
+    test_hygiene_meta = _check_test_hygiene(rep, fdir, repo, effective_review_base, head, cfg, plan)
+
     if rep.failed:
         return rep
     old = _json_object(integ / "candidate.json", missing={})
@@ -1378,6 +1422,7 @@ def freeze(args) -> Report:
         "candidate": head, "candidate_tree": tree, "frozen_at": datetime.now(timezone.utc).isoformat(),
         "issues": issues,
         "arch_check": arch_check_meta,
+        "test_hygiene": test_hygiene_meta,
         "acceptance_plan": {
             "path": "acceptance-plan.yaml", "sha256": digest, "cases": sorted(plan["cases"].keys()),
         },
@@ -1874,6 +1919,14 @@ def render_report(fdir: Path, integ: Path, cand: dict, plan: dict, *, validation
         f"- 候选 supervisor 复跑：{'全部通过' if candidate_verification.get('all-passed') is True else '未完成或有失败'}"
         f"（{sum(1 for item in candidate_verification.get('issues') or [] if item.get('pass') is True)}/"
         f"{len(candidate_verification.get('issues') or [])} 票）",
+    ]
+    th_delta = (cand.get("test_hygiene") or {}).get("test_delta")
+    if isinstance(th_delta, dict):
+        lines.append(
+            f"- 测试资产变化：新增 {len(th_delta.get('added') or [])}、修改 {len(th_delta.get('modified') or [])}、"
+            f"删除 {len(th_delta.get('deleted') or [])}、重命名 {len(th_delta.get('renamed') or [])}（净文件 {th_delta.get('net_files', 0):+d}，净 LOC {th_delta.get('net_loc', 0):+d}）"
+        )
+    lines += [
         f"- AI 完整验收：{len(passed)}/{len(full)} 通过，{len(failed)} 失败，{len([x for x in full if x[2].get('status') == 'unverified'])} 未验证",
         f"- AI 执行、人工复核：{len(assisted_done)}/{len(assisted)} 已处理",
         f"- 人工验收：{len(manual_done)}/{len(manual)} 已处理",
@@ -2327,6 +2380,8 @@ def check(args) -> Report:
     if arch_check_meta != cand.get("arch_check"):
         rep.add("arch-check", "FAIL", "arch-check rules/guide changed since freeze; re-freeze the candidate")
     plan = frozen_plan(cand, integ)
+    if cand.get("candidate") and cand.get("main_head"):
+        _check_test_hygiene(rep, fdir, repo, _review_base(cand), str(cand.get("candidate")), cfg, plan)
 
     ev = yaml_head(integ / "evidence.md")
     if not ev:

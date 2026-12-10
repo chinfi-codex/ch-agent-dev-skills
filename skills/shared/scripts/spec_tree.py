@@ -46,7 +46,7 @@ import agents_config
 import globmatch
 
 TREE_VERSION = 1
-ACTIONS = ("新增", "修改", "删除")
+ACTIONS = ("新增", "修改", "删除", "临时")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _SECTION_HEAD = re.compile(r"^###\s*3\.1(?![\d.])", re.M)
@@ -136,7 +136,7 @@ def parse_tree(spec_text: str) -> Optional[List[Dict[str, Any]]]:
         if candidate.endswith("/"):
             items.append((lineno, indent, "dir", _validate_segment(candidate[:-1].strip(), lineno)))
             continue
-        raise SpecTreeError("line %d is neither a file line with [新增/修改/删除] nor a directory ending with '/': %r" % (lineno, stripped))
+        raise SpecTreeError("line %d is neither a file line with [新增/修改/删除/临时] nor a directory ending with '/': %r" % (lineno, stripped))
     if not items:
         raise SpecTreeError("§3.1 tree block has no file lines")
     root_name = _decide_root(items)
@@ -375,6 +375,22 @@ def slice_issue(issue_path: Any, repo: Any, *, primary_repo: Any = None) -> Dict
     write_slice(issue, spec_relative, _sha256_hex(spec_bytes), lines)
     return {"ok": True, "issue": issue.relative_to(primary).as_posix(), "spec": spec_relative,
             "tree_files": len(entries), "slice_lines": len(lines)}
+
+
+def parse_tree_from_spec(spec_path: Any) -> Any:
+    """Return (version, entries) for *spec_path*; legacy specs yield (None, entries_or_None)."""
+    path = Path(spec_path)
+    version = spec_tree_version(path)
+    text = path.read_text(encoding="utf-8")
+    if version is not None:
+        entries = parse_tree(text)
+        if entries is None:
+            raise SpecTreeError("spec %s declares spec-tree-version but has no §3.1 ```text tree block" % path)
+        return version, entries
+    try:
+        return None, parse_tree(text)
+    except SpecTreeError:
+        return None, None
 
 
 def _sha256_hex(data: bytes) -> str:

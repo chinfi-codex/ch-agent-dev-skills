@@ -55,6 +55,25 @@
         "production-exclude": {"$ref": "#/definitions/glob-list"},
         "deny": {"$ref": "#/definitions/glob-list"},
         "test-change": {"$ref": "#/definitions/glob-list"},
+        "test-governance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {"enum": ["legacy", "semantic-tiered"]},
+            "allow-append-without-review": {"type": "boolean"},
+            "allow-declared-retire": {"type": "boolean"},
+            "require-red-on-append": {"type": "boolean"},
+            "max-new-test-files-per-ticket": {"type": "integer", "minimum": 0},
+            "transient-dir": {"type": ["string", "null"], "minLength": 1},
+            "forbid-added-globs": {"$ref": "#/definitions/glob-list"},
+            "forbid-added-name-patterns": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {"type": "string", "minLength": 1}
+            },
+            "quarantine-file": {"type": ["string", "null"], "minLength": 1}
+          }
+        },
         "generated-refresh": {
           "type": "array",
           "uniqueItems": true,

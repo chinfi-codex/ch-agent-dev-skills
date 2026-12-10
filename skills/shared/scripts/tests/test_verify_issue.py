@@ -385,6 +385,19 @@ class VerifyIssueTest(unittest.TestCase):
                "--test-path", "tests/test_new.py", *self.identity())
         self.assertEqual(self.call(*bad)[0], 1)
 
+    def test_red_selector_is_recorded_and_rendered(self):
+        args = ("red", "--issue", str(self.issue), "--repo", str(self.root), "--id", "red-sel",
+                "--command", 'python3 -I -c "raise AssertionError(\'sel-red\')"',
+                "--expected-output", "sel-red", "--test-path", "tests/test_dod.py",
+                "--selector", "OrderTest::test_idempotent", *self.identity())
+        code, out = self.call(*args)
+        self.assertEqual(code, 0, out)
+        document = json.loads((self.impl / "verification-red.json").read_text())
+        record = document["red_records"][0]
+        self.assertEqual(record["selector"], "OrderTest::test_idempotent")
+        rendered = vi.render_evidence(document, "issue-001")
+        self.assertIn("selector=`OrderTest::test_idempotent`", rendered)
+
     def test_bug_regression_revert_red_restore_green_in_disposable_worktree(self):
         self.issue.write_text(ISSUE.replace("type: feature", "type: bug"), encoding="utf-8")
         sh(self.root, "git", "add", str(self.issue.relative_to(self.root)))

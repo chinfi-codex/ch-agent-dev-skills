@@ -747,19 +747,33 @@ def check_plan(issue_path: Any, repo: Any, *, primary_repo: Any = None) -> Dict[
             errors.append("acceptance plan tech_spec must equal %s" % spec.name)
     except (ImportError, ValueError, OSError, TypeError, PlanInputError) as exc:
         errors.append("acceptance plan validation failed: %s" % exc)
+    verify_policy: Dict[str, Any] = {}
+    config_file = root / "dev" / "agents-config.md"
+    if config_file.is_file():
+        try:
+            verify_policy = dict(agents_config.load(config_file).get("verify-policy") or {})
+        except (agents_config.ConfigError, OSError, UnicodeError):
+            verify_policy = {}
+    test_plan_summary = None
     if group:
-        _check_spec_tree_closure(root, spec, group, scopes, all_statuses, errors, warnings)
+        test_plan_summary = _check_spec_tree_closure(
+            root, spec, group, scopes, dependencies, all_statuses, verify_policy, errors, warnings
+        )
     summary = [{"issue_id": ident, "status": all_statuses.get(ident),
                 "blocked_by": dependencies.get(ident, []), "declared_scope": scopes.get(ident, [])}
                for ident in identifiers]
-    return {"ok": not errors, "errors": list(dict.fromkeys(errors)), "warnings": list(dict.fromkeys(warnings)),
-            "spec_path": spec.relative_to(root).as_posix(), "issues": summary,
-            "all_statuses": all_statuses}
+    payload = {"ok": not errors, "errors": list(dict.fromkeys(errors)), "warnings": list(dict.fromkeys(warnings)),
+               "spec_path": spec.relative_to(root).as_posix(), "issues": summary,
+               "all_statuses": all_statuses}
+    if test_plan_summary is not None:
+        payload["test_plan_summary"] = test_plan_summary
+    return payload
 
 
 def _check_spec_tree_closure(root: Path, spec: Path, group: Dict[str, Dict[str, Any]],
-                             scopes: Dict[str, List[str]], all_statuses: Dict[str, str],
-                             errors: List[str], warnings: List[str]) -> None:
+                             scopes: Dict[str, List[str]], dependencies: Dict[str, List[str]],
+                             all_statuses: Dict[str, str], verify_policy: Dict[str, Any],
+                             errors: List[str], warnings: List[str]) -> Optional[Dict[str, Any]]:
     """Close the spec §3.1 tree against every ticket's declared-scope and slices.
 
     Strict (errors) only for specs declaring ``spec-tree-version: 1``.  Legacy
@@ -820,6 +834,11 @@ def _check_spec_tree_closure(root: Path, spec: Path, group: Dict[str, Dict[str, 
             spec_tree.verify_slice(text, spec_relative, sha, expected)
         except spec_tree.SpecTreeError as exc:
             findings.append("%s: %s" % (ident, exc))
+    import test_hygiene
+    hygiene = test_hygiene.check_plan_tests(entries, active, dependencies, verify_policy)
+    findings.extend(hygiene["errors"])
+    warnings.extend(hygiene["warnings"])
+    return hygiene["summary"]
 
 
 def _print(context: Dict[str, Any]) -> None:

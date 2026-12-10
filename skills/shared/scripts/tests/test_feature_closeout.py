@@ -1506,6 +1506,29 @@ baseline_ac:
         self.assertEqual(result.returncode, 2)
         self.assertIn("invalid choice", result.stderr)
 
+    def test_freeze_blocks_leaked_transient_test_and_emits_test_delta_on_clean_candidate(self):
+        self.write_issue("merged")
+        # Put a leaked transient test on the integration branch and freeze -> FAIL
+        (self.wt / "tests" / "transient").mkdir(parents=True, exist_ok=True)
+        (self.wt / "tests" / "transient" / "slice_leak.py").write_text("assert True\n", encoding="utf-8")
+        sh(self.wt, "add", "tests/transient/slice_leak.py")
+        sh(self.wt, "commit", "-qm", "leak transient test")
+        res_fail = self.freeze()
+        self.assertEqual(res_fail.returncode, 1, res_fail.stdout + res_fail.stderr)
+        self.assertIn("transient test leaked", res_fail.stdout)
+
+        # Remove transient test -> freeze PASS & candidate/handoff carry test_delta
+        (self.wt / "tests" / "transient" / "slice_leak.py").unlink()
+        sh(self.wt, "add", "-A")
+        sh(self.wt, "commit", "-qm", "clean transient test")
+        res_ok = self.freeze()
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        cand = json.loads((self.fdir / "integration" / "candidate.json").read_text(encoding="utf-8"))
+        handoff = json.loads((self.fdir / "integration" / "review-handoff.json").read_text(encoding="utf-8"))
+        self.assertIn("test_hygiene", cand)
+        self.assertIn("test_delta", handoff)
+        self.assertEqual(handoff["test_delta"]["net_files"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

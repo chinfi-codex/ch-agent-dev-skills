@@ -94,7 +94,7 @@ allowed-tools:
 核心执行纪律：
 - **票级内环固定 `DoD + fast`**：由 `verify_issue.py` 真实执行并落盘结构化证据；禁止票级跑 `scoped` / `full`。`full` 仅有远端 CI 入口，本机永不补跑 `full`。
 - **拆票与范围**：`ticket-max-files`（默认 10）/ `ticket-max-loc`（默认 400）为超限预警（`WARN`），避免为凑上限把机械改动强拆成多票。`verify-policy.deny` 绝对禁止（命中即 `FAIL`）；`repo-level: C` 允许 ≤2 个相邻非 deny 支撑文件记 `WARN` 供评审确认，`B` 级仓保持严格 scope。
-- **测试纪律**：新增测试须有 `verify_issue.py red` 真实断言见红记录（不强制单独造纯失败前置 commit）；禁止删除既有测试；既有测试修改在 feature 评审统一核对 `git diff -- tests/`。`generated-refresh` 按配置核验生成物。
+- **测试纪律（防膨胀语义分层）**：优先原地扩展既有领域测试（`append-only` 免映射，同走 `verify_issue.py red --selector` 见红）；退役/归并删除须在 `tech-spec §3.1` 声明 `[删除]`/`[临时]` 并由 feature 评审核验覆盖守恒；严禁未声明删除或弱化既有测试；过渡/并行切片放 `transient-dir` 标 `[临时]` 并在 `freeze` 前归零。`generated-refresh` 按配置核验生成物。
 - **单源合并与并行**：`ticket-context.json` 只冻结门②静态契约；提交并验证后直接 `delivery.py merge`，**无需无意义 `rebase`**。并行票改动文件不相交且 `merge-tree` 无冲突时直接三方合入集成分支，仅真实冲突/文件重叠才需 `delivery.rebase` 重验。
 - **候选级统一审验与分级**：独立评审（含反向需求覆盖核对）、去重 `run-candidate`（整候选 `fast` 只跑 1 遍）与业务 AC 在冻结候选执行一次；`repo-level: C` 单票小改免独立 `conformance-feature.md`。各 closeout 模式细则按当前配置仅按需读 `../shared/references/closeout-modes.md`。
 - **派发与信任**：`supervisor-review` 用于监督/独立评审，`development.default / escalated` 用于实现。先用 `dispatch_config.py validate/resolve` 校验当前宿主路由（Codex 可选配 `supervisor` 路由；Orca 按 `skills/orca/` 原生结构化派发）。独立评审强制写查分离（`reviewer.session != implementer.session`）。
@@ -152,7 +152,7 @@ python3 ../shared/scripts/arch_check.py validate --repo <项目根> --worktree -
 不重复票级门禁机械检查，聚焦跨票语义与正确性：
 - **反向需求覆盖（合并原 conformance）**：将 Step 1 枚举的每个 AC 与核心行为点逐条核对 candidate 代码、测试与 `verification-supervisor.json#DoD`，写入报告 `## 需求覆盖核对` 表（6 列：`# | 需求点 | 来源 | 票 | 判定 | 核对依据`），覆盖全部候选票，不得留空或无有效证据指针。`未实现` 或 `语义偏差` 记为 BLOCKER。
 - **跨票接口与架构边界**：`arch_check.py check` 无 error；跨模块调用、错误语义、ownership 与并发契约未被拆票破坏；规则放宽/删除有明确依据；`docs/ARCHITECTURE.md` 无明显失真。
-- **测试质量与替代清理**：既有测试修改对应真实 DoD/spec 行为变化、无弱化或删除测试；新增测试具见红证据；被替代的旧实现与失效引用已清理、无双路径；派生物生成器洁净。
+- **测试质量、防膨胀与替代清理**：对照 `review-handoff.json` 的 `test_delta` / `test_disposition` 逐条复核 `declared-retire` 与 `contract-evolve`，确认现役行为覆盖守恒、无断言弱化；新增/纯追加测试具见红证据；拦截票号/阶段命名常驻文件、独立退役墓碑脚本（应入 `ARCH-CHECK.json` `lifecycle: removed`）、未清零 `[临时]` 残留与文档全文扫词脆弱断言；被替代旧实现与失效引用已清理、无双路径；派生物生成器洁净。
 - 性能/视觉无功能错误时记 Medium 建议，不作 BLOCKER。
 
 ## Step 4：产出统一报告与 Receipt 输入
@@ -177,4 +177,4 @@ BLOCKER 不回退已 merged 票，主会话开修复票（frontmatter `review-fi
 
 - 只评不改：仅写评审报告与 receipt 输入，不改代码/票/证据/决策。
 - 评审会话必须独立于主会话与全部 implementer；候选、tree、plan、preview 或身份校验失败即停。
-- 需求未实现/语义偏差、跨票契约破坏、旧实现双路径残留、无依据改弱测试、arch-check error 均列 BLOCKER。
+- 需求未实现/语义偏差、跨票契约破坏、旧实现双路径残留、无依据改弱测试或退役删测致覆盖缺口、arch-check error 均列 BLOCKER。

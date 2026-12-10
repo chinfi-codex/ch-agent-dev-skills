@@ -572,6 +572,40 @@ cases:
         self.assertFalse(result["ok"])
         self.assertTrue(any("b.py" in error and "covers it" in error for error in result["errors"]), result["errors"])
 
+    def test_check_plan_validates_transient_closure_and_reports_test_summary(self):
+        self.prepare_plan()
+        self.spec.write_text(
+            "---\nstatus: 已确认（待拆解）\nspec-tree-version: 1\n---\n# Spec\n\n### 3.1 模块拆解\n\n```text\n"
+            "<repo>/\n"
+            "  src/a.py [修改] a\n"
+            "  tests/transient/c1/slice_a.py [临时] 并行切片\n"
+            "  tests/unit/test_a.py [修改] 收尾归并\n"
+            "```\n",
+            encoding="utf-8",
+        )
+        self.scope_issue("src/a.py")
+        second = self.write_second_plan_issue(blocked="[issue-001]", scope="tests/unit/test_a.py")
+        self.scope_issue("src/a.py, tests/transient/c1/slice_a.py")
+        self.generate_slice()
+        self.generate_slice(second)
+        # Missing downstream cleanup of [临时] -> FAIL
+        bad = tc.check_plan(self.issue, self.root)
+        self.assertFalse(bad["ok"])
+        self.assertTrue(any("downstream consolidation" in e for e in bad["errors"]), bad["errors"])
+        # Downstream ticket covers [临时] -> PASS + test_plan_summary
+        second.write_text(
+            second.read_text(encoding="utf-8").replace(
+                "declared-scope: [tests/unit/test_a.py]",
+                "declared-scope: [tests/unit/test_a.py, tests/transient/c1/slice_a.py]",
+            ),
+            encoding="utf-8",
+        )
+        self.generate_slice(second)
+        good = tc.check_plan(self.issue, self.root)
+        self.assertTrue(good["ok"], good["errors"])
+        self.assertEqual(good["test_plan_summary"]["transient"], ["tests/transient/c1/slice_a.py"])
+        self.assertEqual(good["test_plan_summary"]["net_delta"], 0)
+
     def test_cli_create_show_validate(self):
         output = self.feature / "impl/issue-001/cli-context.json"
         create = subprocess.run([sys.executable, "-I", str(SCRIPT), "create", "--issue", str(self.issue),

@@ -582,26 +582,10 @@ def _valid_spec_anchor(anchor, context, root):
     return any(fragment == heading or fragment == _slug(heading) for heading in headings)
 
 
-def _check_test_changes(rep, files, policy, context, repo, impl_dir, root, log_text):
-    changed = [f for f in files if match_any(f["path"], policy.get("test-change") or TEST_PATTERNS)
-               or (f.get("old_path") and match_any(f["old_path"], policy.get("test-change") or TEST_PATTERNS))]
-    added = sorted(f["path"] for f in changed if f["status"] == "A")
-    _validate_red(rep, impl_dir, added, repo, context["base"])
-    existing = [f for f in changed if f["status"] != "A"]
-    if not existing:
-        return []
-    try:
-        mappings = _test_mappings(log_text)
-    except InputError as exc:
-        rep.add("test-change", "FAIL", str(exc))
-        return []
+def _validate_test_mappings(rep, paths, mappings, context, root, *, require_all=False):
     real_dod = {item["id"] for item in context["dod"]}
     pending = []
-    for file in existing:
-        path = file["path"]
-        if file["status"] == "D":
-            rep.add("test-change", "FAIL", "existing test deletion is denied by default: %s" % path)
-            continue
+    for path in paths:
         matches = [m for m in mappings if isinstance(m, dict) and m.get("path") == path]
         if not matches:
             pending.append(path)
@@ -626,9 +610,70 @@ def _check_test_changes(rep, files, policy, context, repo, impl_dir, root, log_t
         if not scope_valid:
             rep.add("test-change", "FAIL", "%s mapping lacks behavioral scope" % path)
         pending.append(path)
+    return pending
+
+
+def _check_test_changes(rep, files, policy, context, repo, impl_dir, root, log_text, head="HEAD"):
+    th = _sibling("test_hygiene")
+    gov = th.governance_policy(policy)
+    quarantine_file = gov.get("quarantine-file")
+    if quarantine_file and any(f["path"] == quarantine_file or f.get("old_path") == quarantine_file for f in files):
+        max_age = int(policy.get("quarantine-max-age-days", 14))
+        for item in th.check_quarantine_diff(repo, context["base"], head, quarantine_file, max_age):
+            rep.add(item["check"], item["level"], item["msg"])
+
+    if gov.get("mode") == "semantic-tiered":
+        spec_entries = None
+        spec_rel = context.get("spec_path")
+        if spec_rel:
+            spec_path = Path(spec_rel) if Path(spec_rel).is_absolute() else root / spec_rel
+            if spec_path.is_file():
+                try:
+                    _, spec_entries = _sibling("spec_tree").parse_tree_from_spec(spec_path)
+                except Exception:
+                    spec_entries = None
+        classified = th.classify_test_changes(repo, context["base"], head, files, policy, spec_entries=spec_entries)
+        red_targets = list(classified["added"])
+        if gov.get("require-red-on-append", True):
+            red_targets = sorted(set(red_targets) | set(classified["appended"]))
+        _validate_red(rep, impl_dir, red_targets, repo, context["base"])
+        for item in classified["items"]:
+            rep.add(item["check"], item["level"], item["msg"])
+        review_queue = classified["review_queue"]
+        if review_queue:
+            try:
+                mappings = _test_mappings(log_text)
+            except InputError as exc:
+                rep.add("test-change", "FAIL", str(exc))
+                return classified["changed"], classified["disposition"], classified["metrics"]
+            pending = _validate_test_mappings(rep, review_queue, mappings, context, root)
+            if pending:
+                rep.add("test-change", "REVIEW", "existing test changes queued for feature review: %s" % ", ".join(pending))
+        return classified["changed"], classified["disposition"], classified["metrics"]
+
+    changed = [f for f in files if match_any(f["path"], policy.get("test-change") or TEST_PATTERNS)
+               or (f.get("old_path") and match_any(f["old_path"], policy.get("test-change") or TEST_PATTERNS))]
+    added = sorted(f["path"] for f in changed if f["status"] == "A")
+    _validate_red(rep, impl_dir, added, repo, context["base"])
+    existing = [f for f in changed if f["status"] != "A"]
+    if not existing:
+        return changed, [], {}
+    try:
+        mappings = _test_mappings(log_text)
+    except InputError as exc:
+        rep.add("test-change", "FAIL", str(exc))
+        return changed, [], {}
+    non_deleted = []
+    for file in existing:
+        path = file["path"]
+        if file["status"] == "D":
+            rep.add("test-change", "FAIL", "existing test deletion is denied by default: %s" % path)
+            continue
+        non_deleted.append(path)
+    pending = _validate_test_mappings(rep, non_deleted, mappings, context, root)
     if pending:
         rep.add("test-change", "REVIEW", "existing test changes queued for feature review: %s" % ", ".join(pending))
-    return changed
+    return changed, [], {}
 
 
 def _run_generator(rep, repo, head, tree, entry, changed_paths):
@@ -890,7 +935,9 @@ def run(args):
         except (ImportError, OSError) as exc:
             rep.add("evidence-rendering", "FAIL", "cannot validate evidence rendering: %s" % exc)
 
-    _check_test_changes(rep, files, policy, context, repo, impl_dir, root, log_text)
+    _, test_disposition, test_metrics = _check_test_changes(
+        rep, files, policy, context, repo, impl_dir, root, log_text, head=head
+    )
     red_path = impl_dir / "verification-red.json"
     if red_path.is_file():
         try:
@@ -938,6 +985,8 @@ def run(args):
         "changed-files": files,
         "context-digest": context.get("gate2_context_digest"),
         "verification-sha256": verif_sha,
+        "test-disposition": test_disposition,
+        "test-metrics": test_metrics,
     }
     return rep, meta
 

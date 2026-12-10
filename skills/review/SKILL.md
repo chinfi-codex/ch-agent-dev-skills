@@ -131,7 +131,7 @@ python3 ../shared/scripts/arch_check.py validate --repo <项目根> --worktree -
 - 先运行 `python3 ../shared/scripts/progress.py resume-pack --repo <项目根> --feature-dir <campaign 目录>` 获取紧凑全景（票状态、候选、收口与活动决策），再按需读取：本 campaign 的上游需求文档（`feature-brief` / `prd` / `change-request` / 可选 `pd-review-report`）、`tech-spec`、全部 `impl-log`、`integration/feature-review*.md`、`feature-review-receipt.json`、`prototypes/*verdict*`、`./docs/EXPERIENCE.md` 与 `~/.pd-workflow/general-experience.md`；可用只读 `git log` 补合并日期与逃逸缺陷线索。缺失项标「缺失」，不编造。
 
 ### Step 2：重建全景与抽取根因
-- **时间线与指标**：各阶段起止与耗时（附依据文件）、每票自修复轮次与 `needs-human` 记录、feature 评审轮次与 BLOCKER 闭合情况、DoD/fast 耗时与逃逸缺陷（归因到 DoD/fast/验收覆盖缺口，不恢复票级 scoped/full）。
+- **时间线与指标**：各阶段起止与耗时（附依据文件）、每票自修复轮次与 `needs-human` 记录、feature 评审轮次与 BLOCKER 闭合情况、DoD/fast 耗时、测试资产净增减（`candidate.json` 的 `test_hygiene.test_delta`：识别一票一文件或删改失衡热点）与逃逸缺陷（归因到 DoD/fast/验收覆盖缺口，不恢复票级 scoped/full）。
 - **只读边界巡检**：若 `docs/ARCH-CHECK.json` 存在，运行 `arch_check.py check --repo <仓库根> --head HEAD --rules docs/ARCH-CHECK.json` 与 `contract_check.py --check --repo <仓库根>`，异常入问题清单并归因。
 - **抽取关键点（每条挂证据）**：产品侧（被修订的薄弱维度、爆雷假设、产品缺口）与开发侧（构建/BLOCKER 热点、证伪假设、scope 偏差或逃逸根因）。
 

@@ -360,7 +360,7 @@ def _write_raw(impl_dir: Path, runner: str, ident: str, attempt: int, data: byte
 
 
 def _base_record(task, runner, head, tree, repo, attempt=1, generation=None):
-    return {
+    record = {
         "id": task["id"], "kind": task["kind"], "command": task["command"],
         "cwd": str(_safe_cwd(repo, task.get("cwd", "."))),
         "expected_exit": task.get("expected_exit", 0),
@@ -373,6 +373,10 @@ def _base_record(task, runner, head, tree, repo, attempt=1, generation=None):
         "test_paths": list(task.get("test_paths", [])),
         "skip_proof": {"kind": "none", "items": []},
     }
+    selector = task.get("selector")
+    if isinstance(selector, str) and selector.strip():
+        record["selector"] = selector.strip()
+    return record
 
 
 def _finish_raw(record, impl_dir, data):
@@ -749,6 +753,9 @@ def red_verification(args) -> dict:
             "expected_exit": "nonzero", "expected_output": args.expected_output or "",
             "categories": [], "environment": [], "quarantine": [],
             "test_paths": list(args.test_path)}
+    selector = getattr(args, "selector", None)
+    if isinstance(selector, str) and selector.strip():
+        task["selector"] = selector.strip()
     _reject_out_of_ticket_scope(task)
     if before["tracked_clean"] and not before["untracked_source"]:
         record = _execute(task, runner="implementer", repo=repo, impl_dir=impl_dir,
@@ -891,8 +898,9 @@ def render_evidence(document, issue_id=None) -> str:
     lines.extend(["", "## TDD 见红记录", ""])
     if document.get("red_records"):
         for record in document["red_records"]:
-            lines.append("- `%s` tests=%s exit=%s raw=`%s` sha256=`%s`" % (
-                record["id"], ",".join(record.get("test_paths", [])), record["actual_exit"],
+            sel = (" selector=`%s`" % _md(record["selector"])) if record.get("selector") else ""
+            lines.append("- `%s` tests=%s%s exit=%s raw=`%s` sha256=`%s`" % (
+                record["id"], ",".join(record.get("test_paths", [])), sel, record["actual_exit"],
                 record["raw_log"]["path"], record["raw_log"]["sha256"]))
     else:
         lines.append("无")
@@ -1724,6 +1732,7 @@ def main(argv=None) -> int:
     red_p.add_argument("--cwd", default=".")
     red_p.add_argument("--expected-output")
     red_p.add_argument("--test-path", action="append", required=True)
+    red_p.add_argument("--selector", help="可选：追加到既有测试文件的具体用例/nodeid 选择器")
 
     bug_p = sub.add_parser("bug-regression", parents=[common])
     bug_p.add_argument("runner", choices=("implementer", "supervisor"))

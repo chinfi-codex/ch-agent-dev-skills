@@ -163,6 +163,32 @@ class SkillInjectionTest(unittest.TestCase):
         self.assertIn("不依赖 `session-title.json`", recall)
         self.assertTrue((SKILLS / "recall" / "references" / "intent-distill-prompt.md").is_file())
 
+    def test_test_anti_bloat_governance_is_wired_across_skills_and_templates(self):
+        dev_config = (SKILLS / "shared" / "fragments" / "dev-config.md").read_text(encoding="utf-8")
+        self.assertIn("append-only", dev_config)
+        self.assertIn("[临时]", dev_config)
+        self.assertIn("verify_issue.py red --selector", dev_config)
+
+        tech_spec = (SKILLS / "tech-spec" / "SKILL.md.tmpl").read_text(encoding="utf-8")
+        self.assertIn("[新增|修改|删除|临时]", tech_spec)
+        self.assertIn("lifecycle: removed", tech_spec)
+
+        issue_split = (SKILLS / "issue-split" / "SKILL.md.tmpl").read_text(encoding="utf-8")
+        self.assertIn("test_plan_summary", issue_split)
+        self.assertIn("[临时]", issue_split)
+
+        implement = (SKILLS / "implement" / "SKILL.md.tmpl").read_text(encoding="utf-8")
+        self.assertIn("append-only", implement)
+        self.assertIn("--selector", implement)
+        self.assertIn("registered-at", implement)
+
+        ai_review = (SKILLS / "ai-review" / "SKILL.md.tmpl").read_text(encoding="utf-8")
+        self.assertIn("test_disposition", ai_review)
+        self.assertIn("declared-retire", ai_review)
+
+        quarantine = (SKILLS / "shared" / "templates" / "quarantine-list.yaml").read_text(encoding="utf-8")
+        self.assertIn("registered-at:", quarantine)
+
 
 if __name__ == "__main__":
     unittest.main()

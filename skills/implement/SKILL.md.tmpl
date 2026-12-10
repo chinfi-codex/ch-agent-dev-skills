@@ -64,15 +64,15 @@ python3 ../shared/scripts/delivery.py start --issue <主工作区票文件> --re
 
 - **deny 路径**：命中即停，返回 human-decision，不得登记放行。
 - **declared-scope**：`repo-level: B` 严格核对全部 changed paths，越界退回重新确认；`repo-level: C` 允许 ≤2 个同模块/邻近非 deny 文件以 WARN 放行（记录在 impl-log）。生产文件/LOC 超过 `ticket-max-files/loc` 为建议性告警，明显过大时建议再拆。
-- **既有测试**：禁止删除既有测试；因真实需求/DoD 变化修改断言或夹具时在 impl-log 简述对应 DoD/spec 原因，由 feature 评审统一复核。
+- **既有测试与防膨胀**：优先在既有领域测试文件内纯追加用例（`append-only` 免写映射）；严禁未声明删除或弱化既有测试；按 `tech-spec §3.1` 声明 `[删除]`/`[临时]` 删除测试前，须先将其中夹带的现役共享断言迁入归属域测试；契约演进修改旧断言时在 impl-log 简述对应 DoD/spec 原因，由 feature 评审统一复核。禁止票内延后改写隔离清单 `registered-at`。
 - **派生物**：只通过 `generated-refresh` 声明的生成器刷新。
 - **承重决策证伪**：若运行证据证伪 tech-spec §3.6 决策或 §4 假设，停止打补丁，返回 `operation=redesign` 的 human-decision。
 
 ## Step 3：TDD 实现与自修复（≤ max-fix-rounds）
 
-1. **真实见红**：写实现前先运行新增测试记录真实断言失败（语法/导入错误或首次即通过无效；不要求单独做纯红提交）：
+1. **真实见红**：写实现前先运行新增或纯追加测试记录真实断言失败（语法/导入错误或首次即通过无效；向既有文件追加时附 `--selector <用例>`；不要求单独做纯红提交）：
    ```bash
-   python3 ../shared/scripts/verify_issue.py red --issue <票文件> --repo <票 worktree> --id <测试ID> --command <测试命令> --test-path <测试路径>
+   python3 ../shared/scripts/verify_issue.py red --issue <票文件> --repo <票 worktree> --id <测试ID> --command <测试命令> --test-path <测试路径> [--selector <用例选择器>]
    ```
 2. **实现与清理**：写实现至绿；替代旧实现时同票删除旧代码与失效引用，不留双路径或无依据兼容开关。小步提交 `[<feature-slug>] issue-NNN: <一句话>`（后续提交后重跑验证即可直接合入，无需额外 `delivery rebase`，仅在集成分支出现真实文件重叠冲突时才需 rebase）。
 3. **验证与自修复**：每轮只跑本票 DoD + fast（失败只读首个失败点与尾部摘要，不把全量日志塞进上下文；达上限仍失败返回 human-decision）：
@@ -98,6 +98,6 @@ python3 ../shared/scripts/delivery.py start --issue <主工作区票文件> --re
 
 ## 硬约束
 
-- 启动校验不过不动代码；代码改动仅限票 worktree；严禁手写 `all-passed` 或删除既有测试。
+- 启动校验不过不动代码；代码改动仅限票 worktree；严禁手写 `all-passed`、未声明删除既有测试或篡改隔离清单时钟。
 - 票级只跑 DoD + fast，不发起独立评审/supervisor 复跑/conformance，不自行 merge/promote/清理。
 - 被派发身份不直接调用 AskUserQuestion；所有需人裁决事项走 human-decision envelope。

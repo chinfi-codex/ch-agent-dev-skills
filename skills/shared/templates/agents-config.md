@@ -33,7 +33,7 @@ verify-policy:
     - "**/*.key"
     - ".env*"
 
-  # TDD 新增测试须有 runner 见红；禁止删除既有测试，既有测试修改在 feature 评审统一复核。
+  # 语义分层测试治理：纯追加免映射、声明式退役合法放行交评审、未声明删改/弱化硬阻断。
   test-change:
     - "tests/**"
     - "**/tests/**"
@@ -43,6 +43,15 @@ verify-policy:
     - "**/*_test.*"
     - "**/*.test.*"
     - "**/*.spec.*"
+  test-governance:
+    mode: semantic-tiered             # legacy | semantic-tiered
+    allow-append-without-review: true # 纯追加测试免 REVIEW、免手写映射
+    allow-declared-retire: true       # 冻结 tech-spec §3.1 [删除]/[临时] 合法放行交 /ai-review 核覆盖守恒
+    require-red-on-append: true       # 纯追加同走 verify_issue.py red --selector
+    max-new-test-files-per-ticket: 1  # 单票新建常驻测试文件上限（超限 WARN）
+    transient-dir: "tests/transient"  # [临时] 并行切片/迁移对账目录（freeze 强制归零）
+    forbid-added-globs: []            # 可选棘轮冻结平铺根目录，如 ["tests/*.py"]
+    quarantine-file: null             # 可选隔离清单路径（启用不可变 registered-at 与收口校验）
 
   # 派生物唯一生成器列表（重跑比较 tree）：{id: ..., glob: ..., generator: ...}
   generated-refresh: []

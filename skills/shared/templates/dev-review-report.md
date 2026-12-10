@@ -41,7 +41,10 @@ coverage_rate: N%
 |---|---|---|---|
 
 - 架构与边界：`arch_check.py check` 无 error、`docs/ARCHITECTURE.md` 无明显失真、规则放宽有依据。
-- 测试质量与清理：既有测试修改合理无弱化、新增测试见红有效、旧实现已清理无双路径、生成器洁净。
+- 测试质量与防膨胀：对照 `review-handoff.json` 的 `test_delta` / `test_disposition` 核验——声明式删除覆盖守恒、既有测试修改无弱化、新增/纯追加见红有效、无票号/墓碑/未清零 `[临时]` 残留、旧实现已清理无双路径、生成器洁净。
+
+| 测试路径 | 变更类别(`append-only`/`declared-retire`/`contract-evolve`/`new-persistent`) | 覆盖守恒与反弱化结论 |
+|---|---|---|
 
 ## BLOCKER 清单（修复票依据）
 

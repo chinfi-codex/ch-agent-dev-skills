@@ -100,6 +100,19 @@ class SpecTreeParseTest(unittest.TestCase):
             good.write_text(spec_with_tree(TREE), encoding="utf-8")
             self.assertEqual(st.spec_tree_version(good), 1)
 
+    def test_transient_action_and_parse_tree_from_spec(self):
+        tree = "<repo>/\n  tests/transient/c1/\n    slice_a.py [临时] 并行切片验证，收尾归并后删除\n"
+        entries = st.parse_tree(spec_with_tree(tree))
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["path"], "tests/transient/c1/slice_a.py")
+        self.assertEqual(entries[0]["action"], "临时")
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_path = Path(tmp) / "spec.md"
+            spec_path.write_text(spec_with_tree(tree), encoding="utf-8")
+            version, parsed = st.parse_tree_from_spec(spec_path)
+            self.assertEqual(version, 1)
+            self.assertEqual(parsed[0]["action"], "临时")
+
 
 class ProjectionAndSliceTest(unittest.TestCase):
     ENTRIES = st.parse_tree(spec_with_tree(TREE))

@@ -79,6 +79,22 @@ _FEATURE_DEFAULTS = {
     "prod": None,
     "pr": None,
 }
+DEFAULT_FORBID_ADDED_NAME_PATTERNS = [
+    r"(^|[_-])issue[-_]?[0-9]+",
+    r"(^|[_-])(stage|repair|phase|wave|batch)[-_]?[0-9]+",
+    r"(^|[_-])(retirement|removal|migration|cutover|parity)([_.-]|$)",
+]
+_TEST_GOVERNANCE_DEFAULTS = {
+    "mode": "legacy",
+    "allow-append-without-review": True,
+    "allow-declared-retire": True,
+    "require-red-on-append": True,
+    "max-new-test-files-per-ticket": 1,
+    "transient-dir": "tests/transient",
+    "forbid-added-globs": [],
+    "forbid-added-name-patterns": list(DEFAULT_FORBID_ADDED_NAME_PATTERNS),
+    "quarantine-file": None,
+}
 _VERIFY_DEFAULTS = {
     "production-exclude": ["tests/**", "**/tests/**", "test/**", "**/test/**",
                             "**/test_*", "**/*_test.*", "**/*.test.*", "**/*.spec.*",
@@ -86,6 +102,7 @@ _VERIFY_DEFAULTS = {
     "scope": "strict",
     "quarantine-max-age-days": 14,
     "daily-regression": None,
+    "test-governance": copy.deepcopy(_TEST_GOVERNANCE_DEFAULTS),
 }
 
 
@@ -456,6 +473,24 @@ def _check_paths(config: Dict[str, Any]) -> None:
     for item in policy["generated-refresh"]:
         if not _valid_glob(item["glob"]):
             raise ConfigError("generated-refresh glob is invalid: %r" % item["glob"])
+    governance = policy.get("test-governance") or {}
+    if isinstance(governance, dict):
+        for field in ("transient-dir", "quarantine-file"):
+            value = governance.get(field)
+            if value is not None:
+                cleaned = value.rstrip("/") if field == "transient-dir" else value
+                if not _valid_repo_path(cleaned):
+                    raise ConfigError("verify-policy.test-governance.%s must be a repository-relative path without '..': %r"
+                                      % (field, value))
+        for pattern in governance.get("forbid-added-globs") or []:
+            if not _valid_glob(pattern):
+                raise ConfigError("verify-policy.test-governance.forbid-added-globs contains invalid repo glob: %r" % pattern)
+        for regex in governance.get("forbid-added-name-patterns") or []:
+            try:
+                re.compile(regex)
+            except re.error as exc:
+                raise ConfigError("verify-policy.test-governance.forbid-added-name-patterns contains invalid regex %r: %s"
+                                  % (regex, exc))
     scope = policy.get("scope")
     if isinstance(scope, dict) and "production-exclude" in scope:
         if "production-exclude" in policy and policy["production-exclude"] != _VERIFY_DEFAULTS["production-exclude"]:

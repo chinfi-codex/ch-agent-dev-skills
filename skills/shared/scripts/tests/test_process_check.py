@@ -500,6 +500,99 @@ class ProcessCheckV2Test(unittest.TestCase):
         code, out = self.check("ticket")
         self.assertEqual(code, 0, out)
 
+    def _enable_semantic_governance(self, **gov_overrides):
+        gov_lines = [
+            "  test-governance:",
+            "    mode: semantic-tiered",
+            "    allow-append-without-review: true",
+            "    allow-declared-retire: true",
+            "    require-red-on-append: true",
+            "    max-new-test-files-per-ticket: 1",
+            "    transient-dir: tests/transient",
+        ]
+        for k, v in gov_overrides.items():
+            gov_lines.append("    %s: %s" % (k, v))
+        text = self.config.read_text(encoding="utf-8").replace(
+            "  test-change: [tests/**]",
+            "  test-change: [tests/**]\n" + "\n".join(gov_lines),
+        )
+        self.config.write_text(text, encoding="utf-8")
+
+    def test_semantic_governance_append_only_requires_red_and_skips_review_mapping(self):
+        self._enable_semantic_governance()
+        (self.root / "tests/test_existing.py").write_text(
+            "import unittest\nclass OldTest(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(1, 1)\n",
+            encoding="utf-8",
+        )
+        sh(self.root, "git", "checkout", "-q", "main")
+        (self.root / "tests/test_existing.py").write_text(
+            "import unittest\nclass OldTest(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(1, 1)\n",
+            encoding="utf-8",
+        )
+        sh(self.root, "git", "commit", "-qam", "structured base test")
+        sh(self.root, "git", "checkout", "-qB", "feat/demo-issue-001", "main")
+        (self.root / "src/a.py").write_text("a = 1\na = 2\n", encoding="utf-8")
+        (self.root / "tests/test_existing.py").write_text(
+            "import unittest\nclass OldTest(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(1, 1)\n"
+            "    def test_b(self):\n        self.assertEqual(2, 2)\n",
+            encoding="utf-8",
+        )
+        sh(self.root, "git", "commit", "-qam", "append test_b")
+        self.context = tc.create_context(self.issue, self.root, self.context_path)
+        self.run_verify("implementer")
+        # Without red record for appended test -> FAIL
+        code, out = self.check("ticket")
+        self.assertEqual(code, 1, out)
+        self.assertIn("lack verify_issue red", out)
+
+        # Record red with --selector -> PASS without REVIEW
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = vi.main([
+                "red", "--issue", str(self.issue), "--repo", str(self.root),
+                "--id", "red-append", "--command", 'python3 -I -c "assert False, \'boom\'"',
+                "--test-path", "tests/test_existing.py", "--selector", "OldTest::test_b",
+                "--host", "zcode", "--agent", "development", "--session", "impl-session",
+                "--model", "provider/dev", "--effort", "medium",
+            ])
+        self.assertEqual(rc, 0)
+        self.run_verify("implementer")
+        code, out = self.check("ticket")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("[REVIEW] test-change", out)
+        payload = json.loads((self.impl / "process-check-ticket.json").read_text(encoding="utf-8"))
+        self.assertEqual(payload["test-metrics"]["appended"], 1)
+        self.assertEqual(payload["test-disposition"][0]["category"], "append-only")
+
+    def test_semantic_governance_allows_declared_retire_and_blocks_undeclared_delete(self):
+        self._enable_semantic_governance()
+        self.spec.write_text(
+            "---\nstatus: 已确认（待拆解）\nspec-tree-version: 1\n---\n# Spec\n\n"
+            "### 3.1 模块拆解\n\n```text\n<repo>/\n"
+            "  src/a.py [修改] a\n"
+            "  tests/test_existing.py [删除] 随旧能力退役删除\n"
+            "```\n",
+            encoding="utf-8",
+        )
+        # Re-write issue with matching slice
+        import spec_tree as st
+        st.slice_issue(self.issue, self.root)
+        (self.root / "tests/test_existing.py").unlink()
+        sh(self.root, "git", "commit", "-qam", "retire old test")
+        self.context = tc.create_context(self.issue, self.root, self.context_path)
+        self.run_verify("implementer")
+        code, out = self.check("ticket")
+        self.assertEqual(code, 0, out)
+        payload = json.loads((self.impl / "process-check-ticket.json").read_text(encoding="utf-8"))
+        self.assertEqual(payload["test-metrics"]["deleted_declared"], 1)
+        self.assertEqual(payload["test-disposition"][0]["category"], "declared-retire")
+
+        # Undeclared deletion of another test -> FAIL
+        (self.root / "tests/test_fast.py").unlink()
+        sh(self.root, "git", "commit", "-qam", "undeclared delete")
+        code2, out2 = self.check("ticket")
+        self.assertEqual(code2, 1, out2)
+        self.assertIn("denied unless declared", out2)
+
 
 if __name__ == "__main__":
     unittest.main()
