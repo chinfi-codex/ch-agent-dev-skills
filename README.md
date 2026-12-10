@@ -20,7 +20,7 @@
 
 ## 仓库结构
 
-skills/ 下每个 skill 一个目录：SKILL.md.tmpl 是源码，SKILL.md 是生成物；shared/fragments/ 构建时内联，shared/templates/ 运行时读取。改后先用 `node --experimental-strip-types skills/scripts/gen-skill-docs.ts` 显式生成，再用 `--check` 只读核对。`bash ./sync.sh` 只在检查通过后平铺分发到 Claude Code / Kimi Code / Codex / Grok CLI / Antigravity / DeepSeek Harness（DSH），不会隐式重写生成物；同时为 CC / Codex 安装按 docs/dev 阶段自动命名顶层 session 的 hooks（合并且保留已有配置）。
+skills/ 下每个 skill 一个目录：SKILL.md.tmpl 是源码，SKILL.md 是生成物；shared/fragments/ 构建时内联，shared/templates/ 运行时读取。改后先用 `node --experimental-strip-types skills/scripts/gen-skill-docs.ts` 显式生成，再用 `--check` 只读核对。`bash ./sync.sh` 只在检查通过后平铺分发到 Claude Code / Kimi Code / Codex / Grok CLI / Antigravity / DeepSeek Harness（DSH），不会隐式重写生成物，也不再安装任何宿主 hooks。
 
 ### Orca 专用协调入口
 

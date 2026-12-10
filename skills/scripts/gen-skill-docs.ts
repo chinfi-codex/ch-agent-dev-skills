@@ -21,6 +21,7 @@ const fragmentMap: Record<string, string> = {
   REVIEW_METHOD: "review-method.md",
   GLOSSARY: "glossary.md",
   GLOSSARY_DEV: "glossary-dev.md",
+  PROJECT_INTENT: "project-intent.md",
   GRILLING: "grilling.md",
   DEV_ARTIFACT_PATHS: "dev-artifact-paths.md",
   DEV_CONFIG: "dev-config.md",

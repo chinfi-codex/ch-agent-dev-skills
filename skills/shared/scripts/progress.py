@@ -668,49 +668,12 @@ def collect_branches(repo, main, inspect=True):
     return branches
 
 
-# ---------- 跨 agent 实时绑定（各宿主 session-title 状态） ----------
-
-SESSION_STATE_FILES = {
-    "claude": ".claude/session-title.json",
-    "codex": ".codex/session-title.json",
-    "zcode": ".zcode/cli/session-title.json",
-    "deepseek": ".dsh/session-title.json",
-}
+# ---------- 跨 agent 实时绑定（旧 session-title 绑定机制已下线） ----------
 
 
 def load_session_bindings(repo):
-    """读取四个宿主的会话命名状态，返回绑定到本仓的会话列表。"""
-    repo = str(Path(repo).resolve())
-    out = []
-    for host, rel in SESSION_STATE_FILES.items():
-        try:
-            data = json.loads((Path.home() / rel).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        for sid, v in (data.get("sessions") or {}).items():
-            if v.get("released_at"):
-                continue
-            r = str(v.get("repo_root") or v.get("repo") or "")
-            worktree = str(v.get("worktree") or "")
-            if r != repo and not r.startswith(repo + "/") and not worktree.startswith(repo + "/"):
-                continue
-            issue_path = str(v.get("issue") or "")
-            mi = ISSUE_ID_RE.search(Path(issue_path).stem) if issue_path else None
-            feat = str(v.get("feature") or "")
-            feat_short = feat.split("features/", 1)[-1] if "features/" in feat else feat
-            out.append({
-                "session_id": sid,
-                "host": host,
-                "role": v.get("role") or "",
-                "paused": bool(v.get("paused")),
-                "feature": feat_short,
-                "issue": mi.group(0).lower() if mi else None,
-                "repo_root": r, "worktree": worktree or None,
-                "branch": v.get("branch"), "revision": v.get("revision", 0),
-                "bound_at": v.get("bound_at"), "last_seen": v.get("last_seen"),
-                "title": v.get("last_title", ""),
-            })
-    return out
+    """旧 session-title.json 绑定机制已下线，保留空返回以兼容既有调用方。"""
+    return []
 
 
 def resolve_ticket(tix_multi, iid, hint):

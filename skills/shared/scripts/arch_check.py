@@ -160,7 +160,7 @@ def _skip_dir(name: str) -> bool:
     return name in SKIP_DIRS or name.startswith(".")
 
 
-def _revision_python_files(repo: Path, revision: str) -> List[str]:
+def _revision_all_files(repo: Path, revision: str) -> List[str]:
     result = _git(repo, "ls-tree", "-r", "--name-only", "-z", revision)
     if result.returncode != 0:
         raise InputError("cannot list revision %s: %s" % (revision, result.stderr.decode("utf-8", "replace").strip()))
@@ -169,25 +169,29 @@ def _revision_python_files(repo: Path, revision: str) -> List[str]:
         if not raw:
             continue
         path = raw.decode("utf-8", "replace")
-        if not path.endswith(PYTHON_SUFFIX):
-            continue
         if any(_skip_dir(part) for part in PurePosixPath(path).parts[:-1]):
             continue
         files.append(path)
     return sorted(files)
 
 
-def _worktree_python_files(repo: Path) -> List[str]:
+def _worktree_all_files(repo: Path) -> List[str]:
     files = []
     for directory, dirs, names in os.walk(str(repo), followlinks=False):
         dirs[:] = [name for name in dirs if not _skip_dir(name)]
         for name in names:
-            if not name.endswith(PYTHON_SUFFIX):
-                continue
             path = Path(directory) / name
             if path.is_file():
                 files.append(path.relative_to(repo).as_posix())
     return sorted(files)
+
+
+def _revision_python_files(repo: Path, revision: str) -> List[str]:
+    return [path for path in _revision_all_files(repo, revision) if path.endswith(PYTHON_SUFFIX)]
+
+
+def _worktree_python_files(repo: Path) -> List[str]:
+    return [path for path in _worktree_all_files(repo) if path.endswith(PYTHON_SUFFIX)]
 
 
 def _read_blobs(repo: Path, revision: str, paths: Sequence[str]) -> Dict[str, bytes]:
@@ -309,6 +313,16 @@ def validate_rules(rules: Dict[str, Any]) -> List[str]:
                 _safe_glob(pattern, "group %s path" % ident)
             except InputError as exc:
                 errors.append(str(exc))
+        lifecycle = group.get("lifecycle", "active")
+        if lifecycle == "deprecated" and not (group.get("replaced_by") or group.get("tombstone_reason")):
+            errors.append("group %s has lifecycle=deprecated and must specify replaced_by or tombstone_reason" % ident)
+        if lifecycle == "removed" and not group.get("tombstone_reason"):
+            errors.append("group %s has lifecycle=removed and must specify tombstone_reason" % ident)
+    for group in rules["groups"]:
+        if "allow_importers" in group:
+            errors.extend(_validate_group_selector(
+                group["allow_importers"], groups, "group %s allow_importers" % group["id"], allow_empty=True,
+            ))
     for root in rules["source_roots"]:
         if root == ".":
             continue
@@ -600,12 +614,148 @@ def _call_findings(
 
 
 
+def _diff_changes_since_base(repo: Path, base: str, head: str, worktree: bool) -> Tuple[List[str], List[str]]:
+    """Return (added_paths, modified_paths) relative to base."""
+    args = ["diff", "--name-status", "-z", base] if worktree else ["diff", "--name-status", "-z", base, head]
+    result = _git(repo, *args)
+    if result.returncode != 0:
+        raise InputError("cannot diff against base %s: %s" % (base, result.stderr.decode("utf-8", "replace").strip()))
+    added: List[str] = []
+    modified: List[str] = []
+    tokens = result.stdout.split(b"\0")
+    i = 0
+    while i < len(tokens):
+        status_b = tokens[i]
+        i += 1
+        if not status_b:
+            continue
+        status = status_b.decode("utf-8", "replace")
+        if status.startswith(("R", "C")):
+            if i + 1 < len(tokens):
+                new_path = tokens[i + 1].decode("utf-8", "replace")
+                added.append(new_path)
+            i += 2
+        else:
+            if i < len(tokens):
+                path = tokens[i].decode("utf-8", "replace")
+                if status == "A":
+                    added.append(path)
+                elif status == "M":
+                    modified.append(path)
+            i += 1
+    if worktree:
+        untracked = _git(repo, "ls-files", "--others", "--exclude-standard", "-z")
+        if untracked.returncode == 0:
+            for raw in untracked.stdout.split(b"\0"):
+                if raw:
+                    added.append(raw.decode("utf-8", "replace"))
+    return sorted(set(added)), sorted(set(modified))
+
+
+def _lifecycle_findings(
+    repo: Path,
+    all_files: Sequence[str],
+    forwarded: Sequence[Tuple[str, str, int, str]],
+    group_by_path: Dict[str, Optional[str]],
+    groups: Sequence[Dict[str, Any]],
+    head: str,
+    worktree: bool,
+    base: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    findings: List[Dict[str, Any]] = []
+    groups_by_id = {g["id"]: g for g in groups}
+
+    # 1. Removed group tombstone resurrection (language-agnostic)
+    for group in groups:
+        if group.get("lifecycle", "active") != "removed":
+            continue
+        reason = group.get("tombstone_reason") or "module removed"
+        replaced = group.get("replaced_by")
+        remediation = "Step 1: delete the resurrected file under removed group `%s` (%s).\nStep 2: %s" % (
+            group["id"],
+            reason,
+            ("migrate to `%s` instead." % replaced) if replaced else "do not recreate removed modules.",
+        )
+        for path in all_files:
+            if _matches_any(path, group["paths"]):
+                findings.append(_finding(
+                    "lifecycle-removed", "error", path, 1,
+                    "removed group %s resurrected (%s)" % (group["id"], reason),
+                    remediation,
+                ))
+
+    # 2. Deprecated & frozen cross-group imports
+    for source, target, line, name in forwarded:
+        from_group = group_by_path.get(source)
+        to_group = group_by_path.get(target)
+        if not to_group or from_group == to_group:
+            continue
+        target_meta = groups_by_id.get(to_group) or {}
+        lifecycle = target_meta.get("lifecycle", "active")
+        if lifecycle not in ("deprecated", "frozen"):
+            continue
+        allowed = set(target_meta.get("allow_importers") or ())
+        if from_group and from_group in allowed:
+            continue
+        replaced = target_meta.get("replaced_by")
+        reason = target_meta.get("tombstone_reason") or ""
+        hint = ("migrate import to `%s`" % replaced) if replaced else (reason or "avoid adding dependencies on this group")
+        if lifecycle == "deprecated":
+            findings.append(_finding(
+                "lifecycle-deprecated", "error", source, line,
+                "%s imports deprecated group %s (%s)%s" % (
+                    from_group or "<ungrouped>", to_group, name,
+                    ("; replaced_by: %s" % replaced) if replaced else "",
+                ),
+                "Step 1: remove import of deprecated group `%s`.\nStep 2: %s." % (to_group, hint),
+            ))
+        elif lifecycle == "frozen":
+            findings.append(_finding(
+                "lifecycle-frozen", "warn", source, line,
+                "%s imports frozen group %s (%s)" % (from_group or "<ungrouped>", to_group, name),
+                "Step 1: confirm whether dependency on frozen group `%s` is strictly required.\nStep 2: %s." % (to_group, hint),
+            ))
+
+    # 3. Frozen group incremental diff guard when --base is supplied
+    if base:
+        frozen_groups = [g for g in groups if g.get("lifecycle", "active") == "frozen"]
+        if frozen_groups:
+            added, modified = _diff_changes_since_base(repo, base, head, worktree)
+            for path in added:
+                for group in frozen_groups:
+                    if _matches_any(path, group["paths"]):
+                        replaced = group.get("replaced_by")
+                        findings.append(_finding(
+                            "lifecycle-frozen-add", "error", path, 1,
+                            "new file added inside frozen group %s" % group["id"],
+                            "Step 1: remove the new file from frozen group `%s`.\nStep 2: %s" % (
+                                group["id"],
+                                ("add new functionality in `%s` instead." % replaced) if replaced else "frozen groups only accept critical bugfixes.",
+                            ),
+                        ))
+                        break
+            for path in modified:
+                for group in frozen_groups:
+                    if _matches_any(path, group["paths"]):
+                        findings.append(_finding(
+                            "lifecycle-frozen-mod", "warn", path, 1,
+                            "existing file modified inside frozen group %s" % group["id"],
+                            "Step 1: verify this change is a critical bugfix only.\nStep 2: move new features to the replacement module.",
+                        ))
+                        break
+    return findings
+
+
 def _analyze(
     repo: Path,
     files: Sequence[str],
     blobs: Dict[str, bytes],
     rules: Dict[str, Any],
     revision_label: str,
+    all_files: Optional[Sequence[str]] = None,
+    head: str = "HEAD",
+    worktree: bool = False,
+    base: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     findings: List[Dict[str, Any]] = []
     infos: List[str] = []
@@ -657,6 +807,16 @@ def _analyze(
                     rule["comment"],
                 ))
     findings.extend(_cycle_findings(edges, edge_example, rules["rules"]["cycles"]))
+    findings.extend(_lifecycle_findings(
+        repo,
+        all_files if all_files is not None else files,
+        forwarded,
+        group_by_path,
+        groups,
+        head,
+        worktree,
+        base=base,
+    ))
     for path, tree in parsed.items():
         group = group_by_path.get(path)
         findings.extend(_call_findings(path, tree, group, source_roots, rules["rules"]["banned_calls"]))
@@ -691,6 +851,7 @@ def check_repo(
     head: str = "HEAD",
     rules: Optional[Dict[str, Any]] = None,
     worktree: bool = False,
+    base: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
     repo = _resolve_repo(repo)
     if rules is None:
@@ -701,11 +862,18 @@ def check_repo(
     errors = validate_rules(rules)
     if errors:
         raise InputError("; ".join(errors))
-    files = _worktree_python_files(repo) if worktree else _revision_python_files(repo, head)
-    if not files:
+    all_files = _worktree_all_files(repo) if worktree else _revision_all_files(repo, head)
+    files = [path for path in all_files if path.endswith(PYTHON_SUFFIX)]
+    has_lifecycle_groups = any(g.get("lifecycle", "active") in ("removed", "frozen") for g in rules.get("groups") or ())
+    if not files and not has_lifecycle_groups:
         return [], ["no Python files found; arch-check skipped"], rules
     blobs = _revision_blobs(repo, head, files, worktree)
-    findings, infos = _analyze(repo, files, blobs, rules, "working tree" if worktree else head)
+    findings, infos = _analyze(
+        repo, files, blobs, rules, "working tree" if worktree else head,
+        all_files=all_files, head=head, worktree=worktree, base=base,
+    )
+    if not files:
+        infos.append("no Python files found; ran language-agnostic lifecycle checks only")
     if not worktree:
         if _git(repo, "cat-file", "-e", "%s:%s" % (head, LEGACY_GRAPH_REL)).returncode == 0:
             infos.append("%s exists but is no longer read; delete it after creating %s" % (LEGACY_GRAPH_REL, RULES_REL))
@@ -735,9 +903,23 @@ def render_guide(rules: Dict[str, Any]) -> bytes:
         lines.append("")
     groups = rules.get("groups") or []
     if groups:
-        lines.extend(["| 模块组 | 层级 | 路径 |", "|---|---|---|"])
-        for g in groups:
-            lines.append("| `%s` | `%s` | `%s` |" % (g.get("id", ""), g.get("layer", ""), ", ".join(g.get("paths") or [])))
+        has_lifecycle = any(g.get("lifecycle", "active") != "active" for g in groups)
+        if has_lifecycle:
+            lines.extend(["| 模块组 | 层级 | 状态 | 路径 | 替代 / 说明 |", "|---|---|---|---|---|"])
+            for g in groups:
+                note_parts = []
+                if g.get("replaced_by"):
+                    note_parts.append("replaced_by: `%s`" % g["replaced_by"])
+                if g.get("tombstone_reason"):
+                    note_parts.append(str(g["tombstone_reason"]))
+                lines.append("| `%s` | `%s` | `%s` | `%s` | %s |" % (
+                    g.get("id", ""), g.get("layer", ""), g.get("lifecycle", "active"),
+                    ", ".join(g.get("paths") or []), "; ".join(note_parts) or "—",
+                ))
+        else:
+            lines.extend(["| 模块组 | 层级 | 路径 |", "|---|---|---|"])
+            for g in groups:
+                lines.append("| `%s` | `%s` | `%s` |" % (g.get("id", ""), g.get("layer", ""), ", ".join(g.get("paths") or [])))
         lines.append("")
     forbidden = (rules.get("rules") or {}).get("forbidden") or []
     if forbidden:
@@ -911,7 +1093,7 @@ def _run_check(args) -> int:
         if errors:
             print("ERROR: " + "; ".join(errors), file=sys.stderr)
             return 2
-        findings, infos, _ = check_repo(repo, args.head, rules=rules, worktree=args.worktree)
+        findings, infos, _ = check_repo(repo, args.head, rules=rules, worktree=args.worktree, base=args.base)
         guide_errors = render_guide_check(repo, args.head, rules, worktree=args.worktree)
         for error in guide_errors:
             findings.append(_finding(
@@ -1023,6 +1205,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     check_p = sub.add_parser("check")
     common(check_p)
+    check_p.add_argument("--base", default=None, help="基准 revision，用于检测 frozen 组增量新增/修改")
     check_p.add_argument("--json")
     check_p.add_argument("--strict", action="store_true")
     check_p.set_defaults(func=_run_check)

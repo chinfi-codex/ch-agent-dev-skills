@@ -1,4 +1,4 @@
-# v2 目前仅支持 macOS / Linux（POSIX flock 与 dev 软链）。
+﻿# v2 目前仅支持 macOS / Linux（POSIX flock 与 dev 软链）。
 # Windows 不使用本脚本分发：配置、锁与清理必须 fail closed，不能伪装成可用。
 $ErrorActionPreference = "Stop"
 if ($env:OS -eq "Windows_NT" -or $PSVersionTable.Platform -eq "Win32NT") {
@@ -17,7 +17,7 @@ if ($PythonCache) {
   exit 1
 }
 
-$FlatItems = @("ceo-office","pd-plan","issue","prd","pd-review","review","how","why","orca","tech-spec","issue-split","implement","ai-review","setup-dev","prototype","handoff","shared")
+$FlatItems = @("ceo-office","pd-plan","issue","prd","pd-review","review","how","why","recall","orca","tech-spec","issue-split","implement","ai-review","setup-dev","prototype","handoff","shared")
 
 function Sync-Flat($TargetRoot) {
   New-Item -ItemType Directory -Force $TargetRoot | Out-Null
@@ -48,12 +48,3 @@ if (Test-Path "$HOME/.gemini/antigravity") { Sync-Flat "$HOME/.gemini/antigravit
 $DSHRoot = Join-Path $HOME ".dsh"
 if ($env:DSH_HOME) { $DSHRoot = $env:DSH_HOME }
 if (Test-Path $DSHRoot) { Sync-Flat (Join-Path $DSHRoot "skills") } else { Write-Host "skip: $DSHRoot 不存在（宿主未安装）" }
-
-# 安装 Claude Code / Codex session 自动命名 hooks；合并配置，不覆盖已有 hooks。
-function Install-TitleHooks($HostName, $TargetRoot) {
-  $ScriptDir = Join-Path $TargetRoot "shared\scripts"
-  python (Join-Path $ScriptDir "install_host_hooks.py") --host $HostName --script (Join-Path $ScriptDir "session_title.py")
-  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-}
-if (Test-Path "$HOME\.claude") { Install-TitleHooks "claude" "$HOME\.claude\skills" }
-if (Test-Path "$HOME\.codex") { Install-TitleHooks "codex" "$HOME\.codex\skills" }

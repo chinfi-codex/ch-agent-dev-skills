@@ -244,6 +244,83 @@ class ArchCheckTest(unittest.TestCase):
         worktree_findings, _infos, _ = ac.check_repo(self.root, rules=value, worktree=True)
         self.assertTrue(any(item["rule"] == "model-no-upward" for item in worktree_findings))
 
+    def test_lifecycle_validation_and_deprecated_removed_frozen(self):
+        # 1) Validation checks
+        bad_dep = rules()
+        bad_dep["groups"][1]["lifecycle"] = "deprecated"
+        self.assertTrue(any("replaced_by" in e for e in ac.validate_rules(bad_dep)))
+
+        bad_rem = rules()
+        bad_rem["groups"][1]["lifecycle"] = "removed"
+        self.assertTrue(any("tombstone_reason" in e for e in ac.validate_rules(bad_rem)))
+
+        bad_allow = rules()
+        bad_allow["groups"][1]["lifecycle"] = "deprecated"
+        bad_allow["groups"][1]["replaced_by"] = "model"
+        bad_allow["groups"][1]["allow_importers"] = ["ghost"]
+        self.assertTrue(any("unknown group" in e for e in ac.validate_rules(bad_allow)))
+
+        # 2) Deprecated blocks non-whitelisted importer, allows whitelisted importer
+        self.write("app/controllers/x.py", "from app.services.y import run\n")
+        dep = rules()
+        dep["groups"][1]["lifecycle"] = "deprecated"
+        dep["groups"][1]["replaced_by"] = "service_v2"
+        dep["groups"][1]["tombstone_reason"] = "migrated to v2"
+        self.assertEqual(ac.validate_rules(dep), [])
+        findings, _infos, _ = ac.check_repo(self.root, rules=dep, worktree=True)
+        dep_hits = [f for f in findings if f["rule"] == "lifecycle-deprecated"]
+        self.assertEqual(len(dep_hits), 1)
+        self.assertEqual(dep_hits[0]["severity"], "error")
+        self.assertIn("service_v2", dep_hits[0]["message"])
+
+        dep["groups"][1]["allow_importers"] = ["controller"]
+        findings, _infos, _ = ac.check_repo(self.root, rules=dep, worktree=True)
+        self.assertFalse(any(f["rule"] == "lifecycle-deprecated" for f in findings))
+
+        # 3) Removed tombstone blocks resurrected files (even non-Python)
+        rem = rules()
+        rem["groups"].append({
+            "id": "legacy_cron",
+            "paths": ["app/legacy_cron/**"],
+            "layer": "domain",
+            "description": "removed legacy cron",
+            "lifecycle": "removed",
+            "replaced_by": "service",
+            "tombstone_reason": "legacy cron deleted in v2",
+        })
+        self.assertEqual(ac.validate_rules(rem), [])
+        findings, _infos, _ = ac.check_repo(self.root, rules=rem, worktree=True)
+        self.assertFalse(any(f["rule"] == "lifecycle-removed" for f in findings))
+        self.write("app/legacy_cron/job.txt", "resurrected\n")
+        findings, _infos, _ = ac.check_repo(self.root, rules=rem, worktree=True)
+        rem_hits = [f for f in findings if f["rule"] == "lifecycle-removed"]
+        self.assertEqual(len(rem_hits), 1)
+        self.assertEqual(rem_hits[0]["severity"], "error")
+        self.assertIn("legacy cron deleted in v2", rem_hits[0]["message"])
+
+        # 4) Frozen group + --base diff: new file -> error, modified file -> warn
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "user.email", "a@b"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "user.name", "a"], cwd=self.root, check=True)
+        (self.root / "app/legacy_cron/job.txt").unlink()
+        frz = rules()
+        frz["groups"][2]["lifecycle"] = "frozen"
+        frz["groups"][2]["replaced_by"] = "model_v2"
+        (self.root / "docs").mkdir(exist_ok=True)
+        (self.root / "docs/ARCH-CHECK.json").write_text(json.dumps(frz), encoding="utf-8")
+        guide = ac.render_guide(frz).decode("utf-8")
+        self.assertIn("`frozen`", guide)
+        self.assertIn("replaced_by: `model_v2`", guide)
+        subprocess.run(["git", "add", "-A"], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "base"], cwd=self.root, check=True)
+        base_rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+
+        self.write("app/model/z.py", "def ok(): return 2\n")
+        self.write("app/model/new_feature.py", "def extra(): return 3\n")
+        findings, _infos, _ = ac.check_repo(self.root, rules=frz, worktree=True, base=base_rev)
+        self.assertTrue(any(f["rule"] == "lifecycle-frozen-add" and f["severity"] == "error" for f in findings))
+        self.assertTrue(any(f["rule"] == "lifecycle-frozen-mod" and f["severity"] == "warn" for f in findings))
+
 
 if __name__ == "__main__":
     unittest.main()

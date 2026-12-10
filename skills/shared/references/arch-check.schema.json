@@ -201,7 +201,11 @@
           "items": {"type": "string", "minLength": 1}
         },
         "layer": {"type": "string", "minLength": 1},
-        "description": {"type": "string", "minLength": 1}
+        "description": {"type": "string", "minLength": 1},
+        "lifecycle": {"enum": ["active", "frozen", "deprecated", "removed"]},
+        "replaced_by": {"type": "string", "minLength": 1},
+        "allow_importers": {"$ref": "#/definitions/groups_selector"},
+        "tombstone_reason": {"type": "string", "minLength": 1}
       }
     },
     "groups_selector": {

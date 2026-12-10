@@ -143,6 +143,26 @@ class SkillInjectionTest(unittest.TestCase):
         for term in ("spec_tier", "### 1.2 需求覆盖映射表", "刻意不做的设计", "跨模块硬约束", "关键守卫谓词"):
             self.assertIn(term, tech_tpl)
 
+    def test_project_intent_and_recall_are_wired(self):
+        generator = (SKILLS / "scripts" / "gen-skill-docs.ts").read_text(encoding="utf-8")
+        self.assertIn('PROJECT_INTENT: "project-intent.md"', generator)
+        self.assertTrue((SKILLS / "shared" / "fragments" / "project-intent.md").is_file())
+        self.assertTrue((SKILLS / "shared" / "templates" / "project-intent.md").is_file())
+        for name in ("ceo-office", "pd-plan", "prd", "issue", "tech-spec", "ai-review", "review"):
+            template = (SKILLS / name / "SKILL.md.tmpl").read_text(encoding="utf-8")
+            self.assertIn("{{PROJECT_INTENT}}", template, name)
+
+        sh = (REPO / "sync.sh").read_text(encoding="utf-8")
+        ps1 = (REPO / "sync.ps1").read_text(encoding="utf-8")
+        self.assertRegex(sh, r"FLAT_ITEMS=\([^\n]*\brecall\b")
+        self.assertIn('"recall"', ps1)
+        recall = (SKILLS / "recall" / "SKILL.md.tmpl").read_text(encoding="utf-8")
+        self.assertIn("session_recall.py", recall)
+        self.assertIn("intent_distill.py", recall)
+        self.assertIn("references/intent-distill-prompt.md", recall)
+        self.assertIn("不依赖 `session-title.json`", recall)
+        self.assertTrue((SKILLS / "recall" / "references" / "intent-distill-prompt.md").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

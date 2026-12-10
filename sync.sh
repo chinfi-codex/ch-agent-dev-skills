@@ -20,7 +20,7 @@ if find "$PACK" \( -type d -name __pycache__ -o -type f -name '*.py[cod]' \) -pr
   exit 1
 fi
 
-FLAT_ITEMS=(ceo-office pd-plan issue prd pd-review review how why orca tech-spec issue-split implement ai-review setup-dev prototype handoff shared)
+FLAT_ITEMS=(ceo-office pd-plan issue prd pd-review review how why recall orca tech-spec issue-split implement ai-review setup-dev prototype handoff shared)
 
 sync_flat() {
   local target_root="$1"
@@ -75,13 +75,3 @@ if [ -d "$DSH_ROOT" ]; then
 else
   echo "skip: $DSH_ROOT 不存在（宿主未安装）"
 fi
-
-# 安装 Claude Code / Codex session 自动命名 hooks；合并配置，不覆盖已有 hooks。
-install_title_hooks() {
-  local host="$1"
-  local target_root="$2"
-  python3 "$target_root/shared/scripts/install_host_hooks.py" \
-    --host "$host" --script "$target_root/shared/scripts/session_title.py"
-}
-if [ -d "$HOME/.claude" ]; then install_title_hooks claude "$HOME/.claude/skills"; fi
-if [ -d "$HOME/.codex" ]; then install_title_hooks codex "$HOME/.codex/skills"; fi

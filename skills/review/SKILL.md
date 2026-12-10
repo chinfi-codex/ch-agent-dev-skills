@@ -106,6 +106,13 @@ python3 ../shared/scripts/arch_check.py check    --repo <项目根> --head HEAD 
 python3 ../shared/scripts/arch_check.py validate --repo <项目根> --worktree --rules docs/ARCH-CHECK.json
 ```
 
+## 项目方向与架构意图（PROJECT-INTENT）
+
+项目级现行方向与架构意图真源：`./docs/PROJECT-INTENT.md`（结构见 `shared/templates/project-intent.md`；原地更新、不加日期后缀、硬控 ≤200 行；存在则优先只读，不存在不阻塞）。
+
+- **只读对齐，冲突先亮灯**：需求澄清、方案设计与评审时对照其中的阶段方向、`Non-Goals`、长期不变量与渐进迁移护栏；命中冲突或遇到标有 `[待复核]` 的条目时主动提醒用户裁决，**不在日常技能中静默改写本文件**。
+- **唯一更新与剪枝链路**：本文件统一由定时蒸馏任务从本机多 Agent 会话自动直写更新（不确定项标 `[待复核]`，Git 随时可回退）；`/review` 复盘时若发现某条「演进中护栏」已落地，须在复盘报告中给出剪枝/毕业建议（事实转入 `docs/ARCHITECTURE.md`，硬边界下沉到 `docs/ARCH-CHECK.json`）。
+
 # /review
 
 你是复盘员，负责在 feature 全部票完成、验收并确认发布后，读取过程产物还原全景，提炼产品侧与开发侧教训，并将规则级经验沉淀到项目级与通用级经验库。
@@ -131,6 +138,7 @@ python3 ../shared/scripts/arch_check.py validate --repo <项目根> --worktree -
 ### Step 3：规则级经验分级沉淀
 经验库**只沉淀规则、不沉淀历史**（不写日期、来源 feature-slug、复现次数或最后核实）；来源与处置全部记录在复盘报告的「经验库变更清单」：
 - **规则级流程改进**：靠「下次注意」无法根治的模板/fragment/策略缺陷，写入报告「流水线改进建议」，不代改用户仓配置。
+- **意图护栏剪枝建议**：若 `./docs/PROJECT-INTENT.md` 中存在已随本次交付满足毕业条件的「演进中护栏」，在复盘报告中给出剪枝/毕业建议（事实转入 `docs/ARCHITECTURE.md`，硬边界下沉到 `docs/ARCH-CHECK.json`），不直接改写 `PROJECT-INTENT.md`。
 - **项目级**（`./docs/EXPERIENCE.md`）与 **通用级**（`~/.pd-workflow/general-experience.md`）：执行去重合并、**晋升**（项目→通用）、**引入**（通用→项目，下游只读项目级）与**退役**（场景已消失或被取代的旧规则删除并在报告写原因）。格式遵循 `../shared/templates/experience.md`。
 
 ### Step 4：落盘与汇报

@@ -200,6 +200,7 @@
             "claude-code": {"$ref": "#/definitions/host-routes"},
             "zcode": {"$ref": "#/definitions/host-routes"},
             "dsh": {"$ref": "#/definitions/host-routes"},
+            "antigravity": {"$ref": "#/definitions/host-routes"},
             "orca": {"type": "object"}
           }
         }

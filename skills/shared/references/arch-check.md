@@ -129,6 +129,7 @@
 | `types` | 类行数 > `max_lines` | 按 AST 的 `end_lineno - lineno + 1` |
 | `comments` | 注释掉的代码、TODO / 空占位、连续长注释、超长 docstring、复述代码 | `commented_code` / `placeholder` / `long_line` / `long_docstring` 较确定；`restating` 是启发式，默认 warn |
 | `duplication` | 归一化行滑窗重复率 > `max_rate` | 默认窗口 `min_lines` 行；启发式，建议先 warn |
+| `lifecycle`（组级可选字段） | `deprecated` 跨组 import 报 `error`；`frozen` 跨组 import 报 `warn`（配合 `--base <rev>` 时新增文件报 `error`、改旧文件报 `warn`）；`removed` 路径复活任何源码文件报 `error`（语言无关） | `group` 可选 `lifecycle`（`active\|frozen\|deprecated\|removed`）、`replaced_by`、`allow_importers`、`tombstone_reason` |
 
 ## 门禁与豁免
 

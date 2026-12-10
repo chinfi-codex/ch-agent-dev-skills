@@ -14,7 +14,7 @@ if _SCRIPT_DIR not in sys.path:
 
 from process_check import InputError, read_first_yaml_block
 
-HOSTS = ("codex", "claude-code", "zcode", "dsh")
+HOSTS = ("codex", "claude-code", "zcode", "dsh", "antigravity")
 EXECUTION_HOSTS = HOSTS + ("orca",)
 TIERS = ("default", "escalated")
 EFFORTS = {"low", "medium", "high", "xhigh", "max", "ultra", "disabled", "enabled", "off"}
@@ -197,6 +197,10 @@ def resolve(dispatch: dict, host: str, role: str, tier: str = "default") -> dict
         native = {"model": route["model"], "thoughtLevel": route["effort"]}
         if context != "current-session":
             native["subagent_type"] = "development-escalated" if role == "development" and tier == "escalated" else config_role
+    elif host == "antigravity":
+        native = {"model": route["model"], "effort": route["effort"]}
+        if context != "current-session":
+            native["subagent_type"] = "development-escalated" if role == "development" and tier == "escalated" else config_role
     else:
         provider, model = _split_route(route)
         native = {"provider": provider, "model": model, "reasoningEffort" if context == "current-session" else "reasoning_effort": route["effort"]}
@@ -223,6 +227,8 @@ def render(dispatch: dict, host: str, dsh_profile: str = "headless") -> dict[str
     host_config = dispatch["hosts"][host]
     if host == "orca":
         raise ConfigError("Orca uses native worker-start, not static render")
+    if host == "antigravity":
+        raise ConfigError("Antigravity uses native subagent dispatch, not static render")
     supervisor = host_config["supervisor-review"]
     routes = {
         "supervisor-review": supervisor,

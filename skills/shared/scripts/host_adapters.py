@@ -28,6 +28,8 @@ ALIASES = {
     "dsh": "dsh",
     "codex": "codex",
     "zcode": "zcode",
+    "antigravity": "antigravity",
+    "agy": "antigravity",
     "orca": "orca",
 }
 STATE_HOST = {"claude-code": "claude", "codex": "codex", "dsh": "deepseek"}
@@ -135,19 +137,19 @@ def require_independent_review(host, config=None, probes=None):
     return result
 
 
-def _read_state(host):
-    import session_title
+def _read_state(host, probes=None):
+    """Legacy session-title.json bindings have been retired.
 
-    path = session_title.state_path(STATE_HOST[host])
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as exc:
-        raise HostCapabilityError("宿主会话状态不可读：%s" % exc)
-    if not isinstance(data, dict) or not isinstance(data.get("sessions") or {}, dict):
-        raise HostCapabilityError("宿主会话状态契约错误：%s" % path)
-    return data.get("sessions") or {}
+    Callers may still pass explicit observed session records via ``probes``
+    (keyed by canonical host or ``STATE_HOST[host]``).
+    """
+    if isinstance(probes, dict):
+        data = probes.get(host)
+        if data is None:
+            data = probes.get(STATE_HOST.get(host))
+        if isinstance(data, dict):
+            return data.get("sessions") if isinstance(data.get("sessions"), dict) else data
+    return {}
 
 
 def _same_path(left, right):
@@ -204,7 +206,7 @@ def session_resource_state(repo, subject, worktrees=(), config=None, probes=None
     sessions, blockers = [], []
     for host in HOSTS:
         try:
-            bindings = _read_state(host)
+            bindings = _read_state(host, probes=probes)
         except HostCapabilityError as exc:
             blockers.append(str(exc))
             continue

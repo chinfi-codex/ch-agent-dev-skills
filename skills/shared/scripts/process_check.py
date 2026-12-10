@@ -72,7 +72,7 @@ class InputError(Exception):
     pass
 
 
-# Compatibility parsing API for dispatch_config/feature_closeout/session_title.
+# Compatibility parsing API for dispatch_config/feature_closeout.
 # v2 policy itself calls agents_config/ticket_context directly and never parses
 # a second, permissive copy of ticket or config YAML.
 def parse_yaml_subset(text: str) -> dict:

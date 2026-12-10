@@ -47,14 +47,14 @@ allowed-tools:
 
 ```text
 ./docs/
-  GLOSSARY.md / ARCHITECTURE.md / ARCH-CHECK.json / EXPERIENCE.md
+  GLOSSARY.md / PROJECT-INTENT.md / ARCHITECTURE.md / ARCH-CHECK.json / EXPERIENCE.md
   project-memos/project-memo-YYYY-MM-DD.md
   decisions/decision-card-YYYY-MM-DD.md        # 仅写 Markdown 源，HTML 按需由脚本渲染
   features/<feature-module>/<feature-slug>/campaigns/<campaign-id>/
     <feature-summary>-{feature-brief|prd|change-request|pd-review-report|retro}-YYYY-MM-DD.md
 ```
 
-- `GLOSSARY.md`、`EXPERIENCE.md`、`ARCHITECTURE.md` 原地更新不加日期后缀。
+- `GLOSSARY.md`、`PROJECT-INTENT.md`、`EXPERIENCE.md`、`ARCHITECTURE.md` 原地更新不加日期后缀。
 - 阶段文档优先通过显式 `upstream` 引用消费；修订允许局部精准更新，重要版本迭代再新落日期文件。命名清晰可搜索，不用 `final-v2-latest`。
 
 ## 术语与数据口径（GLOSSARY）
@@ -64,6 +64,13 @@ allowed-tools:
 - **有歧义才介入**：正式文档使用表内标准术语；仅在用户说法与标准定义冲突或命中易混淆淘汰词时主动提醒裁决，不在日常对话中机械逐句复述纠偏。
 - **阶段末批量回写**：讨论中新确定的项目专属术语/口径/淘汰词，在阶段产出时一并回写 `./docs/GLOSSARY.md`（只收项目专属词与指标口径，不收通用编程词；下游文档直接引用术语表，不再重复抄录「术语与数据口径」专节）。
 - **模块归档开放协作**：「feature-module 归档」节记录模块名、一句话说明与成员 `feature-slug`；`/pd-plan` 与棕地首次变更的 `/issue` 均可在用户确认后登记新模块或归属。
+
+## 项目方向与架构意图（PROJECT-INTENT）
+
+项目级现行方向与架构意图真源：`./docs/PROJECT-INTENT.md`（结构见 `shared/templates/project-intent.md`；原地更新、不加日期后缀、硬控 ≤200 行；存在则优先只读，不存在不阻塞）。
+
+- **只读对齐，冲突先亮灯**：需求澄清、方案设计与评审时对照其中的阶段方向、`Non-Goals`、长期不变量与渐进迁移护栏；命中冲突或遇到标有 `[待复核]` 的条目时主动提醒用户裁决，**不在日常技能中静默改写本文件**。
+- **唯一更新与剪枝链路**：本文件统一由定时蒸馏任务从本机多 Agent 会话自动直写更新（不确定项标 `[待复核]`，Git 随时可回退）；`/review` 复盘时若发现某条「演进中护栏」已落地，须在复盘报告中给出剪枝/毕业建议（事实转入 `docs/ARCHITECTURE.md`，硬边界下沉到 `docs/ARCH-CHECK.json`）。
 
 ## 提问格式与对人表达
 

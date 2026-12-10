@@ -12,11 +12,12 @@
 - `pd-review/`: PRD 交接审查与补齐 skill
 - `how/`: 2–4 角度并行探索 + 独立综合的当前机制调查 skill
 - `why/`: 七类来源、独立 investigator 与五级置信度的历史动机调查 skill
+- `recall/`: 只读本机多 Agent（Codex / Antigravity / Kimi / DSH / Grok）原生会话召回 skill，含定时意图蒸馏提示词（`references/intent-distill-prompt.md`）
 - `tech-spec/`: How/Why 证据、承重候选综合与 usage-first 技术方案 skill
 - `handoff/`: 会话交接 skill（横切；不落盘，交接提示词直接输出在对话里供复制到新会话）
 - `shared/fragments/`: 多个 skill 共享的纪律与流程片段（构建时内联进 SKILL.md）
 - `shared/templates/`: 输出格式模板（不内联，agent 运行时按指针读取）
-- `shared/scripts/`: 跨 skill 的确定性脚本与标准库 `unittest`。v2 核心包括：`agents_config.py` / `ticket_context.py`（冻结输入）、`verify_issue.py`（真实 DoD + fast）、`review_receipt.py`（独立评审）、`process_check.py`（只读门禁）、`delivery.py`（唯一合并）、`human_decision.py`（主会话问人）、`progress.py close-and-clean/reconcile`（可恢复清理）、`arch_check.py`（ARCH-CHECK 规则 / Python AST / 指南生成）、`spec_tree.py`（tech-spec 3.1 树解析 / 票级方案切片）、`globmatch.py`（拆票与实现期共用的 glob 语义）；`session_title.py` 和 `install_host_hooks.py` 负责 CC / Codex / ZCode 会话命名及 hooks 非破坏安装
+- `shared/scripts/`: 跨 skill 的确定性脚本与标准库 `unittest`。v2 核心包括：`agents_config.py` / `ticket_context.py`（冻结输入）、`verify_issue.py`（真实 DoD + fast）、`review_receipt.py`（独立评审）、`process_check.py`（只读门禁）、`delivery.py`（唯一合并）、`human_decision.py`（主会话问人）、`progress.py close-and-clean/reconcile`（可恢复清理）、`arch_check.py`（ARCH-CHECK 规则 / Python AST / 模块生命周期门禁 / 指南生成）、`session_recall.py`（本机 5 宿主原生会话只读召回）、`intent_distill.py`（定时意图蒸馏水位线与增量筛选）、`spec_tree.py`（tech-spec 3.1 树解析 / 票级方案切片）、`globmatch.py`（拆票与实现期共用的 glob 语义）
 - `scripts/`: 生成 `SKILL.md` 的构建脚本
 
 ## 维护规则
@@ -66,7 +67,7 @@ bash ./sync.sh
 
 Antigravity 同步到官方全局目录 `~/.gemini/config/skills/`；若已有旧版 `~/.gemini/antigravity/`，也同步到其 `skills/` 目录。仅在 Antigravity 配置目录（`~/.gemini/` 下的 `config`、`antigravity`、`antigravity-ide` 或 `antigravity-cli`）存在时分发。目录约定见 [Antigravity 官方文档](https://antigravity.google/docs/skills)。
 
-此外会向 CC / Codex / ZCode 合并 session 自动命名 hooks；不会覆盖已有 hooks。Kimi Code / Grok CLI / Cursor / Antigravity / DSH 只同步 skills，不装 hooks。共享脚本回归：
+同步脚本仅同步 skills（不再安装任何宿主 hooks）。共享脚本回归：
 
 ```bash
 python3 -m unittest discover -s skills/shared/scripts/tests -v
@@ -76,7 +77,8 @@ python3 -m unittest discover -s skills/shared/scripts/tests -v
 
 这些 skills 默认把正式产物写入当前项目根目录下的 `./docs/`。
 
-- `GLOSSARY` -> `./docs/GLOSSARY.md`（项目级唯一术语与数据口径文件，懒创建、原地追加更新）
+- `GLOSSARY` -> `./docs/GLOSSARY.md`（项目级唯一术语、数据口径与模块生命周期归档文件，懒创建、原地追加更新）
+- `PROJECT-INTENT` -> `./docs/PROJECT-INTENT.md`（项目级唯一现行开发方向与架构意图真源，限 ≤200 行；日常技能只读对齐，由定时蒸馏任务自动直写更新，不确定项标 `[待复核]`）
 - `project memo` -> `./docs/project-memos/project-memo-YYYY-MM-DD.md`
 - `决策卡` -> `./docs/decisions/decision-card-YYYY-MM-DD.md` + 同名 `.html` 可视化渲染（由 `/ceo-office` 产出；md 为源，html 为渲染，状态字段允许原地更新）
 - `feature brief` -> `./docs/features/<feature-module>/<feature-slug>/campaigns/<campaign-id>/<feature-summary>-feature-brief-YYYY-MM-DD.md`

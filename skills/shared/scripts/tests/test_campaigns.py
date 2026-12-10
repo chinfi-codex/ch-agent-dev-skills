@@ -15,7 +15,6 @@ import human_decision as hd
 import progress
 import progress_cleanup
 import review_receipt
-import session_title
 import ticket_context
 import verify_issue
 import artifact_gc
@@ -387,18 +386,6 @@ class CampaignTest(unittest.TestCase):
         results = []
         contract_check.check_spec1(f.root, results)
         self.assertTrue(any('missing tech-spec' in row['message'] for row in results))
-
-    def test_session_binding_keeps_campaign_and_rejects_ambiguous_handoff(self):
-        f = self.fixture(delivery_fixture.DeliveryTest)
-        for name in ('a', 'b'):
-            directory = self.campaign(f.root, f.fdir, name)
-            issue = directory / 'issues' / f.issue.name
-            binding = session_title.normalize_binding(f.root, issue=str(issue))
-            self.assertEqual(binding['feature'], 'docs/features/mod/demo/campaigns/' + name)
-            self.assertEqual(session_title.feature_paths(binding)[2], directory.resolve())
-        self.assertIsNone(session_title.infer_handoff_binding({'prompt': 'feature-slug: demo issue-001'}, f.root))
-        bound = session_title.infer_handoff_binding({'prompt': 'feature-slug: demo campaign-id: a issue-001'}, f.root)
-        self.assertEqual(bound['feature'], 'docs/features/mod/demo/campaigns/a')
 
 
 if __name__ == '__main__':
