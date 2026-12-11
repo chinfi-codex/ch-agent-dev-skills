@@ -303,6 +303,40 @@ class TestHygieneEngineTest(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertTrue(any("zero-collection" in i["msg"] for i in payload["items"]))
 
+    def test_parse_quarantine_supports_multiline_block_scalars(self):
+        yaml_text = (
+            "---\n"
+            "generated: 2026-12-01\n"
+            "refresh:\n"
+            "  date: 2026-12-01\n"
+            "  note: |-\n"
+            "    第一行说明: 含冒号与 # 井号\n"
+            "    第二行说明 \"引号\"\n"
+            "refresh-history:\n"
+            "  - date: 2026-11-20\n"
+            "    note: |-\n"
+            "      历史记录第一行\n"
+            "      历史记录第二行\n"
+            "  - note: >-\n"
+            "      折叠第一行\n"
+            "      折叠第二行\n"
+            "    date: 2026-11-15\n"
+            "failures:\n"
+            "  - name: tests/unit/test_demo.py\n"
+            "    returncode: 1\n"
+            "    signature: AssertionError\n"
+            "    owner: alice\n"
+            "    registered-at: 2026-12-09\n"
+            "    note: |\n"
+            "      条目多行备注\n"
+            "      第二行\n"
+        )
+        entries = th.parse_quarantine_entries(yaml_text)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["name"], "tests/unit/test_demo.py")
+        self.assertEqual(entries[0]["registered-at"], "2026-12-09")
+        self.assertEqual(entries[0]["note"], "条目多行备注\n第二行\n")
+
 
 if __name__ == "__main__":
     unittest.main()

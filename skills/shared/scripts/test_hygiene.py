@@ -657,9 +657,130 @@ def _parse_iso_date(value: Any) -> Optional[_dt.date]:
         return None
 
 
+_BLOCK_HEADER_RE = re.compile(r"^([|>])(?:([+-])([1-9])?|([1-9])([+-])?)?$")
+
+
+def _fold_block_lines(block_lines: List[str], style: str) -> str:
+    if style == "|":
+        return "\n".join(block_lines)
+    # YAML folded scalar (>): fold single newlines between normal non-blank lines into spaces,
+    # keeping blank lines (paragraph breaks) and more-indented lines intact.
+    pieces: List[str] = []
+    prev_kind: Optional[str] = None  # "normal" | "indented"
+    blank_run = 0
+    for line in block_lines:
+        if line == "":
+            blank_run += 1
+            continue
+        kind = "indented" if line.startswith((" ", "\t")) else "normal"
+        if prev_kind is not None:
+            if blank_run > 0:
+                if prev_kind == "indented" or kind == "indented":
+                    pieces.append("\n" * (blank_run + 1))
+                else:
+                    pieces.append("\n" * blank_run)
+            elif prev_kind == "normal" and kind == "normal":
+                pieces.append(" ")
+            else:
+                pieces.append("\n")
+        elif blank_run > 0:
+            pieces.append("\n" * blank_run)
+        blank_run = 0
+        pieces.append(line)
+        prev_kind = kind
+    return "".join(pieces)
+
+
+def _normalize_quarantine_yaml(text: str) -> str:
+    """Convert YAML block scalars (|, |-, |+, >, >-, >+) into JSON double-quoted strings."""
+    lines = text.splitlines()
+    out: List[str] = []
+    i = 0
+    seen_content = False
+    while i < len(lines):
+        raw = lines[i]
+        stripped = raw.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            out.append(raw)
+            i += 1
+            continue
+        if not seen_content and stripped.strip() == "---":
+            i += 1
+            continue
+        if stripped.strip() == "...":
+            break
+        seen_content = True
+        indent = len(raw) - len(stripped)
+        prefix = None
+        rhs = None
+        parent_indent = indent
+        if stripped.startswith("- "):
+            rest = stripped[2:]
+            colon = agents_config._mapping_colon(rest)
+            if colon >= 0:
+                rhs = agents_config._strip_comment(rest[colon + 1:]).strip()
+                prefix = raw[:indent + 2 + colon + 1] + " "
+                parent_indent = indent + 2
+            else:
+                rhs = agents_config._strip_comment(rest).strip()
+                prefix = raw[:indent + 2]
+                parent_indent = indent
+        else:
+            colon = agents_config._mapping_colon(stripped)
+            if colon >= 0:
+                rhs = agents_config._strip_comment(stripped[colon + 1:]).strip()
+                prefix = raw[:indent + colon + 1] + " "
+                parent_indent = indent
+        match = _BLOCK_HEADER_RE.fullmatch(rhs) if rhs else None
+        if not match or prefix is None:
+            out.append(raw)
+            i += 1
+            continue
+        style = match.group(1)
+        chomp = match.group(2) or match.group(5) or ""
+        explicit_digit = match.group(3) or match.group(4)
+        j = i + 1
+        collected: List[str] = []
+        while j < len(lines):
+            nxt = lines[j]
+            if not nxt.strip():
+                collected.append("")
+                j += 1
+                continue
+            nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+            if nxt_indent > parent_indent:
+                collected.append(nxt)
+                j += 1
+            else:
+                break
+        trailing_blanks = 0
+        while collected and collected[-1] == "":
+            collected.pop()
+            trailing_blanks += 1
+        if explicit_digit:
+            content_indent = parent_indent + int(explicit_digit)
+        else:
+            indents = [len(x) - len(x.lstrip(" ")) for x in collected if x]
+            content_indent = min(indents) if indents else parent_indent
+        dedented = [
+            ("" if not x else x[min(content_indent, len(x) - len(x.lstrip(" "))):])
+            for x in collected
+        ]
+        body = _fold_block_lines(dedented, style)
+        if chomp == "-":
+            value = body
+        elif chomp == "+":
+            value = (body + "\n" * (1 + trailing_blanks)) if body else ("\n" * trailing_blanks)
+        else:
+            value = (body + "\n") if body else ""
+        out.append(prefix + json.dumps(value, ensure_ascii=False))
+        i = j
+    return "\n".join(out)
+
+
 def parse_quarantine_entries(text: str) -> List[Dict[str, Any]]:
-    """Parse failures list from a quarantine YAML document via strict YAML subset."""
-    data = agents_config.parse_yaml_subset(text)
+    """Parse failures list from a quarantine YAML document (including block scalars)."""
+    data = agents_config.parse_yaml_subset(_normalize_quarantine_yaml(text))
     if not isinstance(data, dict):
         raise ValueError("quarantine file root must be a mapping")
     entries = data.get("failures")
