@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -253,6 +255,104 @@ class SkillInjectionTest(unittest.TestCase):
             self.assertIn("--config ./dev/agents-config.md", doc)
             self.assertIn("--test-dir", doc)
             self.assertIn("--scan", doc)
+
+    def test_bashless_product_skills_use_doc_fragments_without_dev_script_leakage(self):
+        doc_skills = ("pd-plan", "prd", "pd-review", "ceo-office", "issue")
+        for name in doc_skills:
+            tmpl = (SKILLS / name / "SKILL.md.tmpl").read_text(encoding="utf-8")
+            rendered = (SKILLS / name / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("{{MODE_GUARD_DOC}}", tmpl, name)
+            self.assertIn("{{COMPLETION_STATUS_DOC}}", tmpl, name)
+            self.assertNotIn("{{MODE_GUARD}}", tmpl, name)
+            self.assertNotIn("{{CAMPAIGN_CONTEXT}}", tmpl, name)
+            if name != "ceo-office":
+                self.assertIn("{{CAMPAIGN_CONTEXT_DOC}}", tmpl, name)
+            for required in ("DOC_MODE", "批准写代码", "go implement", "开始实现"):
+                self.assertIn(required, rendered, f"{name}: missing {required}")
+            leaked_scripts = sorted(set(re.findall(r"[a-z_]+\.py", rendered)))
+            self.assertEqual(leaked_scripts, [], f"{name} leaked dev scripts: {leaked_scripts}")
+            self.assertNotIn("human-decision", rendered, name)
+        for dev_doc_skill in ("tech-spec", "issue-split", "review"):
+            tmpl = (SKILLS / dev_doc_skill / "SKILL.md.tmpl").read_text(encoding="utf-8")
+            self.assertIn("{{MODE_GUARD}}", tmpl, dev_doc_skill)
+
+    def test_workflow_doc_contracts_aligned_status_arch_conformance_and_cli(self):
+        implement = (SKILLS / "implement" / "SKILL.md.tmpl").read_text(encoding="utf-8")
+        progress_events = (SKILLS / "shared" / "fragments" / "progress-events.md").read_text(encoding="utf-8")
+        self.assertNotIn("随后写 `in-progress` 进度事件", implement)
+        self.assertNotIn("建 ready MR 并写 `mr-submitted`", implement)
+        self.assertIn("不改写票 frontmatter 也不写 `progress.jsonl`", implement)
+        self.assertIn("不提供手工写事件 CLI", progress_events)
+
+        arch_ref = (SKILLS / "shared" / "references" / "arch-check.md").read_text(encoding="utf-8")
+        contract_ref = (SKILLS / "shared" / "references" / "contract-check.md").read_text(encoding="utf-8")
+        closeout_tpl = (SKILLS / "shared" / "templates" / "feature-closeout.md").read_text(encoding="utf-8")
+        mr_tpl = (SKILLS / "shared" / "templates" / "mr-description.md").read_text(encoding="utf-8")
+        for label, doc in (("arch-check.md", arch_ref), ("contract-check.md", contract_ref),
+                           ("feature-closeout.md", closeout_tpl), ("mr-description.md", mr_tpl)):
+            self.assertNotIn("禁止手改", doc, label)
+            self.assertIn("非阻塞", doc, label)
+        self.assertIn("跳过保留", arch_ref)
+        self.assertIn("跳过保留", contract_ref)
+        self.assertNotIn("ARCHITECTURE.md` 字节检查", mr_tpl)
+        self.assertNotIn("票级覆盖矩阵保留在 impl-log", closeout_tpl)
+
+        orca = (SKILLS / "orca" / "SKILL.md.tmpl").read_text(encoding="utf-8")
+        self.assertIn("verify_issue.py run-candidate", orca)
+        self.assertIn("不再另建 `conformance-feature.md`", orca)
+
+        loop = (SKILLS / "shared" / "fragments" / "supervision-loop.md").read_text(encoding="utf-8")
+        dev_config = (SKILLS / "shared" / "fragments" / "dev-config.md").read_text(encoding="utf-8")
+        self.assertIn("../shared/templates/feature-closeout.md", loop)
+        self.assertIn("../shared/templates/mr-description.md", loop)
+        self.assertIn("../shared/templates/quarantine-list.yaml", dev_config)
+        self.assertIn("../shared/templates/quarantine-list.yaml", implement)
+
+        ai_review = (SKILLS / "ai-review" / "SKILL.md.tmpl").read_text(encoding="utf-8")
+        self.assertIn("candidate_path", ai_review)
+        self.assertIn("`--input`", ai_review)
+
+        issue_split = (SKILLS / "issue-split" / "SKILL.md.tmpl").read_text(encoding="utf-8")
+        self.assertIn("arch_check.py validate --repo", implement)
+        self.assertIn("arch_check.py validate --repo", issue_split)
+
+        how = (SKILLS / "how" / "SKILL.md.tmpl").read_text(encoding="utf-8")
+        self.assertIn("不含 Bash 权限", how)
+        self.assertIn(".git/HEAD", how)
+
+        generator = (SKILLS / "scripts" / "gen-skill-docs.ts").read_text(encoding="utf-8")
+        self.assertIn("ya?ml", generator)
+        self.assertIn("shared/references/", generator)
+        self.assertIn("referenced local reference not found", generator)
+
+    def test_parallel_test_runner_helpers_and_bytecode_detection(self):
+        tests_dir = Path(__file__).resolve().parent
+        sys.path.insert(0, str(tests_dir))
+        import run_all
+
+        discovered = run_all.discover_test_files(tests_dir, "test_*.py")
+        names = [p.name for p in discovered]
+        self.assertIn("test_skill_injections.py", names)
+        self.assertNotIn("run_all.py", names)
+        self.assertEqual(names[0], "test_feature_closeout.py")
+
+        parsed = run_all.parse_unittest_summary(
+            "....\n----------------------------------------------------------------------\n"
+            "Ran 17 tests in 0.082s\n\nFAILED (failures=2, errors=1, skipped=3)\n"
+        )
+        self.assertEqual(parsed, {"ran": 17, "failures": 2, "errors": 1, "skipped": 3})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(run_all.find_bytecode_artifacts(root), [])
+            cache_dir = root / "pkg" / "__pycache__"
+            cache_dir.mkdir(parents=True)
+            (cache_dir / "x.cpython-311.pyc").write_bytes(b"pyc")
+            (root / "loose.pyc").write_bytes(b"pyc")
+            artifacts = run_all.find_bytecode_artifacts(root)
+            self.assertEqual(len(artifacts), 2)
+            self.assertTrue(any(p.endswith("__pycache__") for p in artifacts), artifacts)
+            self.assertTrue(any(p.endswith("loose.pyc") for p in artifacts), artifacts)
 
 
 if __name__ == "__main__":

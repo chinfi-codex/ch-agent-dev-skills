@@ -2,8 +2,8 @@
 """Deterministic Python ARCH-CHECK.
 
 The single machine-readable architecture contract is ``docs/ARCH-CHECK.json``;
-``docs/ARCHITECTURE.md`` is its deterministic rendering: an eleven-section
-architecture overview plus the layered contract and rule appendices.  Checks
+``docs/ARCHITECTURE.md`` is a directly maintainable architecture overview/guide
+(optionally seeded via ``render write`` without JSON drift blocking).  Checks
 are Python-AST based and run at the feature candidate gate or from the local
 pre-push hook.  There is deliberately no ticket-level architecture gate.
 
@@ -497,17 +497,92 @@ def _finding(rule: str, severity: str, path: str, line: int, message: str, remed
     }
 
 
+def _scan_file_ast(
+    path: str,
+    tree: ast.AST,
+    source_roots: Sequence[str],
+    index: Dict[str, str],
+    collect_calls: bool,
+) -> Tuple[List[Tuple[str, str, int, str]], Dict[str, str], List[ast.Call]]:
+    """Single-pass AST walk collecting import edges and (optionally) call aliases + call nodes."""
+    edges: List[Tuple[str, str, int, str]] = []
+    aliases: Dict[str, str] = {}
+    calls: List[ast.Call] = []
+    pkg_parts: Optional[List[str]] = None
+    Import = ast.Import
+    ImportFrom = ast.ImportFrom
+    Call = ast.Call
+
+    for node in ast.walk(tree):
+        node_type = type(node)
+        if node_type is Import:
+            for target, line, name in _resolve_import(node, path, source_roots, index):
+                edges.append((path, target, line, name))
+            if collect_calls:
+                for alias in node.names:
+                    if alias.asname:
+                        aliases[alias.asname] = alias.name
+                    else:
+                        head = alias.name.split(".")[0]
+                        aliases.setdefault(head, head)
+        elif node_type is ImportFrom:
+            for target, line, name in _resolve_import(node, path, source_roots, index):
+                edges.append((path, target, line, name))
+            if collect_calls:
+                base_parts: List[str] = []
+                if node.level:
+                    if pkg_parts is None:
+                        pkg_parts = _package_parts(path, source_roots)
+                    if node.level > len(pkg_parts) + 1:
+                        continue
+                    base_parts = pkg_parts[: len(pkg_parts) - (node.level - 1)] if node.level > 1 else list(pkg_parts)
+                if node.module:
+                    base_parts.extend(node.module.split("."))
+                base = ".".join(base_parts)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    bound = alias.asname or alias.name
+                    aliases[bound] = (base + "." + alias.name) if base else alias.name
+        elif collect_calls and node_type is Call:
+            calls.append(node)
+
+    if collect_calls:
+        if pkg_parts is None:
+            pkg_parts = _package_parts(path, source_roots)
+        if pkg_parts:
+            aliases.setdefault("__package__", ".".join(pkg_parts))
+    return edges, aliases, calls
+
+
+def _call_findings_from_scan(
+    path: str,
+    calls: Sequence[ast.Call],
+    aliases: Dict[str, str],
+    rules: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    findings: List[Dict[str, Any]] = []
+    if not calls or not rules:
+        return findings
+    for node in calls:
+        name = _call_name(node.func, aliases)
+        if name is None:
+            continue
+        lineno = getattr(node, "lineno", 1)
+        for rule in rules:
+            if any(fnmatch.fnmatchcase(name, pattern) for pattern in rule["calls"]):
+                findings.append(_finding(rule["id"], rule["severity"], path, lineno,
+                                         "banned call: %s" % name, rule["comment"]))
+    return findings
+
+
 def _edges_for_file(
     path: str,
     tree: ast.AST,
     source_roots: Sequence[str],
     index: Dict[str, str],
 ) -> List[Tuple[str, str, int, str]]:
-    edges: List[Tuple[str, str, int, str]] = []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            for target, line, name in _resolve_import(node, path, source_roots, index):
-                edges.append((path, target, line, name))
+    edges, _, _ = _scan_file_ast(path, tree, source_roots, index, collect_calls=False)
     return edges
 
 
@@ -910,30 +985,54 @@ def _analyze(
     index = _module_index(list(parsed), source_roots)
     groups = rules["groups"]
     group_by_path: Dict[str, Optional[str]] = {path: _group_for_path(path, groups) for path in parsed}
+    banned_calls = rules["rules"]["banned_calls"]
+    banned_by_group: Dict[Optional[str], List[Dict[str, Any]]] = {}
+    global_banned_calls: List[Dict[str, Any]] = []
+    for rule in banned_calls:
+        if not rule["from"]:
+            global_banned_calls.append(rule)
+        else:
+            for fg in rule["from"]:
+                banned_by_group.setdefault(fg, []).append(rule)
+
     edges: List[Tuple[str, str]] = []
     edge_example: Dict[Tuple[str, str], Tuple[str, int]] = {}
     forwarded: List[Tuple[str, str, int, str]] = []
     for path, tree in parsed.items():
-        for source, target, line, name in _edges_for_file(path, tree, source_roots, index):
+        group = group_by_path.get(path)
+        applicable_calls = (
+            (global_banned_calls + banned_by_group.get(group, []))
+            if banned_calls else ()
+        )
+        file_edges, aliases, call_nodes = _scan_file_ast(
+            path, tree, source_roots, index, collect_calls=bool(applicable_calls),
+        )
+        for source, target, line, name in file_edges:
             from_group = group_by_path.get(source)
             to_group = group_by_path.get(target)
             if from_group and to_group and from_group != to_group:
                 edges.append((from_group, to_group))
                 edge_example.setdefault((from_group, to_group), (source, line))
             forwarded.append((source, target, line, name))
-    forbidden = rules["rules"]["forbidden"]
-    for rule in forbidden:
-        from_groups = set(rule["from"])
-        to_groups = set(rule["to"])
+        if applicable_calls:
+            findings.extend(_call_findings_from_scan(path, call_nodes, aliases, applicable_calls))
+
+    forbidden_index: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for rule in rules["rules"]["forbidden"]:
+        for fg in rule["from"]:
+            for tg in rule["to"]:
+                forbidden_index.setdefault((fg, tg), []).append(rule)
+    if forbidden_index:
         for source, target, line, name in forwarded:
             from_group = group_by_path.get(source)
             to_group = group_by_path.get(target)
-            if from_group in from_groups and to_group in to_groups:
-                findings.append(_finding(
-                    rule["id"], rule["severity"], source, line,
-                    "%s imports %s (%s -> %s)" % (from_group, to_group, name, to_group),
-                    rule["comment"],
-                ))
+            if from_group and to_group:
+                for rule in forbidden_index.get((from_group, to_group), ()):
+                    findings.append(_finding(
+                        rule["id"], rule["severity"], source, line,
+                        "%s imports %s (%s -> %s)" % (from_group, to_group, name, to_group),
+                        rule["comment"],
+                    ))
     findings.extend(_cycle_findings(edges, edge_example, rules["rules"]["cycles"]))
     findings.extend(_lifecycle_findings(
         repo,
@@ -945,9 +1044,6 @@ def _analyze(
         worktree,
         base=base,
     ))
-    for path, tree in parsed.items():
-        group = group_by_path.get(path)
-        findings.extend(_call_findings(path, tree, group, source_roots, rules["rules"]["banned_calls"]))
     for category in UNIMPLEMENTED_RULE_CATEGORIES:
         for rule in rules["rules"].get(category) or ():
             findings.append(_finding(
@@ -1149,12 +1245,12 @@ def _hook_block() -> str:
         '  status=$?',
         '  if [ "$status" -ne 0 ]; then',
         '    echo "arch-check blocked this push." >&2',
-        '    echo "Step 1: fix the violations above; if a rule is wrong, update docs/ARCH-CHECK.json and run arch_check.py render write." >&2',
+        '    echo "Step 1: fix the violations above; if a rule is wrong, update docs/ARCH-CHECK.json (and docs/ARCHITECTURE.md if needed)." >&2',
         '    echo "Step 2: commit the fix and push again. The feature candidate gate enforces the same rules." >&2',
         '    exit "$status"',
         '  fi',
         'elif [ -f "docs/ARCH-CHECK.json" ]; then',
-        '  echo "arch-check: docs/ARCH-CHECK.json is present but not committed; commit it with docs/ARCHITECTURE.md to enable the pre-push check." >&2',
+        '  echo "arch-check: docs/ARCH-CHECK.json is present but not committed; commit it to enable the pre-push check." >&2',
         'fi',
         MARK_END,
     ])
@@ -1179,7 +1275,13 @@ def install_hook(repo: Path) -> Path:
         if first.startswith("#!") and "sh" not in first:
             raise InputError("existing pre-push hook is not a POSIX shell script; refusing to modify it")
     block = _hook_block()
-    if MARK_BEGIN in existing and MARK_END in existing:
+    has_begin = MARK_BEGIN in existing
+    has_end = MARK_END in existing
+    if has_begin != has_end:
+        raise InputError("existing pre-push hook has mismatched arch-check markers")
+    if has_begin and has_end:
+        if existing.index(MARK_END) < existing.index(MARK_BEGIN):
+            raise InputError("existing pre-push hook has inverted arch-check markers (end before begin)")
         before, rest = existing.split(MARK_BEGIN, 1)
         _old, after = rest.split(MARK_END, 1)
         content = before.rstrip("\n") + "\n" + block + after
@@ -1227,8 +1329,8 @@ def _load_rules_for_cli(repo: Path, head: str, rules_path: str, worktree: bool) 
 
 
 def _run_check(args) -> int:
-    repo = _resolve_repo(Path(args.repo))
     try:
+        repo = _resolve_repo(Path(args.repo))
         rules, raw = _load_rules_for_cli(repo, args.head, args.rules, args.worktree)
         errors = validate_rules(rules)
         if errors:
@@ -1239,8 +1341,8 @@ def _run_check(args) -> int:
         for error in guide_errors:
             findings.append(_finding(
                 "architect-guide", "error", GUIDE_REL, 1, error,
-                "Step 1: run `arch_check.py render write` after editing docs/ARCH-CHECK.json.\n"
-                "Step 2: commit docs/ARCHITECTURE.md; never hand-edit it.",
+                "Step 1: update docs/ARCHITECTURE.md (or run `arch_check.py render write` for a starter summary).\n"
+                "Step 2: commit docs/ARCHITECTURE.md.",
             ))
         findings = _sort_findings(findings)
         _print_findings(findings, infos)
@@ -1256,20 +1358,22 @@ def _run_check(args) -> int:
                 "infos": list(infos),
                 "summary": summary,
             }
-            Path(args.json).write_bytes(_pretty_json(report))
+            json_out = Path(args.json)
+            json_out.parent.mkdir(parents=True, exist_ok=True)
+            json_out.write_bytes(_pretty_json(report))
         if summary["errors"]:
             return 1
         if args.strict and summary["warnings"]:
             return 1
         return 0
-    except InputError as exc:
+    except (InputError, OSError) as exc:
         print("ERROR: %s" % exc, file=sys.stderr)
         return 2
 
 
 def _run_validate(args) -> int:
-    repo = _resolve_repo(Path(args.repo))
     try:
+        repo = _resolve_repo(Path(args.repo))
         rules, _raw = _load_rules_for_cli(repo, args.head, args.rules, args.worktree)
         errors = validate_rules(rules)
     except InputError as exc:
@@ -1285,8 +1389,8 @@ def _run_validate(args) -> int:
 
 
 def _run_render(args) -> int:
-    repo = _resolve_repo(Path(args.repo))
     try:
+        repo = _resolve_repo(Path(args.repo))
         worktree = True if args.action == "write" else args.worktree
         rules, _raw = _load_rules_for_cli(repo, args.head, args.rules, worktree)
         errors = validate_rules(rules)
@@ -1307,7 +1411,7 @@ def _run_render(args) -> int:
             return 1
         print("guide ok (directly maintainable): %s" % GUIDE_REL)
         return 0
-    except InputError as exc:
+    except (InputError, OSError) as exc:
         print("ERROR: %s" % exc, file=sys.stderr)
         return 2
 
@@ -1315,10 +1419,11 @@ def _run_render(args) -> int:
 def _run_init(args) -> int:
     try:
         path = init_repo(Path(args.repo))
-    except InputError as exc:
+    except (InputError, OSError) as exc:
         print("ERROR: %s" % exc, file=sys.stderr)
         return 2
-    print("created %s and %s; edit overview/groups/rules, then run render write" % (path.name, GUIDE_REL))
+    print("created %s and %s; edit rules and maintain %s directly (render write is optional)" % (
+        path.name, GUIDE_REL, GUIDE_REL))
     return 0
 
 

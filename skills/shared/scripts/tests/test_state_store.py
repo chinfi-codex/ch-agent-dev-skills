@@ -195,6 +195,77 @@ assert journal.operation_id == 'shared-op'
         with self.assertRaisesRegex(ss.StateError, "cannot complete"):
             loaded.complete()
 
+    def test_journal_running_with_failed_step_idempotent_fail_observed_and_stale_noop_advance(self):
+        # 1. state == "running" with a failed step must be rejected.
+        path = self.root / "bad_running.json"
+        journal = ss.OperationJournal.create(path, "op-run-fail", ["one", "two"])
+        bad = journal.data
+        bad["steps"][0]["status"] = "failed"
+        ss.atomic_json_write(path, bad)
+        with self.assertRaisesRegex(ss.StateError, "failed step"):
+            ss.OperationJournal.load(path)
+
+        # 2. fail(..., observed=X) is idempotent on identical replay and rejects mismatch.
+        fpath = self.root / "fail_obs.json"
+        fj = ss.OperationJournal.create(fpath, "op-fobs", ["one", "two"])
+        fj.advance("one", expected=1)
+        self.assertTrue(fj.fail("boom", observed={"reason": "cas"}))
+        self.assertFalse(fj.fail("boom", observed={"reason": "cas"}))
+        self.assertFalse(fj.fail("boom", step="one", observed={"reason": "cas"}))
+        with self.assertRaisesRegex(ss.StateError, "cannot be overwritten"):
+            fj.fail("boom", observed={"reason": "other"})
+        with self.assertRaisesRegex(ss.StateError, "cannot be overwritten"):
+            fj.fail("boom", step="two", observed={"reason": "cas"})
+
+        # 3. Stale writer calling a no-op advance() (already running in memory) still detects stale disk revision.
+        spath = self.root / "stale_noop.json"
+        sj = ss.OperationJournal.create(spath, "op-stale", ["one"])
+        sj.advance("one", expected=1)
+        stale = ss.OperationJournal.load(spath)
+        sj.advance("one", expected=1, observed=2)
+        with self.assertRaisesRegex(ss.StateError, "stale"):
+            stale.advance("one", expected=1)
+
+    def test_append_event_once_single_pass_detects_inplace_tamper_and_shared_common_contracts(self):
+        import shared_common as sc
+
+        path = self.root / "bulk.jsonl"
+        for i in range(50):
+            self.assertTrue(ss.append_event_once(path, {"event_id": "e-%d" % i, "n": i}))
+        self.assertFalse(ss.append_event_once(path, {"event_id": "e-10", "n": 10}))
+        with self.assertRaisesRegex(ss.StateError, "reused"):
+            ss.append_event_once(path, {"event_id": "e-10", "n": 999})
+        # Same-size in-place corruption in cached prefix must still be caught.
+        raw = path.read_bytes()
+        path.write_bytes(b"{" + raw[1:].replace(b'"n":0', b'"n":X', 1))
+        with self.assertRaisesRegex(ss.StateError, "corrupt"):
+            ss.append_event_once(path, {"event_id": "e-51", "n": 51})
+
+        # Corrupt appended tail must NOT pollute the cached prefix id_map in place.
+        tail_log = self.root / "corrupt_tail.jsonl"
+        self.assertTrue(ss.append_event_once(tail_log, {"event_id": "e1", "v": 1}))
+        good_bytes = tail_log.read_bytes()
+        tail_log.write_bytes(good_bytes + b'{"event_id":"e2","v":1}\n{corrupt\n')
+        with self.assertRaisesRegex(ss.StateError, "corrupt"):
+            ss.append_event_once(tail_log, {"event_id": "e3", "v": 3})
+        # After rolling back the corrupt tail to good_bytes, e2 must NOT linger in cache.
+        tail_log.write_bytes(good_bytes)
+        self.assertTrue(ss.append_event_once(tail_log, {"event_id": "e2", "v": 999}))
+        self.assertFalse(ss.append_event_once(tail_log, {"event_id": "e2", "v": 999}))
+        with self.assertRaisesRegex(ss.StateError, "reused"):
+            ss.append_event_once(tail_log, {"event_id": "e2", "v": 1})
+
+        # shared_common: is_legacy_local_human handles "pr" and strict ISO dates; git_run timeout; atomic_write_text fsyncs parent dir.
+        self.assertTrue(sc.is_legacy_local_human({"feature-closeout": {"mode": "pr", "since": "2026-11-15"}}, "2026-11-10"))
+        self.assertFalse(sc.is_legacy_local_human({"feature-closeout": {"mode": "pr", "since": "2026-11-15"}}, "2026-11-15"))
+        self.assertFalse(sc.is_legacy_local_human({"feature-closeout": {"mode": "local-human", "since": "2026-11-15"}}, "invalid-date"))
+        with mock.patch.object(sc.subprocess, "run", side_effect=subprocess.TimeoutExpired(["git"], 1.0)):
+            with self.assertRaisesRegex(sc.CommonError, "timed out"):
+                sc.git_run(self.root, "status", timeout=1.0)
+        with mock.patch.object(sc, "_fsync_dir", wraps=sc._fsync_dir) as fsync_spy:
+            sc.atomic_write_text(self.root / "synced.txt", "ok\n")
+            fsync_spy.assert_called_once_with(self.root)
+
 
 if __name__ == "__main__":
     unittest.main()

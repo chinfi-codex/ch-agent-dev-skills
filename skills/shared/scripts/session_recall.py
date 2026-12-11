@@ -79,6 +79,8 @@ STRIP_TAG_PATTERNS = (
 FENCED_CODE_RE = re.compile(r"```[^\n]*\n(.*?)```", re.S)
 ABS_PATH_RE = re.compile(r"(/(?:Users|home|workspace|workspaces|srv|opt|var|tmp|private)/[^\s\"'<>|)\]]+)")
 DURATION_RE = re.compile(r"^(\d+)([dhm])$", re.I)
+STEP_INDEX_RE = re.compile(r'"step_index"\s*:\s*(\d+)')
+MAX_GENERIC_JSON_BYTES = 20 * 1024 * 1024  # 20 MiB cap for single-file .json sessions
 
 
 class RecallError(Exception):
@@ -257,6 +259,22 @@ def _path_is_under(candidate: str, root: str) -> bool:
     return False
 
 
+def _path_mentioned_in_text(root: str, hint: str) -> bool:
+    if not root or not hint:
+        return False
+    roots = [root]
+    if root.startswith("/private/"):
+        roots.append(root[len("/private"):])
+    else:
+        roots.append("/private" + root)
+    for r in roots:
+        if r not in hint:
+            continue
+        if re.search(re.escape(r) + r"(?=$|[/\\:\s\"'<>|)\],;])", hint):
+            return True
+    return False
+
+
 def match_repo_membership(
     cwds: Sequence[str],
     text_hints: Sequence[str],
@@ -274,7 +292,7 @@ def match_repo_membership(
         if not hint:
             continue
         for root in norm_roots:
-            if root in hint:
+            if _path_mentioned_in_text(root, hint):
                 return "path_mention"
     return None
 
@@ -282,16 +300,24 @@ def match_repo_membership(
 # ---------- text denoising ----------
 
 
-def clean_text(raw: str, fold_code: bool = True, max_code_lines: int = 10) -> str:
+def clean_text(
+    raw: str,
+    fold_code: bool = True,
+    max_code_lines: int = 10,
+    role: Optional[str] = None,
+) -> str:
     if not raw:
         return ""
     text = raw
-    user_req = USER_REQUEST_RE.search(text)
-    if user_req:
-        text = user_req.group(1)
-    for pat in STRIP_TAG_PATTERNS:
-        text = pat.sub("", text)
-    if fold_code:
+    if "<" in text:
+        if role != "assistant":
+            user_req = USER_REQUEST_RE.search(text)
+            if user_req:
+                text = user_req.group(1)
+        if "<" in text:
+            for pat in STRIP_TAG_PATTERNS:
+                text = pat.sub("", text)
+    if fold_code and "```" in text:
         def _fold(match: re.Match) -> str:
             body = match.group(1)
             lines = body.splitlines()
@@ -300,7 +326,8 @@ def clean_text(raw: str, fold_code: bool = True, max_code_lines: int = 10) -> st
             return match.group(0)
 
         text = FENCED_CODE_RE.sub(_fold, text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
+    if "\n\n\n" in text:
+        text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
 
@@ -347,21 +374,38 @@ def _one_line(text: str, limit: int = 64) -> str:
     return compact[: max(1, limit - 1)].rstrip() + "…"
 
 
-def _extract_paths_from_obj(obj: Any, out: Set[str], depth: int = 0) -> None:
-    if depth > 4 or len(out) >= 32:
+def _extract_paths_from_obj(
+    obj: Any,
+    out: Set[str],
+    depth: int = 0,
+    dir_counts: Optional[Dict[str, int]] = None,
+) -> None:
+    if depth > 5 or len(out) >= 512:
         return
+    if dir_counts is None:
+        dir_counts = {}
+
+    def _record(path_str: str) -> None:
+        if len(out) >= 512 or path_str in out:
+            return
+        parent = os.path.dirname(path_str)
+        if dir_counts.get(parent, 0) >= 2:
+            return
+        out.add(path_str)
+        dir_counts[parent] = dir_counts.get(parent, 0) + 1
+
     if isinstance(obj, str):
         cleaned = obj.strip().strip("\"'")
         if cleaned.startswith("/") and "\n" not in cleaned and len(cleaned) < 400:
-            out.add(cleaned)
+            _record(cleaned)
         for match in ABS_PATH_RE.findall(obj):
-            out.add(match.rstrip(".,;:)\"'"))
+            _record(match.rstrip(".,;:)\"'"))
     elif isinstance(obj, dict):
         for v in obj.values():
-            _extract_paths_from_obj(v, out, depth + 1)
+            _extract_paths_from_obj(v, out, depth + 1, dir_counts)
     elif isinstance(obj, list):
-        for item in obj[:20]:
-            _extract_paths_from_obj(item, out, depth + 1)
+        for item in obj[:30]:
+            _extract_paths_from_obj(item, out, depth + 1, dir_counts)
 
 
 # ---------- session parsing per host ----------
@@ -414,9 +458,14 @@ def _hydrate_antigravity_full(full_path: Path, needed_steps: Set[int]) -> Dict[i
     hydrated: Dict[int, str] = {}
     if not needed_steps or not full_path.is_file():
         return hydrated
+    target_count = len(needed_steps)
     try:
         with full_path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
+                if '"step_index"' not in line:
+                    continue
+                if not any(int(m) in needed_steps for m in STEP_INDEX_RE.findall(line)):
+                    continue
                 line = line.strip()
                 if not line:
                     continue
@@ -425,24 +474,37 @@ def _hydrate_antigravity_full(full_path: Path, needed_steps: Set[int]) -> Dict[i
                 except ValueError:
                     continue
                 step = obj.get("step_index")
-                if isinstance(step, int) and step in needed_steps:
+                if isinstance(step, int) and not isinstance(step, bool) and step in needed_steps:
                     content = obj.get("content")
                     if isinstance(content, str):
                         hydrated[step] = content
+                        if len(hydrated) >= target_count:
+                            break
     except OSError:
         return hydrated
     return hydrated
 
 
-def parse_antigravity_file(path: Path, fold_code: bool = True, hydrate_full: bool = False) -> Dict[str, Any]:
-    # Expected layout: <root>/brain/<conv-id>/.system_generated/logs/transcript.jsonl
+def _antigravity_session_id(path: Path) -> str:
     parts = path.parts
-    session_id = path.stem
     if "brain" in parts:
         idx = len(parts) - 1 - parts[::-1].index("brain")
         if idx + 1 < len(parts):
-            session_id = parts[idx + 1]
+            return parts[idx + 1]
+    return path.stem
+
+
+def parse_antigravity_file(
+    path: Path,
+    fold_code: bool = True,
+    hydrate_full: bool = False,
+    keep_raw: bool = False,
+    clean_body: bool = True,
+) -> Dict[str, Any]:
+    # Expected layout: <root>/brain/<conv-id>/.system_generated/logs/transcript.jsonl
+    session_id = _antigravity_session_id(path)
     cwds: Set[str] = set()
+    dir_counts: Dict[str, int] = {}
     raw_turns: List[Dict[str, Any]] = []
     truncated_steps: Set[int] = set()
     mtime = path.stat().st_mtime
@@ -470,7 +532,7 @@ def parse_antigravity_file(path: Path, fold_code: bool = True, hydrate_full: boo
             elif step_type == "PLANNER_RESPONSE":
                 tool_calls = obj.get("tool_calls")
                 if tool_calls:
-                    _extract_paths_from_obj(tool_calls, cwds)
+                    _extract_paths_from_obj(tool_calls, cwds, dir_counts=dir_counts)
                 content = obj.get("content")
                 if isinstance(content, str) and content.strip():
                     if hydrate_full and "content" in (obj.get("truncated_fields") or []) and isinstance(step_index, int):
@@ -480,28 +542,80 @@ def parse_antigravity_file(path: Path, fold_code: bool = True, hydrate_full: boo
 
     hydrated = _hydrate_antigravity_full(path.with_name("transcript_full.jsonl"), truncated_steps) if hydrate_full else {}
     turns: List[Dict[str, Any]] = []
-    for item in raw_turns:
+    has_user_title = False
+    for idx, item in enumerate(raw_turns):
+        role = item["role"]
         raw = hydrated.get(item["step_index"], item["raw"])
-        cleaned = clean_text(raw, fold_code=fold_code)
-        raw_clean = clean_text(raw, fold_code=False)
+        need_clean = clean_body or idx < 4 or (role == "user" and not has_user_title)
+        if need_clean:
+            cleaned = clean_text(raw, fold_code=fold_code, role=role)
+            raw_clean = clean_text(raw, fold_code=False, role=role) if (keep_raw and fold_code) else cleaned
+        else:
+            cleaned = raw.strip()
+            raw_clean = cleaned
         if cleaned:
-            turns.append({"role": item["role"], "text": cleaned, "raw_text": raw_clean, "ts": item["ts"]})
+            if role == "user":
+                has_user_title = True
+            turns.append({"role": role, "text": cleaned, "raw_text": raw_clean, "ts": item["ts"]})
     return _make_session("antigravity", session_id, path, mtime, sorted(cwds), turns)
 
 
-def parse_codex_file(path: Path, fold_code: bool = True) -> Dict[str, Any]:
+def _codex_peek_meta(path: Path) -> Tuple[Optional[str], Optional[str]]:
+    """Peek first few lines of a Codex rollout .jsonl for session_meta id/cwd."""
+    sid: Optional[str] = None
+    cwd: Optional[str] = None
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for idx, line in enumerate(fh):
+            if idx >= 5:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if str(obj.get("type") or "") == "session_meta":
+                payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+                raw_sid = payload.get("id") or obj.get("id")
+                if isinstance(raw_sid, str) and raw_sid.strip():
+                    sid = raw_sid.strip()
+                raw_cwd = payload.get("cwd") or obj.get("cwd")
+                if isinstance(raw_cwd, str) and raw_cwd.strip():
+                    cwd = raw_cwd.strip()
+                break
+    return sid, cwd
+
+
+def parse_codex_file(
+    path: Path,
+    fold_code: bool = True,
+    keep_raw: bool = False,
+    clean_body: bool = True,
+) -> Dict[str, Any]:
     session_id = path.stem
     cwds: List[str] = []
     turns: List[Dict[str, Any]] = []
     mtime = path.stat().st_mtime
+    has_user_title = False
 
     def _append_turn(role: str, raw: str, ts: Optional[float]) -> None:
-        cleaned = clean_text(raw, fold_code=fold_code)
-        raw_clean = clean_text(raw, fold_code=False)
+        nonlocal has_user_title
+        need_clean = clean_body or len(turns) < 4 or (role == "user" and not has_user_title)
+        if need_clean:
+            cleaned = clean_text(raw, fold_code=fold_code, role=role)
+            raw_clean = clean_text(raw, fold_code=False, role=role) if (keep_raw and fold_code) else cleaned
+        else:
+            cleaned = clean_text(raw, fold_code=False, role=role) if "<" in raw else raw.strip()
+            raw_clean = cleaned
         if not cleaned:
             return
         if turns and turns[-1]["role"] == role and turns[-1]["text"] == cleaned:
             return
+        if role == "user":
+            has_user_title = True
         turns.append({"role": role, "text": cleaned, "raw_text": raw_clean, "ts": ts})
 
     with path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -596,23 +710,42 @@ def _extract_generic_turn(obj: Dict[str, Any]) -> Optional[Tuple[str, str, Optio
     return None
 
 
-def parse_generic_session_file(host: str, path: Path, fold_code: bool = True) -> Optional[Dict[str, Any]]:
-    session_id = path.stem
-    cwds: List[str] = []
-    turns: List[Dict[str, Any]] = []
-    mtime = path.stat().st_mtime
+def parse_generic_session_files(
+    host: str,
+    path: Path,
+    fold_code: bool = True,
+    keep_raw: bool = False,
+    clean_body: bool = True,
+) -> List[Dict[str, Any]]:
+    st = path.stat()
+    mtime = st.st_mtime
 
-    def _add(role: str, raw: str, ts: Optional[float]) -> None:
-        cleaned = clean_text(raw, fold_code=fold_code)
-        raw_clean = clean_text(raw, fold_code=False)
+    def _add_to(turns_list: List[Dict[str, Any]], role: str, raw: str, ts: Optional[float]) -> None:
+        need_clean = clean_body or len(turns_list) < 4
+        if need_clean:
+            cleaned = clean_text(raw, fold_code=fold_code, role=role)
+            raw_clean = clean_text(raw, fold_code=False, role=role) if (keep_raw and fold_code) else cleaned
+        else:
+            cleaned = clean_text(raw, fold_code=False, role=role) if "<" in raw else raw.strip()
+            raw_clean = cleaned
         if not cleaned:
             return
-        if turns and turns[-1]["role"] == role and turns[-1]["text"] == cleaned:
+        if turns_list and turns_list[-1]["role"] == role and turns_list[-1]["text"] == cleaned:
             return
-        turns.append({"role": role, "text": cleaned, "raw_text": raw_clean, "ts": ts})
+        turns_list.append({"role": role, "text": cleaned, "raw_text": raw_clean, "ts": ts})
 
     if path.suffix.lower() == ".jsonl":
         valid_json_lines = 0
+        default_sid = path.stem
+        current_sid = default_sid
+        explicit_sids: List[str] = []
+        buckets: Dict[str, Dict[str, Any]] = {}
+
+        def _bucket(sid: str) -> Dict[str, Any]:
+            if sid not in buckets:
+                buckets[sid] = {"cwds": [], "turns": []}
+            return buckets[sid]
+
         with path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 line = line.strip()
@@ -625,54 +758,92 @@ def parse_generic_session_file(host: str, path: Path, fold_code: bool = True) ->
                 if not isinstance(obj, dict):
                     continue
                 valid_json_lines += 1
-                _extract_cwd_fields(obj, cwds)
+                line_sid = None
                 for sid_key in ("session_id", "sessionId", "conversation_id", "thread_id"):
                     val = obj.get(sid_key)
                     if isinstance(val, str) and val.strip():
-                        session_id = val.strip()
+                        line_sid = val.strip()
                         break
+                if line_sid:
+                    current_sid = line_sid
+                    if line_sid not in explicit_sids:
+                        explicit_sids.append(line_sid)
+                b = _bucket(line_sid or current_sid)
+                _extract_cwd_fields(obj, b["cwds"])
                 parsed = _extract_generic_turn(obj)
                 if parsed:
-                    _add(*parsed)
+                    _add_to(b["turns"], *parsed)
+
         if valid_json_lines == 0:
-            return None
+            return []
+        # If header lines preceded a single explicit session_id in the file, merge them.
+        if len(explicit_sids) == 1 and default_sid in buckets and explicit_sids[0] != default_sid:
+            target = buckets[explicit_sids[0]]
+            header = buckets.pop(default_sid)
+            target["cwds"] = header["cwds"] + target["cwds"]
+            target["turns"] = header["turns"] + target["turns"]
+        sessions: List[Dict[str, Any]] = []
+        for sid, data in buckets.items():
+            if data["turns"]:
+                sessions.append(_make_session(host, sid, path, mtime, data["cwds"], data["turns"]))
+        return sessions
+
+    if st.st_size > MAX_GENERIC_JSON_BYTES:
+        return []
+    session_id = path.stem
+    cwds: List[str] = []
+    turns: List[Dict[str, Any]] = []
+    data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    if isinstance(data, dict):
+        _extract_cwd_fields(data, cwds)
+        for sid_key in ("session_id", "sessionId", "conversation_id", "id"):
+            val = data.get(sid_key)
+            if isinstance(val, str) and val.strip():
+                session_id = val.strip()
+                break
+        items = None
+        for list_key in ("messages", "turns", "events", "history", "items"):
+            if isinstance(data.get(list_key), list):
+                items = data[list_key]
+                break
+        if items is None:
+            return []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            _extract_cwd_fields(item, cwds)
+            parsed = _extract_generic_turn(item)
+            if parsed:
+                _add_to(turns, *parsed)
+    elif isinstance(data, list):
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            _extract_cwd_fields(item, cwds)
+            parsed = _extract_generic_turn(item)
+            if parsed:
+                _add_to(turns, *parsed)
     else:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-        if isinstance(data, dict):
-            _extract_cwd_fields(data, cwds)
-            for sid_key in ("session_id", "sessionId", "conversation_id", "id"):
-                val = data.get(sid_key)
-                if isinstance(val, str) and val.strip():
-                    session_id = val.strip()
-                    break
-            items = None
-            for list_key in ("messages", "turns", "events", "history", "items"):
-                if isinstance(data.get(list_key), list):
-                    items = data[list_key]
-                    break
-            if items is None:
-                return None
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                _extract_cwd_fields(item, cwds)
-                parsed = _extract_generic_turn(item)
-                if parsed:
-                    _add(*parsed)
-        elif isinstance(data, list):
-            for item in data:
-                if not isinstance(item, dict):
-                    continue
-                _extract_cwd_fields(item, cwds)
-                parsed = _extract_generic_turn(item)
-                if parsed:
-                    _add(*parsed)
-        else:
-            return None
+        return []
 
     if not turns:
+        return []
+    return [_make_session(host, session_id, path, mtime, cwds, turns)]
+
+
+def parse_generic_session_file(
+    host: str,
+    path: Path,
+    fold_code: bool = True,
+    keep_raw: bool = False,
+    clean_body: bool = True,
+) -> Optional[Dict[str, Any]]:
+    sessions = parse_generic_session_files(
+        host, path, fold_code=fold_code, keep_raw=keep_raw, clean_body=clean_body
+    )
+    if not sessions:
         return None
-    return _make_session(host, session_id, path, mtime, cwds, turns)
+    return max(sessions, key=_session_rank)
 
 
 # ---------- discovery per host ----------
@@ -684,6 +855,7 @@ def _discover_antigravity_files(root: Path) -> Tuple[List[Path], Optional[str]]:
         if not brain.exists():
             return [], "no_sessions"
         files: List[Path] = []
+        had_denied = False
         for conv_dir in sorted(brain.iterdir()):
             try:
                 if not conv_dir.is_dir():
@@ -692,8 +864,11 @@ def _discover_antigravity_files(root: Path) -> Tuple[List[Path], Optional[str]]:
                 if candidate.is_file():
                     files.append(candidate)
             except PermissionError:
+                had_denied = True
                 continue
-        return files, None
+        if had_denied and not files:
+            return [], "permission_denied"
+        return files, ("partial_permission_denied" if had_denied else None)
     except PermissionError:
         return [], "permission_denied"
 
@@ -701,14 +876,23 @@ def _discover_antigravity_files(root: Path) -> Tuple[List[Path], Optional[str]]:
 def _discover_codex_files(root: Path) -> Tuple[List[Path], Optional[str]]:
     sessions_dir = root / "sessions"
     files: List[Path] = []
+    had_denied = False
+
+    def _on_error(exc: OSError) -> None:
+        nonlocal had_denied
+        if isinstance(exc, PermissionError):
+            had_denied = True
+
     try:
         if sessions_dir.is_dir():
-            for dirpath, dirnames, filenames in os.walk(sessions_dir):
+            for dirpath, dirnames, filenames in os.walk(sessions_dir, onerror=_on_error):
                 dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
                 for fn in filenames:
                     if fn.endswith(".jsonl") and fn not in SKIP_FILENAMES:
                         files.append(Path(dirpath) / fn)
-        return sorted(files), None
+        if had_denied and not files:
+            return [], "permission_denied"
+        return sorted(files), ("partial_permission_denied" if had_denied else None)
     except PermissionError:
         return [], "permission_denied"
 
@@ -716,6 +900,13 @@ def _discover_codex_files(root: Path) -> Tuple[List[Path], Optional[str]]:
 def _discover_generic_files(root: Path) -> Tuple[List[Path], Optional[str]]:
     files: List[Path] = []
     seen: Set[Path] = set()
+    had_denied = False
+
+    def _on_error(exc: OSError) -> None:
+        nonlocal had_denied
+        if isinstance(exc, PermissionError):
+            had_denied = True
+
     try:
         for fn in GENERIC_ROOT_FILES:
             p = root / fn
@@ -724,7 +915,7 @@ def _discover_generic_files(root: Path) -> Tuple[List[Path], Optional[str]]:
                     files.append(p)
                     seen.add(p)
             except PermissionError:
-                return [], "permission_denied"
+                had_denied = True
 
         for sub in GENERIC_SESSION_DIRS:
             sub_dir = root / sub
@@ -732,8 +923,9 @@ def _discover_generic_files(root: Path) -> Tuple[List[Path], Optional[str]]:
                 if not sub_dir.is_dir():
                     continue
             except PermissionError:
-                return [], "permission_denied"
-            for dirpath, dirnames, filenames in os.walk(sub_dir):
+                had_denied = True
+                continue
+            for dirpath, dirnames, filenames in os.walk(sub_dir, onerror=_on_error):
                 rel_depth = len(Path(dirpath).relative_to(sub_dir).parts)
                 if rel_depth >= 4:
                     dirnames[:] = []
@@ -747,21 +939,23 @@ def _discover_generic_files(root: Path) -> Tuple[List[Path], Optional[str]]:
                         if p not in seen:
                             files.append(p)
                             seen.add(p)
-        return sorted(files), None
+        if had_denied and not files:
+            return [], "permission_denied"
+        return sorted(files), ("partial_permission_denied" if had_denied else None)
     except PermissionError:
         return [], "permission_denied"
 
 
-def discover_host_files(host: str, root: Path) -> Tuple[str, List[Path]]:
+def _discover_host_files_with_warn(host: str, root: Path) -> Tuple[str, List[Path], bool]:
     try:
         if not root.exists():
-            return "not_installed", []
-        # Verify readability of root itself.
-        list(root.iterdir())
+            return "not_installed", [], False
+        # Verify readability of root itself without materializing every entry.
+        next(root.iterdir(), None)
     except PermissionError:
-        return "permission_denied", []
+        return "permission_denied", [], False
     except OSError:
-        return "unreadable", []
+        return "unreadable", [], False
 
     if host == "antigravity":
         files, err = _discover_antigravity_files(root)
@@ -771,10 +965,16 @@ def discover_host_files(host: str, root: Path) -> Tuple[str, List[Path]]:
         files, err = _discover_generic_files(root)
 
     if err == "permission_denied":
-        return "permission_denied", []
+        return "permission_denied", [], False
+    partial_denied = err == "partial_permission_denied"
     if not files:
-        return "no_sessions", []
-    return "ok", files
+        return ("permission_denied" if partial_denied else "no_sessions"), [], partial_denied
+    return "ok", files, partial_denied
+
+
+def discover_host_files(host: str, root: Path) -> Tuple[str, List[Path]]:
+    status, files, _ = _discover_host_files_with_warn(host, root)
+    return status, files
 
 
 def _session_rank(session: Dict[str, Any]) -> Tuple[int, float]:
@@ -800,13 +1000,15 @@ def scan_hosts(
     since_ts: Optional[float],
     all_repos: bool = False,
     fold_code: bool = True,
+    keep_raw: bool = False,
+    clean_body: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
     dedup_by_ref: Dict[str, Dict[str, Any]] = {}
     coverage: Dict[str, Dict[str, Any]] = {}
 
     for host in hosts:
         root = overrides.get(host) or default_host_root(host)
-        status, files = discover_host_files(host, root)
+        status, files, partial_denied = _discover_host_files_with_warn(host, root)
         if status != "ok":
             coverage[host] = {"status": status, "root": str(root), "matched": 0, "scanned_files": 0, "parse_errors": 0}
             continue
@@ -814,11 +1016,13 @@ def scan_hosts(
         scanned_files = 0
         host_refs: Set[str] = set()
         parse_errors = 0
+        permission_warnings = 1 if partial_denied else 0
         for fpath in files:
             try:
                 st = fpath.stat()
             except PermissionError:
                 parse_errors += 1
+                permission_warnings += 1
                 continue
             except OSError:
                 continue
@@ -826,45 +1030,63 @@ def scan_hosts(
                 continue
             scanned_files += 1
             try:
+                if host == "codex" and not all_repos and repo_roots:
+                    _, peek_cwd = _codex_peek_meta(fpath)
+                    if peek_cwd and not any(_path_is_under(peek_cwd, r) for r in repo_roots):
+                        continue
                 if host == "antigravity":
-                    session = parse_antigravity_file(fpath, fold_code=fold_code)
+                    parsed_sessions = [parse_antigravity_file(
+                        fpath, fold_code=fold_code, keep_raw=keep_raw, clean_body=clean_body
+                    )]
                 elif host == "codex":
-                    session = parse_codex_file(fpath, fold_code=fold_code)
+                    parsed_sessions = [parse_codex_file(
+                        fpath, fold_code=fold_code, keep_raw=keep_raw, clean_body=clean_body
+                    )]
                 else:
-                    session = parse_generic_session_file(host, fpath, fold_code=fold_code)
-            except (PermissionError, OSError, ValueError):
+                    parsed_sessions = parse_generic_session_files(
+                        host, fpath, fold_code=fold_code, keep_raw=keep_raw, clean_body=clean_body
+                    )
+            except PermissionError:
+                parse_errors += 1
+                permission_warnings += 1
+                continue
+            except (OSError, ValueError):
                 parse_errors += 1
                 continue
-            if not session or session["turn_count"] == 0:
-                continue
-            if since_ts is not None and session["updated_at"] < since_ts:
-                continue
-
-            if all_repos:
-                match_level = "all"
-            else:
-                text_hints = [t["text"] for t in session["turns"][:4]]
-                match_level = match_repo_membership(session["cwds"], text_hints, repo_roots)
-                if not match_level:
+            for session in parsed_sessions:
+                if not session or session["turn_count"] == 0:
+                    continue
+                if since_ts is not None and session["updated_at"] < since_ts:
                     continue
 
-            session["match_level"] = match_level
-            ref = session["ref"]
-            if ref in dedup_by_ref:
-                dedup_by_ref[ref] = _merge_duplicate_session(dedup_by_ref[ref], session)
-            else:
-                dedup_by_ref[ref] = session
-            host_refs.add(ref)
+                if all_repos:
+                    match_level = "all"
+                else:
+                    text_hints = [t["text"] for t in session["turns"][:4]]
+                    match_level = match_repo_membership(session["cwds"], text_hints, repo_roots)
+                    if not match_level:
+                        continue
+
+                session["match_level"] = match_level
+                ref = session["ref"]
+                if ref in dedup_by_ref:
+                    dedup_by_ref[ref] = _merge_duplicate_session(dedup_by_ref[ref], session)
+                else:
+                    dedup_by_ref[ref] = session
+                host_refs.add(ref)
 
         matched = len(host_refs)
         host_status = "scanned" if (matched > 0 or parse_errors == 0) else "parse_error"
-        coverage[host] = {
+        cov_entry: Dict[str, Any] = {
             "status": host_status,
             "root": str(root),
             "matched": matched,
             "scanned_files": scanned_files,
             "parse_errors": parse_errors,
         }
+        if permission_warnings:
+            cov_entry["permission_warnings"] = permission_warnings
+        coverage[host] = cov_entry
 
     matched_sessions = sorted(dedup_by_ref.values(), key=lambda s: s["updated_at"], reverse=True)
     return matched_sessions, coverage
@@ -879,7 +1101,8 @@ def format_coverage_line(coverage: Dict[str, Dict[str, Any]]) -> str:
     for host, info in coverage.items():
         st = info["status"]
         if st == "scanned":
-            ok_parts.append("%s(%d)" % (host, info["matched"]))
+            warn = "!" if info.get("permission_warnings") else ""
+            ok_parts.append("%s(%d%s)" % (host, info["matched"], warn))
         else:
             skip_parts.append("%s(%s)" % (host, st))
     left = "覆盖：" + (", ".join(ok_parts) if ok_parts else "无")
@@ -899,6 +1122,9 @@ def cmd_list(args: argparse.Namespace) -> int:
         repo_roots=repo_roots,
         since_ts=since_ts,
         all_repos=args.all_repos,
+        fold_code=False,
+        keep_raw=False,
+        clean_body=False,
     )
     limited = sessions[: args.limit]
 
@@ -971,18 +1197,19 @@ def cmd_search(args: argparse.Namespace) -> int:
         repo_roots=repo_roots,
         since_ts=since_ts,
         all_repos=args.all_repos,
+        keep_raw=False,
     )
 
     hits: List[Dict[str, Any]] = []
     for s in sessions:
-        role_turns = [t for t in s["turns"] if args.role == "all" or t["role"] == args.role]
+        role_turns = [(t, t["text"].lower()) for t in s["turns"] if args.role == "all" or t["role"] == args.role]
         # Prefer single-turn match of all terms; fallback to whole-session match across turns.
-        matched_turns = [t for t in role_turns if all(term in t["text"].lower() for term in terms)]
+        matched_turns = [t for t, low in role_turns if all(term in low for term in terms)]
         if not matched_turns:
-            combined = "\n".join(t["text"].lower() for t in role_turns)
+            combined = "\n".join(low for _, low in role_turns)
             if not all(term in combined for term in terms):
                 continue
-            matched_turns = [t for t in role_turns if any(term in t["text"].lower() for term in terms)]
+            matched_turns = [t for t, low in role_turns if any(term in low for term in terms)]
         snippets = [
             {
                 "turn": t["index"],
@@ -1040,14 +1267,17 @@ def _parse_turn_range(raw: Optional[str]) -> Tuple[Optional[int], Optional[int]]
     if not raw:
         return None, None
     text = raw.strip()
-    if "-" in text:
-        a, b = text.split("-", 1)
-        start = int(a) if a.strip() else 1
-        end = int(b) if b.strip() else None
-        if start < 1 or (end is not None and end < start):
-            raise RecallError("--turns 范围无效：%s" % raw)
-        return start, end
-    n = int(text)
+    try:
+        if "-" in text:
+            a, b = text.split("-", 1)
+            start = int(a) if a.strip() else 1
+            end = int(b) if b.strip() else None
+            if start < 1 or (end is not None and end < start):
+                raise RecallError("--turns 范围无效：%s" % raw)
+            return start, end
+        n = int(text)
+    except ValueError as exc:
+        raise RecallError("--turns 格式无效：%s" % raw) from exc
     if n < 1:
         raise RecallError("--turns 必须 >= 1：%s" % raw)
     return n, n
@@ -1056,8 +1286,10 @@ def _parse_turn_range(raw: Optional[str]) -> Tuple[Optional[int], Optional[int]]
 def cmd_detail(args: argparse.Namespace) -> int:
     ref = (args.ref or "").strip()
     turns_arg = args.turns
-    if "#" in ref and not turns_arg:
-        ref, turns_arg = ref.split("#", 1)
+    if "#" in ref:
+        ref, ref_turns = ref.split("#", 1)
+        if not turns_arg:
+            turns_arg = ref_turns
     if ":" not in ref:
         raise RecallError("--ref 格式必须为 <host>:<session-id>（可附 #start-end）：%s" % args.ref)
     host, target_id = ref.split(":", 1)
@@ -1065,34 +1297,90 @@ def cmd_detail(args: argparse.Namespace) -> int:
     target_id = target_id.strip()
     if host not in DEFAULT_HOSTS:
         raise RecallError("未知宿主：%s" % host)
+    if not target_id:
+        raise RecallError("--ref 缺少 session-id：%s" % args.ref)
+
+    start, end = _parse_turn_range(turns_arg)
 
     overrides = parse_host_overrides(args.host_root)
     root = overrides.get(host) or default_host_root(host)
-    status, files = discover_host_files(host, root)
-    if status != "ok":
-        raise RecallError("无法读取宿主 %s（%s）：%s" % (host, root, status))
 
-    found: Optional[Dict[str, Any]] = None
-    for fpath in files:
-        try:
-            if host == "antigravity":
-                session = parse_antigravity_file(fpath, fold_code=not args.raw_code, hydrate_full=True)
-            elif host == "codex":
-                session = parse_codex_file(fpath, fold_code=not args.raw_code)
-            else:
-                session = parse_generic_session_file(host, fpath, fold_code=not args.raw_code)
-        except (PermissionError, OSError, ValueError):
-            continue
-        if not session:
-            continue
-        if session["session_id"] == target_id or session["session_id"].startswith(target_id):
-            if found is None or _session_rank(session) >= _session_rank(found):
-                found = session
+    fold_code = not args.raw_code
+    exact_matches: Dict[str, Dict[str, Any]] = {}
+    prefix_matches: Dict[str, Dict[str, Any]] = {}
 
-    if not found:
+    def _record_match(session: Dict[str, Any]) -> None:
+        sid = session["session_id"]
+        if sid == target_id:
+            if sid not in exact_matches or _session_rank(session) >= _session_rank(exact_matches[sid]):
+                exact_matches[sid] = session
+        elif sid.startswith(target_id):
+            if sid not in prefix_matches or _session_rank(session) >= _session_rank(prefix_matches[sid]):
+                prefix_matches[sid] = session
+
+    # O(1) direct lookup for Antigravity before scanning brain/.
+    direct_ag = root / "brain" / target_id / ".system_generated" / "logs" / "transcript.jsonl"
+    if host == "antigravity" and "/" not in target_id and ".." not in target_id and direct_ag.is_file():
+        session = parse_antigravity_file(direct_ag, fold_code=fold_code, hydrate_full=True)
+        if session:
+            _record_match(session)
+    else:
+        status, files = discover_host_files(host, root)
+        if status != "ok":
+            raise RecallError("无法读取宿主 %s（%s）：%s" % (host, root, status))
+        if host == "antigravity":
+            # Filter by brain/<conv-id> directory name BEFORE parsing or hydrating!
+            exact_files = [f for f in files if _antigravity_session_id(f) == target_id]
+            candidate_files = exact_files
+            if not candidate_files:
+                prefix_files = [f for f in files if _antigravity_session_id(f).startswith(target_id)]
+                prefix_ids = sorted({_antigravity_session_id(f) for f in prefix_files})
+                if len(prefix_ids) > 1:
+                    raise RecallError("会话前缀不唯一：%s（命中：%s）" % (target_id, ", ".join(prefix_ids[:5])))
+                candidate_files = prefix_files
+            for fpath in candidate_files:
+                try:
+                    session = parse_antigravity_file(fpath, fold_code=fold_code, hydrate_full=True)
+                except (PermissionError, OSError, ValueError):
+                    continue
+                if session:
+                    _record_match(session)
+        elif host == "codex":
+            # Peek session_meta.id / stem before full file parse.
+            candidate_files = []
+            for fpath in files:
+                try:
+                    peek_sid, _ = _codex_peek_meta(fpath)
+                except (PermissionError, OSError):
+                    continue
+                cand_id = peek_sid or fpath.stem
+                if cand_id == target_id or cand_id.startswith(target_id):
+                    candidate_files.append(fpath)
+            for fpath in candidate_files:
+                try:
+                    session = parse_codex_file(fpath, fold_code=fold_code)
+                except (PermissionError, OSError, ValueError):
+                    continue
+                if session:
+                    _record_match(session)
+        else:
+            for fpath in files:
+                try:
+                    parsed_list = parse_generic_session_files(host, fpath, fold_code=fold_code)
+                except (PermissionError, OSError, ValueError):
+                    continue
+                for session in parsed_list:
+                    _record_match(session)
+
+    if target_id in exact_matches:
+        found = exact_matches[target_id]
+    elif len(prefix_matches) == 1:
+        found = next(iter(prefix_matches.values()))
+    elif len(prefix_matches) > 1:
+        raise RecallError("会话前缀不唯一：%s（命中：%s）" % (target_id, ", ".join(sorted(prefix_matches)[:5])))
+    else:
         raise RecallError("在宿主 %s 中找不到会话：%s" % (host, target_id))
 
-    start, end = _parse_turn_range(turns_arg)
     selected = [
         t
         for t in found["turns"]

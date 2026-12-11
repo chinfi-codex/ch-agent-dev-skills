@@ -111,6 +111,76 @@ def _git_path_exists(repo: Path, rev: str, path: str) -> bool:
     return result.returncode == 0
 
 
+def _git_tree_paths(repo: Path, rev: str) -> Optional[set]:
+    """Return the set of all file paths in *rev* via a single ls-tree call (None on error)."""
+    result = subprocess.run(
+        ["git", "-c", "core.quotepath=off", "-C", str(repo), "ls-tree", "-r", "--name-only", "-z", rev],
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    return {raw.decode("utf-8", "replace") for raw in result.stdout.split(b"\0") if raw}
+
+
+_CAT_FILE_HEADER_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})? (blob|tree|commit|tag) ([0-9]+)\Z")
+
+
+def _git_read_blobs(repo: Path, specs: Sequence[Tuple[str, str]]) -> Dict[Tuple[str, str], Optional[str]]:
+    """Batch-read multiple (rev, path) blobs in a single `git cat-file --batch` call."""
+    unique = list(dict.fromkeys(specs))
+    if not unique:
+        return {}
+    out: Dict[Tuple[str, str], Optional[str]] = {spec: None for spec in unique}
+    batch_specs: List[Tuple[str, str]] = []
+    for rev, path in unique:
+        if "\n" in rev or "\r" in rev or "\n" in path or "\r" in path:
+            out[(rev, path)] = _git_blob(repo, rev, path)
+        else:
+            batch_specs.append((rev, path))
+    if not batch_specs:
+        return out
+    payload = "".join("%s:%s\n" % (rev, path) for rev, path in batch_specs).encode("utf-8")
+    result = subprocess.run(
+        ["git", "-c", "core.quotepath=off", "-C", str(repo), "cat-file", "--batch"],
+        input=payload,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return out
+    buf = result.stdout
+    total = len(buf)
+    pos = 0
+    for spec in batch_specs:
+        nl = buf.find(b"\n", pos)
+        if nl < 0:
+            break
+        header = buf[pos:nl].decode("utf-8", "replace")
+        pos = nl + 1
+        match = _CAT_FILE_HEADER_RE.match(header)
+        if not match:
+            out[spec] = None
+            continue
+        obj_type = match.group(1)
+        size = int(match.group(2))
+        if pos + size > total:
+            break
+        if obj_type == "blob":
+            out[spec] = buf[pos:pos + size].decode("utf-8", "replace")
+        else:
+            out[spec] = None
+        pos += size + 1
+    return out
+
+
+def _git_commit_oid(repo: Path, rev: str) -> Optional[str]:
+    res = _git(repo, "rev-parse", "--verify", "--quiet", rev + "^{commit}", check=False)
+    if res.returncode != 0:
+        return None
+    return res.stdout.strip() or None
+
+
 def _normalize_prefix(value: Optional[str]) -> Optional[str]:
     if not value or not isinstance(value, str):
         return None
@@ -853,11 +923,25 @@ def _check_non_python_hunk(hunk_lines: Sequence[str], path: str) -> Optional[str
     return None
 
 
-def is_append_only_change(repo: Path, base: str, head: str, path: str) -> Tuple[bool, str]:
+def is_append_only_change(
+    repo: Path,
+    base: str,
+    head: str,
+    path: str,
+    *,
+    blob_cache: Optional[Dict[Tuple[str, str], Optional[str]]] = None,
+) -> Tuple[bool, str]:
     """Conservatively check whether *path* only appends new test cases without weakening."""
     if path.endswith(".py"):
-        base_text = _git_blob(repo, base, path)
-        head_text = _git_blob(repo, head, path)
+        if blob_cache is not None and (base, path) in blob_cache and (head, path) in blob_cache:
+            base_text = blob_cache[(base, path)]
+            head_text = blob_cache[(head, path)]
+        else:
+            fetched = _git_read_blobs(repo, [(base, path), (head, path)])
+            base_text = fetched[(base, path)]
+            head_text = fetched[(head, path)]
+            if blob_cache is not None:
+                blob_cache.update(fetched)
         if base_text is None or head_text is None:
             return False, "cannot read git blobs for Python AST comparison"
         try:
@@ -922,6 +1006,8 @@ def classify_test_changes(
     files: Sequence[Dict[str, Any]],
     verify_policy: Dict[str, Any],
     spec_entries: Optional[Sequence[Dict[str, Any]]] = None,
+    *,
+    blob_cache: Optional[Dict[Tuple[str, str], Optional[str]]] = None,
 ) -> Dict[str, Any]:
     """Classify test file changes into semantic tiers and emit ticket-gate findings."""
     gov = governance_policy(verify_policy)
@@ -938,6 +1024,20 @@ def classify_test_changes(
         f for f in files
         if _matches_test(f.get("path"), patterns) or _matches_test(f.get("old_path"), patterns)
     ]
+    # Batch-fetch all modified .py test blobs in one git cat-file --batch call.
+    if blob_cache is None:
+        blob_cache = {}
+    py_mod_specs: List[Tuple[str, str]] = []
+    for entry in changed:
+        status = str(entry.get("status") or "")
+        path = str(entry.get("path") or "")
+        if status not in ("A", "D") and not status.startswith("R") and path.endswith(".py"):
+            if (base, path) not in blob_cache:
+                py_mod_specs.append((base, path))
+            if (head, path) not in blob_cache:
+                py_mod_specs.append((head, path))
+    if py_mod_specs:
+        blob_cache.update(_git_read_blobs(repo, py_mod_specs))
     added: List[str] = []
     appended: List[str] = []
     review_queue: List[str] = []
@@ -1065,7 +1165,7 @@ def classify_test_changes(
 
         # Modified ("M" or similar)
         spec_item = spec_by_path.get(path)
-        is_append, reason = is_append_only_change(repo, base, head, path)
+        is_append, reason = is_append_only_change(repo, base, head, path, blob_cache=blob_cache)
         if is_append and allow_append:
             metrics["appended"] += 1
             appended.append(path)
@@ -1513,19 +1613,35 @@ def check_quarantine_diff(
     quarantine_path: str,
     max_age_days: int = 14,
     today: Optional[_dt.date] = None,
+    *,
+    head_entries: Optional[List[Dict[str, Any]]] = None,
+    blob_cache: Optional[Dict[Tuple[str, str], Optional[str]]] = None,
 ) -> List[Dict[str, str]]:
     """Reject quarantine clock tampering (moving registered-at forward or delete-reinsert)."""
     today = today or _dt.date.today()
     items: List[Dict[str, str]] = []
-    head_text = _git_blob(repo, head, quarantine_path)
-    if head_text is None:
-        return items
-    try:
-        head_entries = parse_quarantine_entries(head_text)
-    except (ValueError, agents_config.ConfigError) as exc:
-        return [{"check": "quarantine-clock", "level": "FAIL",
-                 "msg": "cannot parse %s at HEAD: %s" % (quarantine_path, exc)}]
-    base_text = _git_blob(repo, base, quarantine_path)
+    needed: List[Tuple[str, str]] = []
+    if head_entries is None and (blob_cache is None or (head, quarantine_path) not in blob_cache):
+        needed.append((head, quarantine_path))
+    if blob_cache is None or (base, quarantine_path) not in blob_cache:
+        needed.append((base, quarantine_path))
+    if needed:
+        fetched = _git_read_blobs(repo, needed)
+        if blob_cache is not None:
+            blob_cache.update(fetched)
+        else:
+            blob_cache = fetched
+
+    if head_entries is None:
+        head_text = blob_cache.get((head, quarantine_path))
+        if head_text is None:
+            return items
+        try:
+            head_entries = parse_quarantine_entries(head_text)
+        except (ValueError, agents_config.ConfigError) as exc:
+            return [{"check": "quarantine-clock", "level": "FAIL",
+                     "msg": "cannot parse %s at HEAD: %s" % (quarantine_path, exc)}]
+    base_text = blob_cache.get((base, quarantine_path))
     base_entries: List[Dict[str, Any]] = []
     if base_text is not None:
         try:
@@ -1627,19 +1743,56 @@ def check_quarantine_file(
     quarantine_path: str,
     max_age_days: int = 14,
     today: Optional[_dt.date] = None,
+    *,
+    entries: Optional[List[Dict[str, Any]]] = None,
+    tree_paths: Optional[set] = None,
+    blob_cache: Optional[Dict[Tuple[str, str], Optional[str]]] = None,
 ) -> List[Dict[str, str]]:
     """Validate quarantine TTL (by immutable registered-at), dangling paths, and closed destination tickets."""
     today = today or _dt.date.today()
-    text = _git_blob(repo, head, quarantine_path)
-    if text is None:
-        return []
-    try:
-        entries = parse_quarantine_entries(text)
-    except (ValueError, agents_config.ConfigError) as exc:
-        return [{"check": "quarantine", "level": "FAIL",
-                 "msg": "cannot parse %s at %s: %s" % (quarantine_path, head[:8], exc)}]
+    if blob_cache is None:
+        blob_cache = {}
+    if entries is None:
+        if (head, quarantine_path) not in blob_cache:
+            blob_cache.update(_git_read_blobs(repo, [(head, quarantine_path)]))
+        text = blob_cache.get((head, quarantine_path))
+        if text is None:
+            return []
+        try:
+            entries = parse_quarantine_entries(text)
+        except (ValueError, agents_config.ConfigError) as exc:
+            return [{"check": "quarantine", "level": "FAIL",
+                     "msg": "cannot parse %s at %s: %s" % (quarantine_path, head[:8], exc)}]
 
-    head_is_commit = _git(repo, "rev-parse", "--verify", "--quiet", head + "^{commit}", check=False).returncode == 0
+    head_oid = _git_commit_oid(repo, head)
+    head_is_commit = head_oid is not None
+    head_matches_current_head = False
+    if head_is_commit:
+        if head == "HEAD":
+            head_matches_current_head = True
+        else:
+            current_head_oid = _git_commit_oid(repo, "HEAD")
+            head_matches_current_head = (current_head_oid is not None and current_head_oid == head_oid)
+    if tree_paths is None:
+        tree_paths = _git_tree_paths(repo, head)
+
+    # Pre-fetch all destination .md blobs at *head* in a single batch call.
+    if head_is_commit:
+        dest_specs: List[Tuple[str, str]] = []
+        for entry in entries:
+            dest = str(entry.get("destination") or "")
+            for match in _LOCAL_MD_PATH_RE.finditer(dest):
+                rel = match.group(1)
+                rel_path = Path(rel)
+                if rel_path.is_absolute() or ".." in rel_path.parts:
+                    continue
+                if tree_paths is not None and rel not in tree_paths:
+                    blob_cache.setdefault((head, rel), None)
+                elif (head, rel) not in blob_cache:
+                    dest_specs.append((head, rel))
+        if dest_specs:
+            blob_cache.update(_git_read_blobs(repo, dest_specs))
+
     items: List[Dict[str, str]] = []
     for entry in entries:
         name = str(entry.get("name") or "").strip()
@@ -1677,7 +1830,10 @@ def check_quarantine_file(
 
         token = _candidate_test_token(name)
         if token is not None:
-            exists = _git_path_exists(repo, head, token) or _git_path_exists(repo, head, "tests/" + token)
+            if tree_paths is not None:
+                exists = (token in tree_paths) or (("tests/" + token) in tree_paths)
+            else:
+                exists = _git_path_exists(repo, head, token) or _git_path_exists(repo, head, "tests/" + token)
             if not exists:
                 items.append({
                     "check": "quarantine",
@@ -1693,9 +1849,18 @@ def check_quarantine_file(
                 continue
             fm: Optional[Dict[str, Any]] = None
             if head_is_commit:
-                dest_blob = _git_blob(repo, head, rel)
+                dest_blob = blob_cache.get((head, rel))
                 if dest_blob is not None:
                     fm = _parse_frontmatter_text(dest_blob)
+                elif rel.startswith("dev/") and head_matches_current_head:
+                    # Gitignored/untracked local dev/ ticket fallback when inspecting current HEAD.
+                    local_file = repo / rel
+                    try:
+                        resolved_repo = repo.resolve()
+                        if local_file.is_file() and local_file.resolve().relative_to(resolved_repo):
+                            fm = agents_config.read_frontmatter(local_file)
+                    except (agents_config.ConfigError, OSError, UnicodeError, ValueError):
+                        fm = None
             else:
                 local_file = repo / rel
                 if local_file.is_file():
@@ -1789,18 +1954,25 @@ def check_candidate_hygiene(
     net_loc = sum(int(f["added"]) - int(f["deleted"]) for f in test_files)
 
     items: List[Dict[str, str]] = []
+    candidate_paths = _git_tree_paths(repo, candidate)
+    blob_cache: Dict[Tuple[str, str], Optional[str]] = {}
+
+    def _exists_at_candidate(path: str) -> bool:
+        if candidate_paths is not None:
+            return path in candidate_paths
+        return _git_path_exists(repo, candidate, path)
 
     # 1. All [临时] entries in spec §3.1 must be absent at candidate HEAD (always enforced!)
     for entry in (spec_entries or []):
         path = entry["path"]
-        if entry["action"] == "临时" and _git_path_exists(repo, candidate, path):
+        if entry["action"] == "临时" and _exists_at_candidate(path):
             items.append({
                 "check": "test-hygiene",
                 "level": "FAIL",
                 "msg": "uncleaned [临时] test still exists at candidate %s: %s" % (candidate[:8], path),
             })
         elif (enforce and entry["action"] == "删除" and _matches_test(path, patterns)
-              and _git_path_exists(repo, candidate, path)):
+              and _exists_at_candidate(path)):
             items.append({
                 "check": "test-hygiene",
                 "level": "FAIL",
@@ -1811,7 +1983,7 @@ def check_candidate_hygiene(
     if transient_dir:
         transient_candidates = list(added) + [entry["to"] for entry in renamed if entry.get("to")]
         for path in sorted(set(transient_candidates)):
-            if is_transient_path(path, transient_dir) and _git_path_exists(repo, candidate, path):
+            if is_transient_path(path, transient_dir) and _exists_at_candidate(path):
                 items.append({
                     "check": "test-hygiene",
                     "level": "FAIL",
@@ -1819,15 +1991,36 @@ def check_candidate_hygiene(
                         candidate[:8], transient_dir, path),
                 })
 
-    # 3. Quarantine TTL & validity check (when quarantine-file is configured)
+    # 3. Quarantine TTL & validity check (parse candidate quarantine YAML once, batch-read base if changed)
     if quarantine_file:
-        items.extend(check_quarantine_file(repo, candidate, quarantine_file, max_age_days, today=today))
-        if any(f["path"] == quarantine_file or f.get("old_path") == quarantine_file for f in files):
-            items.extend(check_quarantine_diff(repo, review_base, candidate, quarantine_file,
-                                               max_age_days, today=today))
+        q_changed = any(f["path"] == quarantine_file or f.get("old_path") == quarantine_file for f in files)
+        q_specs: List[Tuple[str, str]] = [(candidate, quarantine_file)]
+        if q_changed:
+            q_specs.append((review_base, quarantine_file))
+        blob_cache.update(_git_read_blobs(repo, q_specs))
+        q_text = blob_cache.get((candidate, quarantine_file))
+        if q_text is not None:
+            try:
+                parsed_q_entries = parse_quarantine_entries(q_text)
+            except (ValueError, agents_config.ConfigError) as exc:
+                items.append({"check": "quarantine", "level": "FAIL",
+                              "msg": "cannot parse %s at %s: %s" % (quarantine_file, candidate[:8], exc)})
+                parsed_q_entries = None
+            if parsed_q_entries is not None:
+                items.extend(check_quarantine_file(
+                    repo, candidate, quarantine_file, max_age_days, today=today,
+                    entries=parsed_q_entries, tree_paths=candidate_paths, blob_cache=blob_cache,
+                ))
+                if q_changed:
+                    items.extend(check_quarantine_diff(
+                        repo, review_base, candidate, quarantine_file, max_age_days, today=today,
+                        head_entries=parsed_q_entries, blob_cache=blob_cache,
+                    ))
 
     # 4. Aggregate disposition across candidate diff
-    classified = classify_test_changes(repo, review_base, candidate, files, verify_policy, spec_entries)
+    classified = classify_test_changes(
+        repo, review_base, candidate, files, verify_policy, spec_entries, blob_cache=blob_cache,
+    )
     if enforce:
         for item in classified["items"]:
             if item["level"] in ("FAIL", "WARN") and item["check"] in ("test-hygiene", "test-change"):
@@ -1925,6 +2118,9 @@ def cli_check(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
 
     items: List[Dict[str, str]] = []
     added_paths: List[str] = []
+    head_paths = _git_tree_paths(repo, head)
+    blob_cache: Dict[Tuple[str, str], Optional[str]] = {}
+    q_changed = False
     if args.base:
         files = _diff_entries(repo, args.base, head)
         for f in files:
@@ -1933,7 +2129,8 @@ def cli_check(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
             if status == "A" and _matches_test(path, patterns):
                 added_paths.append(path)
             elif status.startswith("R"):
-                if transient_dir and is_transient_path(path, transient_dir) and _git_path_exists(repo, head, path):
+                exists_at_head = (path in head_paths) if head_paths is not None else _git_path_exists(repo, head, path)
+                if transient_dir and is_transient_path(path, transient_dir) and exists_at_head:
                     items.append({
                         "check": "test-hygiene",
                         "level": "FAIL",
@@ -1943,7 +2140,20 @@ def cli_check(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
                 if _matches_test(path, patterns):
                     added_paths.append(path)
         if quarantine_file and any(f["path"] == quarantine_file or f.get("old_path") == quarantine_file for f in files):
-            items.extend(check_quarantine_diff(repo, args.base, head, quarantine_file, max_age_days))
+            q_changed = True
+
+    # Batch-read all needed blobs (added/renamed .py for --python-ast + quarantine at head/base).
+    batch_specs: List[Tuple[str, str]] = []
+    if args.python_ast:
+        for path in added_paths:
+            if not is_transient_path(path, transient_dir) and path.endswith(".py"):
+                batch_specs.append((head, path))
+    if quarantine_file:
+        batch_specs.append((head, quarantine_file))
+        if q_changed and args.base:
+            batch_specs.append((args.base, quarantine_file))
+    if batch_specs:
+        blob_cache.update(_git_read_blobs(repo, batch_specs))
 
     for path in added_paths:
         if is_transient_path(path, transient_dir):
@@ -1957,12 +2167,29 @@ def cli_check(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
             items.append({"check": "test-hygiene", "level": "FAIL",
                           "msg": "new test %s hits forbidden name pattern %r" % (path, hit_name)})
         if args.python_ast and path.endswith(".py"):
-            blob = _git_blob(repo, head, path)
+            blob = blob_cache.get((head, path))
             if blob is not None:
                 items.extend(check_python_test_ast(path, blob))
 
     if quarantine_file:
-        items.extend(check_quarantine_file(repo, head, quarantine_file, max_age_days))
+        q_text = blob_cache.get((head, quarantine_file))
+        if q_text is not None:
+            try:
+                parsed_q_entries = parse_quarantine_entries(q_text)
+            except (ValueError, agents_config.ConfigError) as exc:
+                items.append({"check": "quarantine", "level": "FAIL",
+                              "msg": "cannot parse %s at %s: %s" % (quarantine_file, head[:8], exc)})
+                parsed_q_entries = None
+            if parsed_q_entries is not None:
+                if q_changed and args.base:
+                    items.extend(check_quarantine_diff(
+                        repo, args.base, head, quarantine_file, max_age_days,
+                        head_entries=parsed_q_entries, blob_cache=blob_cache,
+                    ))
+                items.extend(check_quarantine_file(
+                    repo, head, quarantine_file, max_age_days,
+                    entries=parsed_q_entries, tree_paths=head_paths, blob_cache=blob_cache,
+                ))
 
     failed = any(item["level"] == "FAIL" for item in items)
     payload = {

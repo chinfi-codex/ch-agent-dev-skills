@@ -430,6 +430,49 @@ class ArchCheckTest(unittest.TestCase):
             self.assertIn(category, warn_by_rule[ident]["message"])
             self.assertIn("not enforced", warn_by_rule[ident]["message"])
 
+    def test_cli_missing_repo_inverted_hook_markers_and_json_parent_dirs(self):
+        # Missing --repo must exit cleanly with code 2 (no unhandled traceback) for check/validate/render.
+        missing = str(self.root / "nonexistent-repo")
+        for subcmd in (["check", "--repo", missing, "--worktree"],
+                       ["validate", "--repo", missing, "--worktree"],
+                       ["render", "check", "--repo", missing, "--worktree"]):
+            res = subprocess.run([sys.executable, "-IB", str(SCRIPT), *subcmd], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("ERROR:", res.stderr)
+            self.assertNotIn("Traceback", res.stderr)
+
+        # Inverted or mismatched pre-push hook markers must raise InputError (not ValueError).
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        hook = self.root / ".git/hooks/pre-push"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text("#!/bin/sh\n%s\n%s\n" % (ac.MARK_END, ac.MARK_BEGIN), encoding="utf-8")
+        with self.assertRaisesRegex(ac.InputError, "inverted"):
+            ac.install_hook(self.root)
+        hook.write_text("#!/bin/sh\n%s\n" % ac.MARK_BEGIN, encoding="utf-8")
+        with self.assertRaisesRegex(ac.InputError, "mismatched"):
+            ac.install_hook(self.root)
+
+        # --json creates missing parent directories cleanly and fails with exit 2 on OSError.
+        (self.root / "docs").mkdir(exist_ok=True)
+        (self.root / "docs/ARCH-CHECK.json").write_text(json.dumps(rules()), encoding="utf-8")
+        nested_json = self.root / "out/sub/report.json"
+        res_ok = subprocess.run(
+            [sys.executable, "-IB", str(SCRIPT), "check", "--repo", str(self.root), "--worktree",
+             "--json", str(nested_json)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        self.assertTrue(nested_json.is_file())
+        # Passing a directory path to --json must exit 2 cleanly without traceback.
+        res_err = subprocess.run(
+            [sys.executable, "-IB", str(SCRIPT), "check", "--repo", str(self.root), "--worktree",
+             "--json", str(nested_json.parent)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(res_err.returncode, 2)
+        self.assertIn("ERROR:", res_err.stderr)
+        self.assertNotIn("Traceback", res_err.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

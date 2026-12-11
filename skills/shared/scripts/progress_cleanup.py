@@ -91,6 +91,21 @@ def _sha256(path):
     return h.hexdigest()
 
 
+def _cached_sha256(path, stat_cache=None, st=None):
+    if stat_cache is None:
+        return _sha256(path)
+    if st is None:
+        st = Path(path).lstat()
+    key = str(path)
+    sig = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    cached = stat_cache.get(key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    digest = _sha256(path)
+    stat_cache[key] = (sig, digest)
+    return digest
+
+
 def _git(repo, *args, check=False, timeout=30):
     result = subprocess.run(
         ["git", "-c", "core.quotepath=off", "-C", str(repo), *args],
@@ -117,18 +132,32 @@ def _active_descendant_children(repo, branch, local_branches):
     """Return active/ready child tickets whose branch descends from *branch*."""
     import progress
 
-    candidates = []
-    for other in local_branches:
-        if other == branch:
-            continue
-        match = progress.ISSUE_ID_RE.search(other)
-        if match:
-            candidates.append((other, match.group(0).lower()))
+    desc_res = _git(repo, "for-each-ref", "--contains", "refs/heads/" + branch,
+                    "refs/heads", "--format=%(refname:short)")
+    if desc_res.returncode == 0:
+        descendants = {line.strip() for line in desc_res.stdout.splitlines() if line.strip()} - {branch}
+        candidates = []
+        for other in sorted(descendants):
+            if other not in local_branches:
+                continue
+            match = progress.ISSUE_ID_RE.search(other)
+            if match:
+                candidates.append((other, match.group(0).lower()))
+        pre_filtered = True
+    else:
+        candidates = []
+        for other in local_branches:
+            if other == branch:
+                continue
+            match = progress.ISSUE_ID_RE.search(other)
+            if match:
+                candidates.append((other, match.group(0).lower()))
+        pre_filtered = False
     if not candidates:
         return []
     tix_multi = {}
     for feat in progress.find_features(repo):
-        for item in progress.load_issues(repo, feat, progress.load_events(feat), {}):
+        for item in progress.load_issues(repo, feat, progress.load_events(feat), {}, with_probe=False):
             tix_multi.setdefault(item["id"], []).append(item)
     active_children = []
     for other, iid in candidates:
@@ -136,9 +165,11 @@ def _active_descendant_children(repo, branch, local_branches):
         if not child or child["status"] not in {"in-progress", "in-review", "mr-submitted",
                                                 "merged", "needs-human", "confirmed"}:
             continue
-        result = _git(repo, "merge-base", "--is-ancestor", "refs/heads/" + branch, "refs/heads/" + other)
-        if result.returncode == 0:
-            active_children.append(f"{child['feature']}·{child['id']}({child['status']})")
+        if not pre_filtered:
+            result = _git(repo, "merge-base", "--is-ancestor", "refs/heads/" + branch, "refs/heads/" + other)
+            if result.returncode != 0:
+                continue
+        active_children.append(f"{child['feature']}·{child['id']}({child['status']})")
     return active_children
 
 
@@ -198,7 +229,7 @@ def _is_repro(relative):
             or path.name in REPRO_FILES or path.suffix in {".pyc", ".pyo"})
 
 
-def _lstat_snapshot(path, relative, xy):
+def _lstat_snapshot(path, relative, xy, stat_cache=None):
     item = {"path": Path(relative).as_posix().rstrip("/"), "xy": xy}
     try:
         stat = path.lstat()
@@ -208,7 +239,8 @@ def _lstat_snapshot(path, relative, xy):
     if path.is_symlink():
         item.update(kind="symlink", target=os.readlink(path))
     elif path.is_file():
-        item.update(kind="file", size=stat.st_size, sha256=_sha256(path),
+        item.update(kind="file", size=stat.st_size,
+                    sha256=_cached_sha256(path, stat_cache, st=stat),
                     mode=stat.st_mode & 0o777)
     elif path.is_dir():
         item["kind"] = "directory"
@@ -217,7 +249,7 @@ def _lstat_snapshot(path, relative, xy):
     return item
 
 
-def _worktree_snapshot(worktree, status=None):
+def _worktree_snapshot(worktree, status=None, stat_cache=None):
     """Hash changed/untracked and non-reproducible ignored files.
 
     Reproducible build/dependency trees (node_modules, .venv, __pycache__, dist,
@@ -241,7 +273,7 @@ def _worktree_snapshot(worktree, status=None):
         if visited > MAX_WALK_FILES:
             raise CleanupError("worktree 文件过多，无法形成完整删除授权")
         if path.is_dir() and not path.is_symlink():
-            snapshot.append(_lstat_snapshot(path, relative, xy))
+            snapshot.append(_lstat_snapshot(path, relative, xy, stat_cache=stat_cache))
             for directory, dirnames, filenames in os.walk(path, topdown=True, followlinks=False):
                 kept_dirs = []
                 for d in sorted(dirnames):
@@ -259,12 +291,12 @@ def _worktree_snapshot(worktree, status=None):
                     if child.is_symlink():
                         add(child, child_rel, xy)
                     else:
-                        snapshot.append(_lstat_snapshot(child, child_rel, xy))
+                        snapshot.append(_lstat_snapshot(child, child_rel, xy, stat_cache=stat_cache))
                 for name in sorted(filenames):
                     child = Path(directory) / name
                     add(child, (Path(relative) / child.relative_to(path)).as_posix(), xy)
         else:
-            snapshot.append(_lstat_snapshot(path, relative, xy))
+            snapshot.append(_lstat_snapshot(path, relative, xy, stat_cache=stat_cache))
 
     for entry in status:
         add(root / entry["path"].rstrip("/"), entry["path"], entry["xy"])
@@ -299,61 +331,58 @@ def _validate_dev_symlink(worktree, repo):
             "target_text": os.readlink(link), "resolved": str(target)}
 
 
-def _analyze_worktree(worktree, repo):
+def _analyze_worktree(worktree, repo, stat_cache=None):
     worktree, repo = Path(worktree), Path(repo)
     status = _status_entries(worktree)
     dev_link = _validate_dev_symlink(worktree, repo)
-    snapshot = _worktree_snapshot(worktree, status)
+    snapshot = _worktree_snapshot(worktree, status, stat_cache=stat_cache)
     by_path = {(item["path"], item["xy"]): item for item in snapshot}
     salvage, symlinks = [], []
     skipped_repro = skipped_same = 0
     logical_bytes = unique_bytes = 0
     unique_hashes = set()
-    tracked_changes = 0
+    tracked_changes = sum(1 for entry in status if entry["xy"] not in ("??", "!!"))
     try:
         same_device = worktree.stat().st_dev == (repo / "dev").stat().st_dev
     except OSError:
         same_device = worktree.stat().st_dev == repo.stat().st_dev
 
-    for entry in status:
-        xy, relative = entry["xy"], entry["path"].rstrip("/")
-        path = worktree / relative
-        if xy not in ("??", "!!"):
-            tracked_changes += 1
-        candidates = [item for key, item in by_path.items()
-                      if key[1] == xy and (key[0] == relative or key[0].startswith(relative + "/"))]
-        for item in candidates:
-            rel = item["path"]
-            if rel == "dev" and dev_link.get("valid"):
-                continue  # authorized main-dev link: snapshot it, never package/follow it
-            current = worktree / rel
-            if item["kind"] == "symlink":
-                symlinks.append({"path": rel, "target": item["target"]})
-                continue
-            if item["kind"] != "file":
-                continue
-            if _is_repro(rel):
-                skipped_repro += 1
-                continue
-            kind = "modified" if xy not in ("??", "!!") else ("ignored" if xy == "!!" else "untracked")
-            digest = item["sha256"]
-            if kind != "modified":
-                main_file = repo / rel
-                try:
-                    if (main_file.is_file() and not main_file.is_symlink()
-                            and main_file.stat().st_size == item["size"]
-                            and _sha256(main_file) == digest):
+    for item in by_path.values():
+        xy = item["xy"]
+        if xy == "old":
+            continue
+        rel = item["path"]
+        if rel == "dev" and dev_link.get("valid"):
+            continue  # authorized main-dev link: snapshot it, never package/follow it
+        if item["kind"] == "symlink":
+            symlinks.append({"path": rel, "target": item["target"]})
+            continue
+        if item["kind"] != "file":
+            continue
+        if _is_repro(rel):
+            skipped_repro += 1
+            continue
+        kind = "modified" if xy not in ("??", "!!") else ("ignored" if xy == "!!" else "untracked")
+        digest = item["sha256"]
+        if kind != "modified":
+            main_file = repo / rel
+            try:
+                if not main_file.is_symlink() and main_file.is_file():
+                    main_st = main_file.lstat()
+                    if (main_st.st_size == item["size"]
+                            and _cached_sha256(main_file, stat_cache, st=main_st) == digest):
                         skipped_same += 1
                         continue
-                except OSError:
-                    pass
-            logical_bytes += item["size"]
-            if digest not in unique_hashes:
-                unique_hashes.add(digest)
-                unique_bytes += item["size"]
-            if unique_bytes > MAX_SALVAGE_BYTES and not same_device:
-                raise CleanupError("跨设备 salvage 超过 1 GiB，拒绝在未控制体积时清理")
-            salvage.append(_entry(current, rel, kind, digest))
+            except OSError:
+                pass
+        logical_bytes += item["size"]
+        if digest not in unique_hashes:
+            unique_hashes.add(digest)
+            unique_bytes += item["size"]
+        if unique_bytes > MAX_SALVAGE_BYTES and not same_device:
+            raise CleanupError("跨设备 salvage 超过 1 GiB，拒绝在未控制体积时清理")
+        salvage.append({"abs": str(worktree / rel), "path": rel, "kind": kind,
+                        "size": item["size"], "sha256": digest})
     salvage.sort(key=lambda item: item["path"])
     symlinks.sort(key=lambda item: item["path"])
     logs = [item for item in snapshot
@@ -371,13 +400,66 @@ def _analyze_worktree(worktree, repo):
 
 
 def _referenced_docs(feature_dir):
+    root = Path(feature_dir)
     documents = []
-    for path in Path(feature_dir).rglob("*.md"):
-        try:
-            documents.append(path.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            pass
+    is_legacy_feature = (root.parent.parent.name == "features"
+                         and root.parent.parent.parent.name == "dev")
+    for directory, dirnames, filenames in os.walk(root, followlinks=False):
+        dir_path = Path(directory)
+        dirnames[:] = sorted(
+            name for name in dirnames
+            if name not in DEV_CACHE_DIRS
+            and name not in (".git", ".salvage", ".staging")
+            and not (dir_path / name).is_symlink()
+            and not (is_legacy_feature and dir_path == root and name == "campaigns")
+        )
+        for name in sorted(filenames):
+            if not name.endswith(".md"):
+                continue
+            path = dir_path / name
+            if path.is_symlink():
+                continue
+            try:
+                documents.append(path.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                pass
     return "\n".join(documents)
+
+
+def _dev_cache_dir_summary(root):
+    """Compute (total_bytes, sha256_metadata_digest) of a cache dir without reading file bytes."""
+    hasher = hashlib.sha256()
+    total_size = 0
+    root_path = Path(root)
+
+    def walk(directory, rel_prefix):
+        nonlocal total_size
+        try:
+            items = sorted(os.scandir(directory), key=lambda e: e.name)
+        except OSError as exc:
+            raise CleanupError("无法扫描 dev 缓存目录：%s（%s）" % (directory, exc))
+        for entry in items:
+            rel = (rel_prefix + "/" + entry.name) if rel_prefix else entry.name
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if entry.is_symlink():
+                kind = "l"
+                size = 0
+            elif entry.is_dir(follow_symlinks=False):
+                kind = "d"
+                size = 0
+            else:
+                kind = "f"
+                size = st.st_size
+                total_size += size
+            hasher.update(("%s\0%s\0%d\0%d\n" % (rel, kind, size, st.st_mtime_ns)).encode("utf-8", errors="surrogateescape"))
+            if kind == "d":
+                walk(entry.path, rel)
+
+    walk(root_path, "")
+    return total_size, hasher.hexdigest()
 
 
 def _is_dev_candidate(impl_dir, path):
@@ -391,18 +473,33 @@ def _is_dev_candidate(impl_dir, path):
 def _analyze_dev_cleanup(feature_dir, issue_id=None):
     roots = ([Path(feature_dir) / "impl" / issue_id] if issue_id
              else sorted(path for path in (Path(feature_dir) / "impl").glob("issue-*") if path.is_dir()))
-    documents = _referenced_docs(feature_dir)
+    documents = None
     entries, skipped_referenced = [], 0
     for impl_dir in roots:
         if not impl_dir.is_dir() or impl_dir.is_symlink():
             continue
-        for directory, dirnames, filenames in os.walk(impl_dir, followlinks=False):
-            dirnames[:] = [name for name in dirnames
-                           if not (Path(directory) / name).is_symlink()]
+        for directory, dirnames, filenames in os.walk(impl_dir, topdown=True, followlinks=False):
+            dir_path = Path(directory)
+            kept_dirs = []
+            for name in sorted(dirnames):
+                child_dir = dir_path / name
+                if child_dir.is_symlink():
+                    continue
+                if name in DEV_CACHE_DIRS:
+                    cache_size, cache_digest = _dev_cache_dir_summary(child_dir)
+                    entries.append({
+                        "abs": str(child_dir), "path": str(child_dir),
+                        "kind": "dev-cache-dir", "size": cache_size, "sha256": cache_digest,
+                    })
+                    continue
+                kept_dirs.append(name)
+            dirnames[:] = kept_dirs
             for name in filenames:
-                path = Path(directory) / name
+                path = dir_path / name
                 if path.is_symlink() or not path.is_file() or not _is_dev_candidate(impl_dir, path):
                     continue
+                if documents is None:
+                    documents = _referenced_docs(feature_dir)
                 relative = path.relative_to(impl_dir).as_posix()
                 if relative in documents or name in documents:
                     skipped_referenced += 1
@@ -441,9 +538,12 @@ def parse_worktree_porcelain(text):
     return records
 
 
-def discover_resources(repo):
+def discover_resources(repo, main_branch=None):
     """Return all registered worktrees, local refs, remote refs and exact upstreams."""
     repo = Path(repo).resolve()
+    protected_names = {"main"}
+    if isinstance(main_branch, str) and main_branch.strip():
+        protected_names.add(main_branch.strip())
     listed = _git(repo, "worktree", "list", "--porcelain", check=True).stdout
     worktrees = parse_worktree_porcelain(listed)
     main_path = Path(worktrees[0]["path"]).resolve() if worktrees else repo
@@ -455,40 +555,10 @@ def discover_resources(repo):
         protected = item["main"] or item["bare"]
         reason = "主工作区" if item["main"] else ("bare worktree" if item["bare"] else None)
         name = item["branch_name"]
-        if name and (name == "main" or name.startswith(PROTECTED_PREFIXES)):
+        if name and (name in protected_names or name.startswith(PROTECTED_PREFIXES)):
             protected, reason = True, "受保护分支"
         item["protected"], item["protected_reason"] = bool(protected), reason
 
-    local = {}
-    result = _git(repo, "for-each-ref", "refs/heads",
-                  "--format=%(refname)%00%(refname:short)%00%(objectname)%00%(upstream:short)%00%(upstream)",
-                  check=True)
-    for line in result.stdout.splitlines():
-        parts = line.split("\0")
-        if len(parts) != 5:
-            continue
-        ref, name, oid, upstream, upstream_ref = parts
-        item = {"ref": ref, "name": name, "oid": oid,
-                "upstream": upstream or None, "upstream_ref": upstream_ref or None,
-                "upstream_oid": None, "remote_delete": None,
-                "protected": name == "main" or name.startswith(PROTECTED_PREFIXES)}
-        if upstream_ref:
-            remote_result = _git(repo, "rev-parse", "--verify", upstream_ref)
-            if remote_result.returncode == 0 and OID_RE.fullmatch(remote_result.stdout.strip()):
-                item["upstream_oid"] = remote_result.stdout.strip()
-        if upstream and upstream_ref:
-            remote = _git(repo, "config", "--get", "branch.%s.remote" % name)
-            merge = _git(repo, "config", "--get", "branch.%s.merge" % name)
-            remote_name = remote.stdout.strip() if remote.returncode == 0 else ""
-            merge_ref = merge.stdout.strip() if merge.returncode == 0 else ""
-            expected_upstream = None
-            if remote_name and remote_name != "." and merge_ref.startswith("refs/heads/"):
-                short = merge_ref[len("refs/heads/"):]
-                expected_upstream = remote_name + "/" + short
-                if upstream == expected_upstream and upstream_ref == "refs/remotes/" + expected_upstream:
-                    item["remote_delete"] = {"remote": remote_name, "ref": merge_ref,
-                                             "tracking_ref": upstream_ref, "oid": item["upstream_oid"]}
-        local[name] = item
     remote = {}
     remote_names = _git(repo, "remote").stdout.splitlines()
     result = _git(repo, "for-each-ref", "refs/remotes",
@@ -502,11 +572,61 @@ def discover_resources(repo):
                 prefix = "refs/remotes/" + remote_name + "/"
                 if parts[0].startswith(prefix):
                     remote[parts[0]].update(remote=remote_name, name=parts[0][len(prefix):])
+                    break
             if "name" not in remote[parts[0]] and parts[0].startswith("refs/remotes/"):
                 remainder = parts[0][len("refs/remotes/"):]
                 if "/" in remainder:
                     remote_name, branch_name = remainder.split("/", 1)
                     remote[parts[0]].update(remote=remote_name, name=branch_name)
+
+    branch_cfg = {}
+    cfg_result = _git(repo, "config", "--null", "--get-regexp", r"^branch\..*\.(remote|merge)$")
+    if cfg_result.returncode == 0:
+        for chunk in cfg_result.stdout.split("\0"):
+            if not chunk:
+                continue
+            key, _, val = chunk.partition("\n")
+            if not key.startswith("branch."):
+                continue
+            if key.endswith(".remote"):
+                bname = key[len("branch."):-len(".remote")]
+                branch_cfg.setdefault(bname, {})["remote"] = val.strip()
+            elif key.endswith(".merge"):
+                bname = key[len("branch."):-len(".merge")]
+                branch_cfg.setdefault(bname, {})["merge"] = val.strip()
+
+    local = {}
+    result = _git(repo, "for-each-ref", "refs/heads",
+                  "--format=%(refname)%00%(refname:short)%00%(objectname)%00%(upstream:short)%00%(upstream)",
+                  check=True)
+    for line in result.stdout.splitlines():
+        parts = line.split("\0")
+        if len(parts) != 5:
+            continue
+        ref, name, oid, upstream, upstream_ref = parts
+        item = {"ref": ref, "name": name, "oid": oid,
+                "upstream": upstream or None, "upstream_ref": upstream_ref or None,
+                "upstream_oid": None, "remote_delete": None,
+                "protected": name in protected_names or name.startswith(PROTECTED_PREFIXES)}
+        if upstream_ref:
+            remote_entry = remote.get(upstream_ref)
+            if remote_entry and OID_RE.fullmatch(remote_entry["oid"]):
+                item["upstream_oid"] = remote_entry["oid"]
+            else:
+                remote_result = _git(repo, "rev-parse", "--verify", upstream_ref)
+                if remote_result.returncode == 0 and OID_RE.fullmatch(remote_result.stdout.strip()):
+                    item["upstream_oid"] = remote_result.stdout.strip()
+        if upstream and upstream_ref:
+            bcfg = branch_cfg.get(name) or {}
+            remote_name = bcfg.get("remote", "")
+            merge_ref = bcfg.get("merge", "")
+            if remote_name and remote_name != "." and merge_ref.startswith("refs/heads/"):
+                short = merge_ref[len("refs/heads/"):]
+                expected_upstream = remote_name + "/" + short
+                if upstream == expected_upstream and upstream_ref == "refs/remotes/" + expected_upstream:
+                    item["remote_delete"] = {"remote": remote_name, "ref": merge_ref,
+                                             "tracking_ref": upstream_ref, "oid": item["upstream_oid"]}
+        local[name] = item
     return {"repo": str(repo), "main_worktree": str(main_path),
             "worktrees": worktrees, "local_branches": local, "remote_branches": remote}
 
@@ -656,7 +776,11 @@ def _feature_candidate(repo, feature_dir, round_name=None):
         raise CleanupError("候选提交不存在")
     if _full_oid(repo, candidate["merged_commit"]) != candidate["merged_commit"]:
         raise CleanupError("feature-merged 提交不存在")
-    if _full_oid(repo, candidate["integration_branch"]) != candidate["candidate"]:
+    integ_ref = candidate["integration_branch"]
+    if not integ_ref.startswith("refs/"):
+        integ_ref = "refs/heads/" + integ_ref
+    branch_oid = _full_oid(repo, integ_ref)
+    if branch_oid is not None and branch_oid != candidate["candidate"]:
         raise CleanupError("集成分支在候选后有后续提交，拒绝 feature 清理")
     target_oid = _full_oid(repo, candidate["main_branch"])
     if not target_oid or _git(repo, "merge-base", "--is-ancestor", candidate["merged_commit"], target_oid).returncode != 0:
@@ -718,7 +842,7 @@ def _feature_candidate(repo, feature_dir, round_name=None):
             if other.resolve() == path.resolve():
                 continue
             try:
-                other.resolve().relative_to(Path(feature_dir).resolve())
+                other.resolve().relative_to(integration.resolve())
                 continue  # earlier rounds of the same feature are not another tenant
             except ValueError:
                 pass
@@ -766,7 +890,8 @@ def _new_base(repo, intent, subject):
 
 
 def make_plan(repo, ticket=None, feature_dir=None, intent="close", operation_id=None,
-              authorize=True, recovery_authorization=None, authorized_at=None, round=None):
+              authorize=True, recovery_authorization=None, authorized_at=None, round=None,
+              stat_cache=None):
     """Build an immutable close/discard plan; code merge is intentionally absent."""
     repo = Path(repo).resolve()
     if recovery_authorization is not None:
@@ -795,7 +920,7 @@ def make_plan(repo, ticket=None, feature_dir=None, intent="close", operation_id=
     plan["_authorized_at"] = authorized_at or _now()
     try:
         config, config_path = _read_config(repo)
-        resources = discover_resources(repo)
+        resources = discover_resources(repo, main_branch=config.get("main-branch"))
         worktrees, refs = [], []
         branch = None
         target_oid = None
@@ -819,7 +944,7 @@ def make_plan(repo, ticket=None, feature_dir=None, intent="close", operation_id=
                     plan["branch"] = branch
                 elif len(recorded_branches) > 1:
                     raise CleanupError("merged 事件为票记录了多个 source branch，拒绝猜测")
-            if branch == target or branch == config.get("main-branch") or branch.startswith(PROTECTED_PREFIXES):
+            if branch == target or branch == config.get("main-branch") or branch == "main" or branch.startswith(PROTECTED_PREFIXES):
                 raise ProtectedResource("main/target/backup/preserve 分支永不作为票资源删除")
             local = resources["local_branches"].get(branch)
             branch_oid = local["oid"] if local else None
@@ -880,6 +1005,8 @@ def make_plan(repo, ticket=None, feature_dir=None, intent="close", operation_id=
         else:
             candidate = _feature_candidate(repo, subject["feature_dir"], subject.get("round"))
             branch = candidate["integration_branch"]
+            if branch == candidate["main_branch"] or branch == config.get("main-branch") or branch == "main" or branch.startswith(PROTECTED_PREFIXES):
+                raise ProtectedResource("main/protected 分支永不作为集成分支删除")
             plan["branch"] = branch
             plan["target_branch"] = candidate["main_branch"]
             plan["feature_candidate"] = candidate
@@ -910,7 +1037,7 @@ def make_plan(repo, ticket=None, feature_dir=None, intent="close", operation_id=
             if Path(item["path"]) == repo:
                 raise ProtectedResource("主工作区永不删除")
             if Path(item["path"]).is_dir():
-                analysis = _analyze_worktree(item["path"], repo)
+                analysis = _analyze_worktree(item["path"], repo, stat_cache=stat_cache)
             elif item["prunable"]:
                 analysis = {"entries": [], "symlinks": [], "snapshot": [],
                             "snapshot_sha256": _digest([]), "tracked_changes": 0,
@@ -1072,10 +1199,16 @@ def public_plan(plan):
     return {key: copy.deepcopy(value) for key, value in plan.items() if not key.startswith("_")}
 
 
-def _plan_from_authorization(repo, auth, operation_id=None):
+def _plan_from_authorization(repo, auth, operation_id=None, journal=None):
     if not isinstance(auth, dict) or auth.get("schema") != SCHEMA:
         raise CleanupError("journal 缺少受支持的 cleanup 授权")
     plan = copy.deepcopy(auth.get("view") or {})
+    if journal is not None:
+        state = operation_state(journal)
+    elif operation_id:
+        state = operation_state(OperationJournal.load(operation_path(repo, operation_id)))
+    else:
+        state = "authorized"
     plan.update(_repo=str(Path(repo).resolve()), _auth=copy.deepcopy(auth),
                 _refs=copy.deepcopy(auth["refs"]), _analyses=copy.deepcopy(auth["worktrees"]),
                 _dev=copy.deepcopy(auth["dev"]), _patch_base=auth.get("patch_base"),
@@ -1083,7 +1216,7 @@ def _plan_from_authorization(repo, auth, operation_id=None):
                 _config_path=auth["ticket"]["config_path"],
                 _config_sha256=auth["ticket"]["config_sha256"],
                 confirm=_digest(auth), operation_id=operation_id,
-                eligible=True, ok=True, state=operation_state(OperationJournal.load(operation_path(repo, operation_id))) if operation_id else "authorized")
+                eligible=True, ok=True, state=state)
     return plan
 
 
@@ -1105,12 +1238,17 @@ def operation_state(journal):
     return done[-1] if done else "authorized"
 
 
+def _registered_worktree_paths(repo):
+    listed = _git(repo, "worktree", "list", "--porcelain", check=True).stdout
+    return {str(Path(item["path"]).resolve()) for item in parse_worktree_porcelain(listed)}
+
+
 def _worktree_registration(repo, path):
     target = str(Path(path).resolve())
-    return any(item["path"] == target for item in discover_resources(repo)["worktrees"])
+    return target in _registered_worktree_paths(repo)
 
 
-def _verify_worktree_unchanged(item):
+def _verify_worktree_unchanged(item, stat_cache=None):
     resource, expected = item["resource"], item["analysis"]
     path = Path(resource["path"])
     if not path.is_dir():
@@ -1120,7 +1258,6 @@ def _verify_worktree_unchanged(item):
     head = _git(path, "rev-parse", "HEAD")
     if resource.get("head") and (head.returncode != 0 or head.stdout.strip() != resource["head"]):
         raise StaleOperation("journal 授权 worktree HEAD 已变化：%s" % path)
-    current = None
     # Hashing does not need the main repository except for dev-link validation;
     # validate that link separately against the authorization's resolved target.
     dev = expected.get("dev_symlink") or {}
@@ -1128,7 +1265,7 @@ def _verify_worktree_unchanged(item):
         link = path / "dev"
         if not link.is_symlink() or str(link.resolve()) != dev.get("resolved"):
             raise StaleOperation("删除前 dev 软链已变化：%s" % link)
-    snapshot = _worktree_snapshot(path)
+    snapshot = _worktree_snapshot(path, stat_cache=stat_cache)
     if _snapshot_digest(snapshot) != expected["snapshot_sha256"]:
         raise StaleOperation("删除前 worktree/ignored/.logs 状态已变化：%s" % path)
 
@@ -1152,7 +1289,7 @@ def _validate_salvage_package(target, operation_id):
     return manifest
 
 
-def _salvage(repo, plan, operation_id):
+def _salvage(repo, plan, operation_id, stat_cache=None):
     analyses = plan["_analyses"]
     needs_patch = bool(plan["intent"] == "discard" and plan["_refs"])
     needed = needs_patch or any(item["analysis"]["entries"] or item["analysis"]["tracked_changes"]
@@ -1169,11 +1306,11 @@ def _salvage(repo, plan, operation_id):
     files_root = staging / "files"
     manifest_files = []
     for item in analyses:
-        _verify_worktree_unchanged(item)
+        _verify_worktree_unchanged(item, stat_cache=stat_cache)
         analysis = item["analysis"]
         for entry in analysis["entries"]:
             source = Path(entry["abs"])
-            if not source.is_file() or source.is_symlink() or _sha256(source) != entry["sha256"]:
+            if not source.is_file() or source.is_symlink() or _cached_sha256(source, stat_cache) != entry["sha256"]:
                 raise StaleOperation("salvage 前文件已变化：%s" % entry["path"])
             obj = staging / "objects" / entry["sha256"]
             if obj.exists() and (obj.is_symlink() or _sha256(obj) != entry["sha256"]):
@@ -1230,9 +1367,10 @@ def resource_path(item):
     return item["resource"]["path"]
 
 
-def _quiesce(repo, plan):
-    for item in plan["_analyses"]:
-        _verify_worktree_unchanged(item)
+def _quiesce(repo, plan, resume=True, stat_cache=None):
+    if resume:
+        for item in plan["_analyses"]:
+            _verify_worktree_unchanged(item, stat_cache=stat_cache)
     try:
         config, _ = _read_config(repo, plan.get("_config_path"))
     except Exception as exc:
@@ -1255,30 +1393,46 @@ def _quiesce(repo, plan):
         raise CleanupError("活动会话/日志增长/服务未停止，拒绝删除：" + "；".join(map(str, blockers)),
                            code="active-resource")
     for item in plan["_analyses"]:
-        _verify_worktree_unchanged(item)
+        _verify_worktree_unchanged(item, stat_cache=stat_cache)
     return {"sessions": current["sessions"], "runtime": runtime_observed, "blockers": []}
 
 
 def _observe_worktrees_removed(repo, plan):
+    analyses = plan["_analyses"]
+    if not analyses:
+        return []
+    registered = _registered_worktree_paths(repo)
     remaining = []
-    for item in plan["_analyses"]:
+    for item in analyses:
         path = item["resource"]["path"]
-        if Path(path).exists() or Path(path).is_symlink() or _worktree_registration(repo, path):
+        target = str(Path(path).resolve())
+        if Path(path).exists() or Path(path).is_symlink() or target in registered:
             remaining.append(path)
     return remaining
 
 
-def _remove_worktrees(repo, plan, running):
-    for item in plan["_analyses"]:
+def _remove_worktrees(repo, plan, running, stat_cache=None):
+    analyses = plan["_analyses"]
+    registered_paths = _registered_worktree_paths(repo) if analyses else set()
+    for item in analyses:
         resource = item["resource"]
         path = resource["path"]
         exists = Path(path).exists() or Path(path).is_symlink()
-        registered = _worktree_registration(repo, path)
+        registered = str(Path(path).resolve()) in registered_paths
         if not exists and not registered:
+            if not running:
+                raise StaleOperation("worktree 在删除步骤前已消失且未登记：%s" % path)
             continue
-        if not running:
-            raise CleanupError("worktree 在授权步骤前消失或登记变化，拒绝猜测结果")
-        _verify_worktree_unchanged(item)
+        if not exists and registered:
+            if not running and not resource.get("prunable"):
+                raise StaleOperation("worktree 目录在授权步骤前消失：%s" % path)
+            prune = _git(repo, "worktree", "prune", "-v")
+            if prune.returncode:
+                raise CleanupError("git worktree prune 失败：" + (prune.stderr or prune.stdout).strip())
+            continue
+        if not registered and not running:
+            raise StaleOperation("worktree 登记在授权步骤前已消失：%s" % path)
+        _verify_worktree_unchanged(item, stat_cache=stat_cache)
         if exists:
             result = _git(repo, "worktree", "remove", "--force", path)
             if result.returncode:
@@ -1366,18 +1520,52 @@ def _update_refs(repo, plan, running):
     return observed
 
 
-def _replace_issue_status(text, status):
-    pattern = r"^status:\s*.*$"
-    replacement = "status: " + status
+def _issue_metadata_span(text):
     if text.startswith("---"):
-        if not re.search(pattern, text, re.M):
-            raise CleanupError("票 frontmatter 缺少 status")
-        return re.sub(pattern, replacement, text, count=1, flags=re.M)
+        end = text.find("\n---", 3)
+        if end >= 0:
+            return 3, end
+        raise CleanupError("票 frontmatter 缺少结束分隔符 ---")
     match = re.search(r"```yaml\s*\n(.*?)```", text, re.S)
-    if not match or not re.search(pattern, match.group(1), re.M):
+    if not match:
         raise CleanupError("票缺少可写 status")
-    block = re.sub(pattern, replacement, match.group(1), count=1, flags=re.M)
-    return text[:match.start(1)] + block + text[match.end(1):]
+    return match.start(1), match.end(1)
+
+
+def _extract_issue_status(text):
+    try:
+        start, end = _issue_metadata_span(text)
+    except CleanupError:
+        return None
+    match = re.search(r"^status:\s*([^\s#]+)", text[start:end], re.M)
+    return match.group(1).strip("'\"") if match else None
+
+
+def _replace_issue_status(text, status):
+    start, end = _issue_metadata_span(text)
+    block = text[start:end]
+    pattern = r"^status:\s*.*$"
+    if not re.search(pattern, block, re.M):
+        raise CleanupError("票 frontmatter 缺少 status")
+    updated = re.sub(pattern, "status: " + status, block, count=1, flags=re.M)
+    return text[:start] + updated + text[end:]
+
+
+def _event_host(repo, config_path=None):
+    env_host = (os.environ.get("AGENT_HOST") or os.environ.get("CH_AGENT_HOST") or "").strip()
+    if env_host:
+        return env_host
+    try:
+        config, _ = _read_config(repo, config_path)
+    except Exception:
+        config = None
+    if isinstance(config, dict):
+        dispatch = config.get("dispatch")
+        if isinstance(dispatch, dict) and isinstance(dispatch.get("hosts"), dict):
+            hosts = [str(k).strip() for k in dispatch["hosts"].keys() if str(k).strip()]
+            if len(hosts) == 1:
+                return hosts[0]
+    return "main-session"
 
 
 def _append_progress_event_once(path, event):
@@ -1398,7 +1586,7 @@ def _append_progress_event_once(path, event):
                     migrated = True
                 output.append(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
             if migrated:
-                atomic_write(path, "\n".join(output) + "\n")
+                atomic_write(path, "\n".join(output) + "\n", mode=0o644)
     return append_event_once(path, event, lock_path=lock_path)
 
 
@@ -1406,6 +1594,26 @@ def _compact_dev_and_account(repo, plan, operation_id, running, warnings):
     removed, bytes_freed, remaining = 0, 0, []
     for entry in plan["_dev"]["entries"]:
         path = Path(entry["abs"])
+        if entry.get("kind") == "dev-cache-dir":
+            if not path.exists():
+                if not running:
+                    raise StaleOperation("dev 缓存目录在 compact 前发生变化：%s" % path)
+                removed += 1
+                bytes_freed += entry["size"]
+                continue
+            if path.is_symlink() or not path.is_dir():
+                raise StaleOperation("dev 缓存目录类型已变化，保留：%s" % path)
+            actual_size, actual_digest = _dev_cache_dir_summary(path)
+            if actual_digest != entry["sha256"] or actual_size != entry["size"]:
+                raise StaleOperation("dev 缓存目录内容已变化，保留：%s" % path)
+            try:
+                shutil.rmtree(path)
+                removed += 1
+                bytes_freed += entry["size"]
+            except OSError as exc:
+                warnings.append("dev 缓存目录删除失败，保留：%s（%s）" % (path, exc))
+                remaining.append(str(path))
+            continue
         if not path.exists():
             if not running:
                 raise StaleOperation("dev 文件在 compact 前发生变化：%s" % path)
@@ -1442,19 +1650,24 @@ def _compact_dev_and_account(repo, plan, operation_id, running, warnings):
         lock = FileLock(str(issue_path) + ".cleanup.lock")
         with lock:
             text = issue_path.read_text(encoding="utf-8")
-            current = re.search(r"^status:\s*([^\s#]+)", text, re.M)
-            if current and current.group(1) == "deferred":
+            if _extract_issue_status(text) == "deferred":
                 status = "deferred"
             else:
                 if _sha256(issue_path) != plan["_auth"]["ticket"]["sha256"]:
                     raise StaleOperation("票文件在 deferred 前发生变化")
-                atomic_write(issue_path, _replace_issue_status(text, "deferred"))
+                atomic_write(issue_path, _replace_issue_status(text, "deferred"), mode=0o644)
                 status = "deferred"
     authorized_at = datetime.fromisoformat(plan["_auth"]["authorized_at"].replace("Z", "+00:00"))
-    event = {"event_id": operation_id + ":close-clean", "event": "close-clean",
+    event_state = "needs-attention" if warnings else "completed"
+    if warnings:
+        sig = _digest({"removed": removed, "warnings": list(warnings)})[:8]
+        event_id = "%s:close-clean:needs-attention:%s" % (operation_id, sig)
+    else:
+        event_id = operation_id + ":close-clean"
+    event = {"event_id": event_id, "event": "close-clean",
              "ts": authorized_at.astimezone().strftime("%Y-%m-%d %H:%M"), "issue": plan["issue"] or "feature",
-             "host": "dsh", "intent": plan["intent"], "cleanup_operation_id": operation_id,
-             "state": "needs-attention" if warnings else "completed",
+             "host": _event_host(repo, plan.get("_config_path")), "intent": plan["intent"], "cleanup_operation_id": operation_id,
+             "state": event_state,
              "note": "清理不合并代码；dev 删除 %d；警告 %d" % (removed, len(warnings))}
     _append_progress_event_once(Path(plan["subject"]["feature_dir"]) / "progress.jsonl", event)
     return {"dev_files_removed": removed, "bytes_freed": bytes_freed,
@@ -1493,11 +1706,13 @@ def _result(repo, journal, plan, warnings=None, error=None):
         state = "needs-attention"
     remaining = []
     remaining_worktrees = []
+    alive_refs = []
     try:
         remaining_worktrees = _observe_worktrees_removed(repo, plan)
         remaining.extend(remaining_worktrees)
         for ref in plan["_refs"]:
             if _git(repo, "rev-parse", "--verify", ref["ref"]).returncode == 0:
+                alive_refs.append(ref["ref"])
                 remaining.append("ref:" + ref["ref"])
         for entry in plan["_dev"]["entries"]:
             if Path(entry["abs"]).exists():
@@ -1515,8 +1730,7 @@ def _result(repo, journal, plan, warnings=None, error=None):
               "operation_id": journal.operation_id, "journal": str(journal.path),
               "intent": plan["intent"], "issue": plan["issue"], "branch": plan["branch"],
               "worktree_removed": not bool(remaining_worktrees),
-              "branch_deleted": not any(
-                  _git(repo, "rev-parse", "--verify", item["ref"]).returncode == 0 for item in plan["_refs"]),
+              "branch_deleted": not bool(alive_refs),
               "salvage_dir": salvage_dirs[0] if salvage_dirs else None,
               "salvaged_files": sum(len(item["analysis"]["entries"]) for item in plan["_analyses"]),
               "branch_patch_saved": bool(plan["intent"] == "discard" and plan["_refs"] and salvage_dirs),
@@ -1538,11 +1752,14 @@ def _result(repo, journal, plan, warnings=None, error=None):
     return result
 
 
-def _run_operation(repo, operation_id, resume):
-    journal, auth = _load_authorized(repo, operation_id)
-    plan = _plan_from_authorization(repo, auth, operation_id)
+def _run_operation(repo, operation_id, resume, stat_cache=None, journal=None, auth=None):
+    if journal is None or auth is None:
+        journal, auth = _load_authorized(repo, operation_id)
+    plan = _plan_from_authorization(repo, auth, operation_id, journal=journal)
     if journal.state == "completed":
         return _result(repo, journal, plan)
+    if stat_cache is None:
+        stat_cache = {}
     accumulated_warnings = []
     current = journal.current_step
     if current is None:
@@ -1563,14 +1780,14 @@ def _run_operation(repo, operation_id, resume):
         journal.advance(step_id, expected=expected)
         try:
             if step_id == "quiesced":
-                observed = _quiesce(repo, plan)
+                observed = _quiesce(repo, plan, resume=resume, stat_cache=stat_cache)
             elif step_id == "salvaged":
-                observed = _salvage(repo, plan, operation_id)
+                observed = _salvage(repo, plan, operation_id, stat_cache=stat_cache)
             elif step_id == "accounted":
                 observed = {"target": plan["target_branch"], "target_oid": plan["_target_oid"],
                             "merge_proof": plan.get("merge_proof"), "remaining_paths": plan.get("remaining_paths") or []}
             elif step_id == "worktree-removed":
-                observed = _remove_worktrees(repo, plan, running=True)
+                observed = _remove_worktrees(repo, plan, running, stat_cache=stat_cache)
             elif step_id == "refs-updated":
                 observed = _update_refs(repo, plan, running)
             elif step_id == "dev-compacted":
@@ -1605,9 +1822,10 @@ def apply_operation(repo, operation_id, confirm):
                 raise StaleOperation("确认指纹与授权 journal 不符，请重新预检")
             if operation_state(journal) != "authorized":
                 if journal.state == "completed":
-                    plan = _plan_from_authorization(repo, auth, operation_id)
+                    plan = _plan_from_authorization(repo, auth, operation_id, journal=journal)
                     return _result(repo, journal, plan)
                 raise StaleOperation("操作已开始，必须使用 reconcile 按真实状态恢复")
+            stat_cache = {}
             subject = auth["subject"]
             if subject["kind"] == "issue":
                 import progress
@@ -1619,25 +1837,28 @@ def apply_operation(repo, operation_id, confirm):
                     raise StaleOperation("授权票已不存在或不唯一")
                 rebuilt = make_plan(repo, ticket=ticket, intent=auth["intent"],
                                     operation_id=operation_id, authorize=False,
-                                    authorized_at=auth["authorized_at"])
+                                    authorized_at=auth["authorized_at"],
+                                    stat_cache=stat_cache)
             else:
                 rebuilt = make_plan(repo, feature_dir=subject["feature_dir"], intent="close",
                                     operation_id=operation_id, authorize=False,
                                     authorized_at=auth["authorized_at"],
-                                    round=subject.get("round"))
+                                    round=subject.get("round"),
+                                    stat_cache=stat_cache)
             if not rebuilt.get("eligible") or rebuilt["confirm"] != confirm:
                 detail = rebuilt.get("reason") or rebuilt.get("error")
                 if not rebuilt.get("eligible") and detail:
                     raise StaleOperation("锁内重建计划被拒绝：" + str(detail))
                 raise StaleOperation("锁内重建计划与确认指纹不同；任何票/config/OID/ignored/dev/runtime 变化都需重新授权")
-            return _run_operation(repo, operation_id, resume=False)
+            return _run_operation(repo, operation_id, resume=False, stat_cache=stat_cache,
+                                  journal=journal, auth=auth)
     except LockError as exc:
         raise CleanupError("另一清理/恢复操作持有仓库锁：" + str(exc), code="conflict")
 
 
 def inspect_operation(repo, operation_id):
     journal, auth = _load_authorized(repo, operation_id)
-    plan = _plan_from_authorization(repo, auth, operation_id)
+    plan = _plan_from_authorization(repo, auth, operation_id, journal=journal)
     result = _result(repo, journal, plan)
     result["next_step"] = journal.current_step
     result["confirm"] = _digest(auth)
@@ -1646,10 +1867,11 @@ def inspect_operation(repo, operation_id):
 
 def _record_reconcile_event(repo, operation_id, result):
     journal, auth = _load_authorized(repo, operation_id)
-    event = {"event_id": "%s:reconcile:%d" % (operation_id, journal.revision),
+    reconcile_state = str(result.get("state") or "unknown")
+    event = {"event_id": "%s:reconcile:%d:%s" % (operation_id, journal.revision, reconcile_state),
              "event": "reconcile", "ts": datetime.fromisoformat(auth["authorized_at"].replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M"),
              "issue": auth["subject"].get("id") if auth["subject"]["kind"] == "issue" else "feature",
-             "host": "dsh", "cleanup_operation_id": operation_id,
+             "host": _event_host(repo, (auth.get("ticket") or {}).get("config_path")), "cleanup_operation_id": operation_id,
              "revision": journal.revision, "state": result.get("state"),
              "note": "按 journal 与真实资源状态恢复；未机械重放合并或删除命令"}
     _append_progress_event_once(Path(auth["subject"]["feature_dir"]) / "progress.jsonl", event)

@@ -30,6 +30,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -50,8 +51,10 @@ SOURCE_SUFFIXES = {
     ".sh", ".sql", ".swift", ".ts", ".tsx", ".vue",
 }
 ASSERTION_RE = re.compile(
-    r"AssertionError|AssertionError:|FAILED|FAIL:|assertion failed|expected.*actual|"
-    r"assert\s|Expected| expectation |expect\(", re.I)
+    r"AssertionError|AssertionFailedError|\bFAILED\b|\bFAIL:|"
+    r"(?i:\bassertion\b[^\n]*\bfailed\b)|(?i:\bexpected\b[^\n]*\b(?:actual|but\s+was|got)\b)|"
+    r"\bExpected:|expected:<|(?m)^(?:\s*E\s+|\s*)assert\s|\bexpect\("
+)
 
 
 def _sibling(name: str):
@@ -77,6 +80,11 @@ def _get(value, *names, default=None):
 
 def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _read_bytes_and_sha(path: Path):
+    data = path.read_bytes()
+    return data, hashlib.sha256(data).hexdigest()
 
 
 def _json_bytes(value) -> bytes:
@@ -215,7 +223,7 @@ def _fast_command(config, ac=None) -> str:
         value = _get(_get(config, "quality-gate", "quality_gate", default={}), "fast")
     if not isinstance(value, str) or not value.strip():
         raise VerificationError("quality-gate.fast is missing; verification is failed closed")
-    if re.search(r"<[^>]+>", value):
+    if re.search(r"<[^\s<>|&;]+>", value):
         raise VerificationError("quality-gate.fast still contains a placeholder")
     return value.strip()
 
@@ -318,8 +326,10 @@ def verification_tasks(parsed, context, config, root: Path):
     policy = _get(config, "verify-policy", "verify_policy", default={}) or {}
     gate = _get(policy, "gate-scope", "gate_scope", default={}) or {}
     non_gating = set(_get(gate, "non-gating", "non_gating", default=[]) or [])
+    env_skip_allowed = bool(_get(gate, "env-skip", "env_skip", default=False))
     for task in tasks:
         task["non_gating"] = bool(non_gating.intersection(task.get("categories", [])))
+        task["env_skip_allowed"] = env_skip_allowed
         _reject_out_of_ticket_scope(task)
     return tasks
 
@@ -331,8 +341,18 @@ def _reject_out_of_ticket_scope(task) -> None:
         raise VerificationError("%s attempts forbidden ticket-level scoped/full execution" % task["id"])
     if re.search(r"(?:^|\s)--(?:scoped|full)(?:\s|$)", command):
         raise VerificationError("%s must not select scoped/full suites" % task["id"])
-    if task.get("kind") == "fast" and re.search(r"(?:^|\s)(?:scoped|full)(?:\s|$)", command):
-        raise VerificationError("%s must not select scoped/full suites" % task["id"])
+    if task.get("kind") == "fast":
+        try:
+            tokens = shlex.split(command)
+        except ValueError:
+            tokens = command.split()
+        for idx, tok in enumerate(tokens):
+            if tok in {"--scoped", "--full"}:
+                raise VerificationError("%s must not select scoped/full suites" % task["id"])
+            if tok in {"scoped", "full"}:
+                prev = tokens[idx - 1] if idx > 0 else ""
+                if prev not in {"-m", "-k", "not"}:
+                    raise VerificationError("%s must not select scoped/full suites" % task["id"])
 
 
 def _environment(task):
@@ -355,13 +375,27 @@ def _safe_cwd(repo: Path, relative: str) -> Path:
     return cwd
 
 
-def _artifact_path(impl_dir: Path, relative: str) -> Path:
-    path = (impl_dir / relative).resolve()
+def _no_symlink_relative(root: Path, relative: str, label: str = "raw artifact") -> Path:
+    rel = Path(relative)
+    if not relative or rel.is_absolute() or ".." in rel.parts:
+        raise VerificationError("%s path must be relative without '..': %s" % (label, relative))
+    cur = root
+    for part in rel.parts:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            raise VerificationError("%s must not traverse or point to symlink: %s" % (label, relative))
+    resolved = cur.resolve()
     try:
-        path.relative_to(impl_dir.resolve())
+        resolved.relative_to(root.resolve())
     except ValueError:
-        raise VerificationError("raw artifact escapes impl directory: %s" % relative)
-    return path
+        raise VerificationError("%s escapes impl directory: %s" % (label, relative))
+    return resolved
+
+
+def _artifact_path(impl_dir: Path, relative: str) -> Path:
+    return _no_symlink_relative(impl_dir, relative, "raw artifact")
 
 
 def _write_raw(impl_dir: Path, runner: str, ident: str, attempt: int, data: bytes, generation: str):
@@ -653,8 +687,14 @@ def _load_bug(path: Path):
         return None
 
 
-def _task_cache_key(before: dict, repo: Path, task: dict) -> tuple:
+def _task_cache_key(before: dict, repo: Path, task: dict, config=None) -> tuple:
     cwd = (repo / (task.get("cwd") or ".")).resolve()
+    env_skip_allowed = task.get("env_skip_allowed")
+    if env_skip_allowed is None and config is not None:
+        policy = _get(config, "verify-policy", "verify_policy", default={}) or {}
+        gate = _get(policy, "gate-scope", "gate_scope", default={}) or {}
+        env_skip_allowed = bool(_get(gate, "env-skip", "env_skip", default=False))
+    env_names = sorted(task.get("environment") or ())
     return (
         before["head"],
         before["tree"],
@@ -663,10 +703,11 @@ def _task_cache_key(before: dict, repo: Path, task: dict) -> tuple:
         str(cwd),
         task.get("expected_exit"),
         task.get("expected_output") or "",
-        tuple(sorted(task.get("environment") or ())),
+        tuple((name, os.environ.get(name, "")) for name in env_names),
         tuple(sorted(task.get("categories") or ())),
         tuple(sorted(task.get("quarantine") or ())),
         bool(task.get("non_gating", False)),
+        bool(env_skip_allowed),
     )
 
 
@@ -675,6 +716,12 @@ def _clone_cached_record(cached_record: dict, raw_bytes: bytes, *, task: dict,
     cloned = copy.deepcopy(cached_record)
     cloned["id"] = task["id"]
     cloned["runner"] = runner
+    cloned["test_paths"] = list(task.get("test_paths") or [])
+    selector = task.get("selector")
+    if isinstance(selector, str) and selector.strip():
+        cloned["selector"] = selector.strip()
+    else:
+        cloned.pop("selector", None)
     cloned["raw_log"] = _write_raw(impl_dir, runner, task["id"], cloned.get("attempt", 1),
                                    raw_bytes, generation)
     return cloned
@@ -696,7 +743,7 @@ def _run_tasks(*, issue_id, runner, base, repo, impl_dir, tasks, timeout, config
     if before["tracked_clean"] and not before["untracked_source"]:
         gen = generation_of(document)
         for task in tasks:
-            cache_key = _task_cache_key(before, repo, task) if command_cache is not None else None
+            cache_key = _task_cache_key(before, repo, task, config=config) if command_cache is not None else None
             if cache_key is not None and cache_key in command_cache:
                 cached_rec, cached_bytes = command_cache[cache_key]
                 record = _clone_cached_record(cached_rec, cached_bytes, task=task,
@@ -1133,14 +1180,7 @@ def write_evidence_and_manifest(impl_dir: Path, issue_id: str, primary=None,
 
 
 def _resolve_raw(document_path: Path, relative: str) -> Path:
-    if not relative or Path(relative).is_absolute():
-        raise VerificationError("raw log path must be relative and non-empty")
-    path = (document_path.parent / relative).resolve()
-    try:
-        path.relative_to(document_path.parent.resolve())
-    except ValueError:
-        raise VerificationError("raw log path escapes impl directory")
-    return path
+    return _no_symlink_relative(document_path.parent, relative, "raw log")
 
 
 def record_semantic_errors(record, raw_bytes: bytes):
@@ -1148,9 +1188,10 @@ def record_semantic_errors(record, raw_bytes: bytes):
     errors = []
     text = raw_bytes.decode("utf-8", errors="replace")
     if record["status"] == "env-skip":
-        if record["started"] or record["pass"] or record["skip_proof"]["kind"] != "env-skip":
+        items = (record.get("skip_proof") or {}).get("items") or []
+        if record["started"] or record["pass"] or record["skip_proof"]["kind"] != "env-skip" or not items:
             errors.append("%s invalid env-skip semantics" % record["id"])
-        for name in record["skip_proof"]["items"]:
+        for name in items:
             if name not in text:
                 errors.append("%s env-skip proof lacks %s" % (record["id"], name))
         return errors
@@ -1213,8 +1254,13 @@ def _task_shape_errors(record, task, repo: Path, expected_id=None):
     if task.get("non_gating") and record.get("status") not in {"non-gating", "env-skip", "load-flake"}:
         errors.append("%s lost its configured non-gating classification" % task["id"])
     if record.get("status") == "env-skip":
-        if not task.get("environment") or record.get("skip_proof", {}).get("kind") != "env-skip":
+        items = (record.get("skip_proof") or {}).get("items") or []
+        if not task.get("env_skip_allowed"):
+            errors.append("%s env-skip is disallowed by gate-scope.env-skip" % task["id"])
+        if not task.get("environment") or record.get("skip_proof", {}).get("kind") != "env-skip" or not items:
             errors.append("%s has no configured env-skip basis" % task["id"])
+        elif not set(items).issubset(set(task.get("environment") or [])):
+            errors.append("%s env-skip items are not declared in task environment" % task["id"])
     if record.get("status") == "quarantined":
         configured = sorted(task.get("quarantine", []))
         if not configured or record.get("skip_proof", {}).get("items") != configured:
@@ -1255,7 +1301,8 @@ def _task_sequence_errors(records, tasks, repo: Path):
 def validate_verification(document, document_path: Path, repo: Path,
                           expected_runner=None, expected_issue=None, require_fast=True,
                           expected_tasks=None, expected_candidate_flow=None,
-                          expected_identity=None, allow_identity_change=False):
+                          expected_identity=None, allow_identity_change=False,
+                          head_tree=None):
     """Return validation errors; never trust the supplied top-level pass bit."""
     repo = Path(repo).resolve()
     document_path = Path(document_path).resolve()
@@ -1272,7 +1319,7 @@ def validate_verification(document, document_path: Path, repo: Path,
     if expected_issue and document["issue"] != expected_issue:
         errors.append("issue mismatch")
     try:
-        head, tree = _head_tree(repo)
+        head, tree = head_tree if head_tree is not None else _head_tree(repo)
     except (VerificationError, OSError) as exc:
         return errors + [str(exc)]
     if document["head"] != head or document["tree"] != tree:
@@ -1321,10 +1368,14 @@ def validate_verification(document, document_path: Path, repo: Path,
             errors.append("%s generation differs from current verification generation" % record["id"])
         try:
             raw = _resolve_raw(document_path, record["raw_log"]["path"])
-            if raw.is_symlink() or not raw.is_file() or _sha(raw) != record["raw_log"]["sha256"]:
+            if not raw.is_file():
                 errors.append("%s raw log missing/symlink/hash mismatch" % record["id"])
             else:
-                errors.extend(record_semantic_errors(record, raw.read_bytes()))
+                raw_bytes, digest = _read_bytes_and_sha(raw)
+                if digest != record["raw_log"]["sha256"]:
+                    errors.append("%s raw log missing/symlink/hash mismatch" % record["id"])
+                else:
+                    errors.extend(record_semantic_errors(record, raw_bytes))
         except (VerificationError, OSError) as exc:
             errors.append("%s raw log invalid: %s" % (record["id"], exc))
         if record["started"] and record["actual_exit"] is None:

@@ -77,7 +77,7 @@ allowed-tools:
 - 票合入集成分支后 `delivery.merge` 自动释放 worktree；分支与过程物留至 feature `finalize` 后经 `progress_cleanup` 统一清理。
 - 架构边界规则在 `docs/ARCH-CHECK.json`，`docs/ARCHITECTURE.md` 可直接维护简洁文本。
 
-配置由下方启动命令校验。写状态事件查 `../shared/fragments/progress-events.md`；需人裁决按 `../shared/fragments/human-decision.md` 返回未持久化请求；角色路由异常查 `../shared/fragments/dispatch-protocol.md`。
+配置由下方启动命令校验。票状态流与事件归属查 `../shared/fragments/progress-events.md`（本会话只读，不改票状态、不手写 `progress.jsonl`）；需人裁决按 `../shared/fragments/human-decision.md` 返回未持久化请求；角色路由异常查 `../shared/fragments/dispatch-protocol.md`。
 
 ## ARCH-CHECK 架构依赖边界
 
@@ -124,13 +124,13 @@ python3 ../shared/scripts/arch_check.py validate --repo <项目根> --worktree -
 ```bash
 python3 ../shared/scripts/delivery.py start --issue <主工作区票文件> --repo <主工作区>
 ```
-它创建票分支与 worktree、验证 `<worktree>/dev` 软链并冻结 `ticket-context.json`。所有代码改动只在票 worktree，dev 产物写主工作区；随后写 `in-progress` 进度事件。
+它创建票分支与 worktree、验证 `<worktree>/dev` 软链并冻结 `ticket-context.json`（不改写票 frontmatter 也不写 `progress.jsonl`；票状态由主会话派发时置 `in-progress`）。所有代码改动只在票 worktree，dev 产物写主工作区。
 
 ## Step 2：改动红线
 
 - **deny 路径**：命中即停，返回 human-decision，不得登记放行。
 - **declared-scope**：`repo-level: B` 严格核对全部 changed paths，越界退回重新确认；`repo-level: C` 允许 ≤2 个同模块/邻近非 deny 文件以 WARN 放行（记录在 impl-log）。生产文件/LOC 超过 `ticket-max-files/loc` 为建议性告警，明显过大时建议再拆。
-- **既有测试与防膨胀**：优先在既有领域测试文件内纯追加用例（`append-only` 免写映射）；严禁未声明删除或弱化既有测试；按 `tech-spec §3.1` 声明 `[删除]`/`[临时]` 删除测试前，须先将其中夹带的现役共享断言迁入归属域测试；契约演进修改旧断言时在 impl-log 简述对应 DoD/spec 原因，由 feature 评审统一复核。禁止票内延后改写隔离清单 `registered-at`。
+- **既有测试与防膨胀**：优先在既有领域测试文件内纯追加用例（`append-only` 免写映射）；严禁未声明删除或弱化既有测试；按 `tech-spec §3.1` 声明 `[删除]`/`[临时]` 删除测试前，须先将其中夹带的现役共享断言迁入归属域测试；契约演进修改旧断言时在 impl-log 简述对应 DoD/spec 原因，由 feature 评审统一复核。禁止票内延后改写隔离清单 `registered-at`（隔离清单格式见 `../shared/templates/quarantine-list.yaml`）。
 - **派生物**：只通过 `generated-refresh` 声明的生成器刷新。
 - **承重决策证伪**：若运行证据证伪 tech-spec §3.6 决策或 §4 假设，停止打补丁，返回 `operation=redesign` 的 human-decision。
 
@@ -146,7 +146,7 @@ python3 ../shared/scripts/delivery.py start --issue <主工作区票文件> --re
    python3 ../shared/scripts/verify_issue.py run implementer --issue <票文件> --repo <票 worktree>
    ```
 4. **bug 票额外验证**：`type: bug` 必须执行 `verify_issue.py bug-regression`（修复后绿 → 临时 revert 生产改动见红 → 恢复后绿）。
-5. **架构边界自检**：若本票 `declared-scope` 含 `docs/ARCH-CHECK.json`，更新规则后跑 `arch_check.py validate --worktree`；交付前跑一次 `arch_check.py check --repo <票 worktree> --worktree --rules docs/ARCH-CHECK.json` 提前排除边界违规。
+5. **架构边界自检**：若本票 `declared-scope` 含 `docs/ARCH-CHECK.json`，更新规则后跑 `arch_check.py validate --repo <票 worktree> --worktree --rules docs/ARCH-CHECK.json`；交付前跑一次 `arch_check.py check --repo <票 worktree> --worktree --rules docs/ARCH-CHECK.json` 提前排除边界违规。
 
 ## Step 4：精简 Impl Log 与票级内环门禁
 
@@ -156,7 +156,7 @@ python3 ../shared/scripts/delivery.py start --issue <主工作区票文件> --re
    python3 ../shared/scripts/process_check.py --issue <票文件> --repo <票 worktree> \
      --phase ticket --json <主工作区 impl/<issue-id>/process-check-ticket.json>
    ```
-3. `server-enforced / cooperative-ci` 按 provider 建 ready MR 并写 `mr-submitted`；`local-human / pr` 保持 `in-progress`，不 push、不建票级 MR。
+3. 票级内环止步于 `process_check --phase ticket`：本会话不修改票 frontmatter `status`、不手写 `progress.jsonl`，也不自行 push、建票级 MR 或合入；后续集成分支合入及 `server-enforced / cooperative-ci` 下的远端推送/MR 流程统一由主会话按 `../shared/references/closeout-modes.md` 推进。
 
 ## Step 5：结构化回报
 

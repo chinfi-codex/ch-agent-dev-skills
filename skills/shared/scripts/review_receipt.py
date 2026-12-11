@@ -30,6 +30,7 @@ import datetime
 import hashlib
 import importlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -67,7 +68,7 @@ class ReceiptError(ValueError):
 
 
 def _sha(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return _sibling("shared_common").sha256_file(path)
 
 
 def _json_bytes(value) -> bytes:
@@ -130,7 +131,7 @@ def _changed_paths(repo: Path, base: str, head: str):
 
 
 
-def _validate_identity(identity, expected_role, dispatch, label):
+def _validate_identity(identity, expected_role, dispatch, label, *, orca_cache=None):
     errors = []
     try:
         dc = _sibling("dispatch_config")
@@ -139,10 +140,19 @@ def _validate_identity(identity, expected_role, dispatch, label):
     except (ImportError, ValueError, KeyError, TypeError) as exc:
         return ["%s dispatch resolve failed: %s" % (label, exc)]
     if identity.get("host") == "orca":
-        try:
-            _sibling("orca_review").read(identity, {"dispatch": dispatch})
-        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
-            return ["%s Orca identity invalid: %s" % (label, exc)]
+        cache_key = (
+            identity.get("dispatch_id"),
+            identity.get("session"),
+            identity.get("agent"),
+            identity.get("role"),
+        )
+        if orca_cache is None or cache_key not in orca_cache:
+            try:
+                _sibling("orca_review").read(identity, {"dispatch": dispatch})
+            except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+                return ["%s Orca identity invalid: %s" % (label, exc)]
+            if orca_cache is not None:
+                orca_cache[cache_key] = True
         if identity.get("role") != expected_role:
             return ["%s role mismatch" % label]
         return []
@@ -630,8 +640,9 @@ def _feature_finding_errors(receipt):
     return errors
 
 
-def _feature_binding_errors(receipt, candidate, repo: Path, feature_dir: Path):
+def _feature_binding_errors(receipt, candidate, repo: Path, feature_dir: Path, *, precomputed=None):
     errors = []
+    pre = precomputed or {}
     if candidate is not None:
         if (_sibling("artifact_scope").campaign_id(feature_dir)
                 and candidate.get("feature") != _sibling("artifact_scope").scope_key(feature_dir)):
@@ -675,12 +686,13 @@ def _feature_binding_errors(receipt, candidate, repo: Path, feature_dir: Path):
         if isinstance(branch, str) and branch and branch != receipt["integration_branch"]:
             errors.append("receipt integration_branch differs from candidate")
     try:
-        actual_tree = _git(repo, "rev-parse", "--verify", receipt["head"] + "^{tree}").strip()
+        actual_tree = pre.get("actual_tree") or _git(repo, "rev-parse", "--verify", receipt["head"] + "^{tree}").strip()
         if actual_tree != receipt["tree"]:
             errors.append("receipt tree does not match the frozen candidate commit")
-        if receipt["diff_sha256"] != _feature_diff_sha(repo, receipt["base"], receipt["head"]):
+        actual_diff_sha = pre.get("diff_sha") or _feature_diff_sha(repo, receipt["base"], receipt["head"])
+        if receipt["diff_sha256"] != actual_diff_sha:
             errors.append("receipt diff hash mismatch")
-        actual_merge_base = _git(repo, "merge-base", receipt["base"], receipt["head"]).strip()
+        actual_merge_base = pre.get("actual_merge_base") or _git(repo, "merge-base", receipt["base"], receipt["head"]).strip()
         if actual_merge_base != receipt["merge_base"]:
             errors.append("receipt merge_base does not match git merge-base main_head candidate")
     except ReceiptError as exc:
@@ -729,8 +741,9 @@ def _feature_artifact_errors(receipt, receipt_path: Path):
     return errors
 
 
-def _feature_coverage_errors(receipt, repo: Path, receipt_path: Path):
+def _feature_coverage_errors(receipt, repo: Path, receipt_path: Path, *, precomputed=None):
     errors = []
+    pre = precomputed or {}
     review_scope = receipt.get("review_scope") or "full"
     inc_base = receipt.get("incremental_base")
     entries = receipt["coverage"]["files"]
@@ -754,15 +767,18 @@ def _feature_coverage_errors(receipt, repo: Path, receipt_path: Path):
             elif not entry["reason"].strip():
                 errors.append("carried-over coverage lacks reason: %s" % entry["path"])
     try:
-        actual_diff = _changed_paths(repo, receipt["base"], receipt["head"])
+        actual_diff = pre["changed"] if "changed" in pre else _changed_paths(repo, receipt["base"], receipt["head"])
     except ReceiptError as exc:
         return errors + ["feature diff cannot be recomputed: %s" % exc]
     inc_diff = None
     if review_scope == "incremental" and isinstance(inc_base, str) and re.fullmatch(r"[0-9a-f]{40}", inc_base):
-        try:
-            inc_diff = _changed_paths(repo, inc_base, receipt["head"])
-        except ReceiptError as exc:
-            errors.append("incremental diff cannot be recomputed: %s" % exc)
+        if pre.get("inc_changed") is not None:
+            inc_diff = pre["inc_changed"]
+        else:
+            try:
+                inc_diff = _changed_paths(repo, inc_base, receipt["head"])
+            except ReceiptError as exc:
+                errors.append("incremental diff cannot be recomputed: %s" % exc)
     if inc_diff is not None:
         inc_set = set(inc_diff)
         for entry in entries:
@@ -809,8 +825,9 @@ def _feature_coverage_errors(receipt, repo: Path, receipt_path: Path):
     return errors
 
 
-def _feature_incremental_errors(receipt, repo: Path, receipt_path: Path, pending_files=None):
+def _feature_incremental_errors(receipt, repo: Path, receipt_path: Path, pending_files=None, *, precomputed=None):
     errors = []
+    pre = precomputed or {}
     review_scope = receipt.get("review_scope") or "full"
     inc_base = receipt.get("incremental_base")
     inc_diff_sha = receipt.get("incremental_diff_sha256")
@@ -843,15 +860,20 @@ def _feature_incremental_errors(receipt, repo: Path, receipt_path: Path, pending
     if prev.get("plan_sha256") != receipt["plan_sha256"]:
         errors.append("acceptance plan changed since previous_receipt; full review is required")
     try:
-        ancestor = subprocess.run(
-            ["git", "-C", str(repo), "merge-base", "--is-ancestor", inc_base, receipt["head"]],
-            capture_output=True, text=True,
-        )
-        if ancestor.returncode != 0:
-            errors.append("incremental_base is not an ancestor of candidate; full review is required")
-        else:
-            if inc_diff_sha != _feature_diff_sha(repo, inc_base, receipt["head"]):
+        if pre.get("inc_is_ancestor") is True and pre.get("inc_diff_sha") is not None:
+            actual_inc_sha = pre["inc_diff_sha"]
+            if inc_diff_sha != actual_inc_sha:
                 errors.append("incremental_diff_sha256 mismatch")
+        else:
+            ancestor = subprocess.run(
+                ["git", "-C", str(repo), "merge-base", "--is-ancestor", inc_base, receipt["head"]],
+                capture_output=True, text=True,
+            )
+            if ancestor.returncode != 0:
+                errors.append("incremental_base is not an ancestor of candidate; full review is required")
+            else:
+                if inc_diff_sha != _feature_diff_sha(repo, inc_base, receipt["head"]):
+                    errors.append("incremental_diff_sha256 mismatch")
     except (ReceiptError, OSError) as exc:
         errors.append("incremental diff check failed: %s" % exc)
     current_ids = {f["id"] for f in receipt.get("findings") or []}
@@ -907,8 +929,9 @@ def _feature_previous_errors(receipt, receipt_path: Path, pending_files=None):
     return errors
 
 
-def _feature_trust_errors(receipt, config, receipt_path: Path, probes, pending_files=None):
+def _feature_trust_errors(receipt, config, receipt_path: Path, probes, pending_files=None, *, precomputed=None):
     errors = []
+    pre = precomputed or {}
     enforcement = config.get("enforcement") or {}
     required = enforcement.get("review-trust")
     trust = receipt["trust"]
@@ -920,10 +943,13 @@ def _feature_trust_errors(receipt, config, receipt_path: Path, probes, pending_f
     needs_probe = is_orca or trust == "host-verified"
     expected = None
     if needs_probe:
-        try:
-            expected = _feature_capability_receipt(receipt, config, probes)
-        except ReceiptError as exc:
-            errors.append(str(exc))
+        if "expected_host_proof" in pre:
+            expected = pre["expected_host_proof"]
+        else:
+            try:
+                expected = _feature_capability_receipt(receipt, config, probes)
+            except ReceiptError as exc:
+                errors.append(str(exc))
     if trust == "host-verified":
         proof = receipt.get("host_verification")
         if not proof:
@@ -967,24 +993,29 @@ def _load_candidate_json(feature_dir: Path):
 
 
 def _validate_feature_receipt_value(receipt, feature_dir, repo, receipt_path, candidate=None,
-                                    *, probes_override=None, pending_files=None):
+                                    *, probes_override=None, pending_files=None, precomputed=None):
     feature_dir = Path(feature_dir).resolve()
     repo = Path(repo).resolve()
     receipt_path = Path(receipt_path).resolve()
+    pre = precomputed or {}
+    orca_cache = pre.get("orca_cache")
+    if orca_cache is None:
+        orca_cache = {}
     errors = _feature_schema_errors(receipt)
     if errors:
         return errors
     try:
-        config = _load_feature_config(repo, feature_dir)
+        config = pre["config"] if "config" in pre else _load_feature_config(repo, feature_dir)
         probes = probes_override if probes_override is not None else _load_host_probes(None, Path(receipt_path).parent)
         if candidate is None:
             candidate = _load_candidate_json(feature_dir)
-        errors.extend(_feature_binding_errors(receipt, candidate, repo, feature_dir))
-        errors.extend(_validate_identity(receipt["reviewer"], "review", config["dispatch"], "reviewer"))
+        errors.extend(_feature_binding_errors(receipt, candidate, repo, feature_dir, precomputed=pre))
+        errors.extend(_validate_identity(receipt["reviewer"], "review", config["dispatch"], "reviewer",
+                                         orca_cache=orca_cache))
         implementers = []
         if candidate is not None:
             try:
-                current = _implementers_from_candidate(feature_dir, candidate)
+                current = pre["implementers"] if "implementers" in pre else _implementers_from_candidate(feature_dir, candidate)
                 if current != receipt["implementers"]:
                     errors.append("implementer identities differ from main-workspace tickets")
                 implementers = current
@@ -995,10 +1026,12 @@ def _validate_feature_receipt_value(receipt, feature_dir, repo, receipt_path, ca
         errors.extend(_feature_independence_errors(receipt["reviewer"], implementers))
         errors.extend(_feature_finding_errors(receipt))
         errors.extend(_feature_artifact_errors(receipt, receipt_path))
-        errors.extend(_feature_coverage_errors(receipt, repo, receipt_path))
+        errors.extend(_feature_coverage_errors(receipt, repo, receipt_path, precomputed=pre))
         errors.extend(_feature_previous_errors(receipt, receipt_path, pending_files=pending_files))
-        errors.extend(_feature_incremental_errors(receipt, repo, receipt_path, pending_files=pending_files))
-        errors.extend(_feature_trust_errors(receipt, config, receipt_path, probes, pending_files=pending_files))
+        errors.extend(_feature_incremental_errors(receipt, repo, receipt_path, pending_files=pending_files,
+                                                  precomputed=pre))
+        errors.extend(_feature_trust_errors(receipt, config, receipt_path, probes, pending_files=pending_files,
+                                            precomputed=pre))
     except (ReceiptError, ImportError, KeyError, TypeError, ValueError, OSError,
             subprocess.SubprocessError) as exc:
         errors.append("feature receipt validation failed closed: %s" % exc)
@@ -1022,31 +1055,44 @@ def validate_feature_receipt(feature_dir, repo, receipt_path, candidate=None):
 
 
 def _find_feature_receipt(feature_dir: Path, digest, exclude=None, extra_dirs=()):
+    """Find a prior feature receipt by SHA256 under integration/ and reviews/, skipping raw/ subtrees."""
     exclude = Path(exclude).resolve() if exclude is not None else None
+    feature_resolved = Path(feature_dir).resolve()
+    candidates = [feature_resolved / FEATURE_PROBES_DIR, feature_resolved / "reviews", *extra_dirs]
     roots, seen = [], set()
-    for root in (feature_dir, *extra_dirs):
+    for root in candidates:
         if root is None:
             continue
-        root = Path(root).resolve()
-        if root in seen:
+        resolved_root = Path(root).resolve()
+        if resolved_root in seen or not resolved_root.is_dir():
             continue
-        seen.add(root)
-        roots.append(root)
+        seen.add(resolved_root)
+        roots.append(resolved_root)
+    checked = set()
     for root in roots:
-        if not root.is_dir():
-            continue
-        for path in sorted(root.rglob("*.json")):
-            try:
-                resolved = path.resolve()
-                if exclude is not None and resolved == exclude:
+        for directory, dirs, names in os.walk(str(root), followlinks=False):
+            # Never walk raw/ artifact trees or impl/ directories where large logs live.
+            dirs[:] = sorted(
+                d for d in dirs
+                if d not in ("raw", "impl", "superseded")
+                and not (Path(directory) / d).is_symlink()
+            )
+            for name in sorted(names):
+                if not name.endswith(".json"):
                     continue
-                if not path.is_file() or _sha(path) != digest:
+                path = Path(directory) / name
+                try:
+                    resolved = path.resolve()
+                    if resolved in checked or (exclude is not None and resolved == exclude):
+                        continue
+                    checked.add(resolved)
+                    if not path.is_file() or path.is_symlink() or _sha(path) != digest:
+                        continue
+                    value = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(value, dict) and value.get("schema") == FEATURE_SCHEMA:
+                        return path
+                except (OSError, ValueError):
                     continue
-                value = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(value, dict) and value.get("schema") == FEATURE_SCHEMA:
-                    return path
-            except (OSError, ValueError):
-                continue
     return None
 
 
@@ -1322,7 +1368,9 @@ def create_feature_receipt(feature_dir, repo, input_path, report, coverage_previ
                 errors.append("operator-attested receipt must not claim host verification")
                 host_verification = None
 
-        errors.extend(_validate_identity(reviewer, "review", config["dispatch"], "reviewer"))
+        orca_cache = {}
+        errors.extend(_validate_identity(reviewer, "review", config["dispatch"], "reviewer",
+                                         orca_cache=orca_cache))
         errors.extend(_feature_independence_errors(reviewer, implementers))
         errors.extend(_feature_finding_errors({"findings": findings, "verdict": verdict}))
 
@@ -1374,6 +1422,8 @@ def create_feature_receipt(feature_dir, repo, input_path, report, coverage_previ
     if errors:
         return receipt, errors
 
+    expected_proof_cache = None
+    has_expected_proof = False
     try:
         probes = _load_host_probes(None, output_path.parent)
         needs_native = reviewer.get("host") == "orca" or trust == "host-verified"
@@ -1387,6 +1437,8 @@ def create_feature_receipt(feature_dir, repo, input_path, report, coverage_previ
             proof = receipt["host_verification"]
             proof_path = _artifact(proof["proof"], output_path.parent)
             expected_proof = _feature_capability_receipt(receipt, config, probes)
+            expected_proof_cache = expected_proof
+            has_expected_proof = True
             proof_bytes = _json_bytes(expected_proof)
             pending_writes.append((proof_path, proof_bytes))
             pending_files[proof_path.resolve()] = proof_bytes
@@ -1394,9 +1446,23 @@ def create_feature_receipt(feature_dir, repo, input_path, report, coverage_previ
     except (ReceiptError, OSError, ValueError, KeyError, TypeError) as exc:
         return receipt, ["cannot create feature receipt: %s" % exc]
 
+    precomputed = {
+        "config": config,
+        "implementers": implementers,
+        "actual_tree": actual_tree,
+        "actual_merge_base": actual_merge_base,
+        "diff_sha": diff_sha,
+        "changed": changed,
+        "inc_changed": inc_changed,
+        "inc_diff_sha": inc_diff_sha,
+        "inc_is_ancestor": bool(effective_scope == "incremental" and inc_diff_sha is not None),
+        "orca_cache": orca_cache,
+    }
+    if has_expected_proof:
+        precomputed["expected_host_proof"] = expected_proof_cache
     errors = _validate_feature_receipt_value(
         receipt, feature_dir, repo, output_path, candidate=candidate,
-        probes_override=probes, pending_files=pending_files,
+        probes_override=probes, pending_files=pending_files, precomputed=precomputed,
     )
     if not errors:
         store = _sibling("state_store")

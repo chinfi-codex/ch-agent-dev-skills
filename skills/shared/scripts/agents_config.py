@@ -445,10 +445,46 @@ def _valid_repo_path(value: str) -> bool:
 
 
 def _valid_glob(value: str) -> bool:
-    if not _valid_repo_path(value) or any(char in value for char in "{}"):
+    if not isinstance(value, str) or not value:
         return False
-    # Character classes must be closed; no malformed pattern is silently literal.
-    return value.count("[") == value.count("]")
+    target = value[:-1] if value.endswith("/") else value
+    if not _valid_repo_path(target) or any(char in value for char in "{}"):
+        return False
+    # Character classes must be balanced and non-empty; reject inverted ']a[' and empty '[]'/'[!]'.
+    in_class = False
+    index = 0
+    length = len(value)
+    while index < length:
+        ch = value[index]
+        if not in_class:
+            if ch == "]":
+                return False
+            if ch == "[":
+                in_class = True
+                nxt = index + 1
+                if nxt < length and value[nxt] in ("!", "^"):
+                    nxt += 1
+                if nxt >= length or value[nxt] == "]":
+                    return False
+                index = nxt + 1
+                continue
+        else:
+            if ch == "]":
+                in_class = False
+        index += 1
+    return not in_class
+
+
+def _valid_git_repository(value: str) -> bool:
+    if (not isinstance(value, str) or not value or value != value.strip()
+            or any(char.isspace() for char in value)
+            or any(char in value for char in ("\\", "\x00", "?", "#"))
+            or value.startswith("/") or value.endswith("/")):
+        return False
+    parts = value.split("/")
+    if len(parts) < 2:
+        return False
+    return all(part and part not in (".", "..") and ".." not in part for part in parts)
 
 
 def _valid_branch(value: str, allow_placeholder: bool = False) -> bool:
@@ -464,7 +500,7 @@ def _valid_branch(value: str, allow_placeholder: bool = False) -> bool:
                and not component.startswith(".") for component in branch.split("/"))
 
 
-def _check_paths(config: Dict[str, Any]) -> None:
+def _check_paths(config: Dict[str, Any], explicit_top_prod_excl: Optional[bool] = None) -> None:
     policy = config["verify-policy"]
     for key in ("deny", "test-change", "production-exclude"):
         for pattern in policy.get(key, []):
@@ -493,7 +529,8 @@ def _check_paths(config: Dict[str, Any]) -> None:
                                   % (regex, exc))
     scope = policy.get("scope")
     if isinstance(scope, dict) and "production-exclude" in scope:
-        if "production-exclude" in policy and policy["production-exclude"] != _VERIFY_DEFAULTS["production-exclude"]:
+        has_top = explicit_top_prod_excl if explicit_top_prod_excl is not None else ("production-exclude" in policy)
+        if has_top:
             raise ConfigError("scope.production-exclude and verify-policy.production-exclude cannot both be set")
         for pattern in scope["production-exclude"]:
             if not _valid_glob(pattern):
@@ -565,14 +602,14 @@ def _check_modes(config: Dict[str, Any]) -> None:
             raise ConfigError("feature-closeout.mode=pr requires feature-closeout.pr")
         if not re.fullmatch(r"https://[^\s/]+(?:/[^\s]*)?", pr["base-url"]):
             raise ConfigError("feature-closeout.pr.base-url must be an HTTPS origin")
-        if any(char.isspace() for char in pr["repository"]) or pr["repository"].startswith(("/", ".")):
+        if not _valid_git_repository(pr["repository"]):
             raise ConfigError("feature-closeout.pr.repository must be an owner/repository path")
     elif pr is not None:
         raise ConfigError("feature-closeout.pr is only valid with mode=pr")
     if ci is not None:
         if not re.fullmatch(r"https://[^\s/]+(?:/[^\s]*)?", ci["base-url"]):
             raise ConfigError("feature-closeout.ci.base-url must be an HTTPS origin")
-        if any(char.isspace() for char in ci["repository"]) or ci["repository"].startswith(("/", ".")):
+        if not _valid_git_repository(ci["repository"]):
             raise ConfigError("feature-closeout.ci.repository must be an owner/repository path")
         if not _valid_repo_path(ci["artifact"]):
             raise ConfigError("feature-closeout.ci.artifact must be a repository-relative filename")
@@ -604,8 +641,17 @@ def validate_config(config: Dict[str, Any], schema_path: Any = None) -> Dict[str
     _fill_defaults(result, _DEFAULTS)
     if isinstance(result.get("feature-closeout"), dict):
         _fill_defaults(result["feature-closeout"], _FEATURE_DEFAULTS)
+    explicit_top_prod_excl: Optional[bool] = None
     if isinstance(result.get("verify-policy"), dict):
-        _fill_defaults(result["verify-policy"], _VERIFY_DEFAULTS)
+        vp = result["verify-policy"]
+        explicit_top_prod_excl = "production-exclude" in vp
+        has_scope_prod_excl = isinstance(vp.get("scope"), dict) and "production-exclude" in vp["scope"]
+        verify_defaults = (
+            {k: v for k, v in _VERIFY_DEFAULTS.items() if k != "production-exclude"}
+            if (has_scope_prod_excl and not explicit_top_prod_excl)
+            else _VERIFY_DEFAULTS
+        )
+        _fill_defaults(vp, verify_defaults)
     errors = json_schema.load_validate(schema_path or SCHEMA_PATH, result)
     if errors:
         raise ConfigError("agents config validation failed:\n  " + "\n  ".join(errors))
@@ -613,7 +659,7 @@ def validate_config(config: Dict[str, Any], schema_path: Any = None) -> Dict[str
         _dispatch.validate({"dispatch": result["dispatch"]})
     except _dispatch.ConfigError as exc:
         raise ConfigError(str(exc))
-    _check_paths(result)
+    _check_paths(result, explicit_top_prod_excl=explicit_top_prod_excl)
     _check_modes(result)
     return result
 

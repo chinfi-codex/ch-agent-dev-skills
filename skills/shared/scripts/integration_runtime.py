@@ -69,7 +69,7 @@ def _binding(repo, feature_dir, round, candidate, worktree, log_generation):
         raise RuntimeFailure("runtime 绑定需要完整 candidate OID")
     if not isinstance(log_generation, str) or not log_generation.strip():
         raise RuntimeFailure("runtime 绑定需要 log_generation")
-    if not values["round"] and values["round"] is not None:
+    if values["round"] is not None and (not isinstance(values["round"], str) or not values["round"].strip()):
         raise RuntimeFailure("round 必须是字符串或 null")
     return values
 
@@ -168,14 +168,31 @@ def resource_state(repo, feature_dir=None, worktrees=(), config=None):
     services = [item for item in _records(directory / "services")
                 if _relevant(item, feature_dir, worktrees)]
     leases = []
+    seen_lease_paths = set()
+    seen_lease_ids = set()
     closeout = config.get("feature-closeout") or {}
     if closeout.get("verify-instance"):
         lease_path = _lease_path(repo, config)
+        resolved_lease = lease_path.resolve()
+        seen_lease_paths.add(resolved_lease)
         lease = _read(lease_path)
         if lease and _relevant(lease, feature_dir, worktrees):
             leases.append(lease)
-    leases += [item for item in _records(directory / "leases")
-               if _relevant(item, feature_dir, worktrees)]
+            if lease.get("lease_id"):
+                seen_lease_ids.add(lease["lease_id"])
+    leases_dir = directory / "leases"
+    if leases_dir.is_dir():
+        for path in sorted(leases_dir.glob("*.json")):
+            if path.resolve() in seen_lease_paths:
+                continue
+            item = _read(path)
+            if item and _relevant(item, feature_dir, worktrees):
+                lid = item.get("lease_id")
+                if lid and lid in seen_lease_ids:
+                    continue
+                leases.append(item)
+                if lid:
+                    seen_lease_ids.add(lid)
     blockers = []
     for service in services:
         if service.get("state") not in ("stopped", "failed"):
@@ -281,24 +298,34 @@ def start_service(repo, feature_dir, round, candidate, worktree, log_generation,
         timeout = int(_runtime_config(repo, config).get("ready-timeout-seconds") or 60)
         deadline = time.monotonic() + timeout
         while True:
-            ready = _run(commands["ready"], record, timeout=min(timeout, 30))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeFailure("dev-service ready 超时（%ss）" % timeout)
+            ready = _run(commands["ready"], record, timeout=min(remaining, 30))
             if ready.returncode == 0:
                 break
             if process.poll() is not None or time.monotonic() >= deadline:
                 raise RuntimeFailure("dev-service ready 失败：%s" % (ready.stderr or ready.stdout).strip())
-            time.sleep(0.1)
-        record["state"] = "ready"
-        record["ready_at"] = _now()
-        record["revision"] += 1
-        _write_service(path, record)
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+        with _service_lock(path):
+            current = _read(path, record)
+            if current.get("state") in ("stopping", "stopped"):
+                return current
+            record["state"] = "ready"
+            record["ready_at"] = _now()
+            record["revision"] = int(current.get("revision") or record["revision"]) + 1
+            atomic_json_write(path, record)
         return record
     except Exception:
         # Keep the PID/log/binding for diagnosis and for an explicitly configured
-        # stop command.  Never claim that a partial start was stopped.
-        failed = _read(path, record)
-        failed["state"] = "start-failed"
-        failed["revision"] = int(failed.get("revision") or 1) + 1
-        _write_service(path, failed)
+        # stop command.  Never claim that a partial start was stopped, and never
+        # clobber a concurrent stopping/stopped transition.
+        with _service_lock(path):
+            failed = _read(path, record)
+            if failed.get("state") not in ("stopping", "stopped"):
+                failed["state"] = "start-failed"
+                failed["revision"] = int(failed.get("revision") or 1) + 1
+                atomic_json_write(path, failed)
         raise
 
 

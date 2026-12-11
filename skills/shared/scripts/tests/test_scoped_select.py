@@ -484,6 +484,31 @@ class SyntheticRepo(unittest.TestCase):
                 build(r2, {'tests/test_plain.py': 'assert True\n'})
                 self.assertEqual(scoped_select.discover_test_dir(r2), 'tests')
 
+    def test_defers_ast_graph_when_no_py_changed_and_caches_text_reads(self):
+        # Non-python changes must not construct Graph at all.
+        with mock.patch.object(scoped_select, 'Graph', side_effect=AssertionError('Graph should not be built')):
+            res_doc = self.pick('docs/readme.md')
+            self.assertTrue(res_doc['enumerable'])
+            build(self.root, {'dev/scoped-map.yaml': '- glob: "method/x/**"\n  tests:\n    - e_smoke.sh\n'})
+            res_map = self.pick('method/x/rules.yaml')
+            self.assertTrue(res_map['enumerable'])
+            self.assertEqual(res_map['selected'], ['e_smoke.sh'])
+
+        # Multiple unmapped non-py changes read each test file at most once via text_cache.
+        read_calls = []
+        orig_read_text = Path.read_text
+
+        def counting_read_text(path_obj, *args, **kwargs):
+            if path_obj.parent == (self.root / 'tools/tests').resolve():
+                read_calls.append(path_obj.name)
+            return orig_read_text(path_obj, *args, **kwargs)
+
+        with mock.patch.object(Path, 'read_text', autospec=True, side_effect=counting_read_text):
+            res_multi = self.pick('method/special_dir/foo.json', 'unmatched/a.yaml', 'unmatched/b.yaml')
+        self.assertFalse(res_multi['enumerable'])
+        self.assertEqual(res_multi['selected'], ['f_smoke.py'])
+        self.assertEqual(len(read_calls), 7)  # 7 tests read once, not 3 * 7 = 21
+
 
 if __name__ == '__main__':
     unittest.main()

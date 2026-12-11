@@ -1,15 +1,15 @@
 # ARCH-CHECK 规则与检查（v1）
 
 > 配套脚本：`shared/scripts/arch_check.py`；严格 schema：`shared/references/arch-check.schema.json`。
-> 原则：**只报告、不改业务代码**；唯一写入是 `init` 创建规则 / 架构总览骨架、`render write` 生成 `docs/ARCHITECTURE.md` 和 `install-hook` 写入 `.git/hooks/pre-push`。
+> 原则：**只报告、不改业务代码**；写入操作仅限 `init` 创建规则骨架（仅在 `docs/ARCHITECTURE.md` 缺失时顺带生成初稿）、按需 `render write` 重建架构初稿，以及 `install-hook` 写入 `.git/hooks/pre-push`。
 
 ## 模型
 
-- `docs/ARCH-CHECK.json` 是唯一机器规范：11 节架构总览（`architecture.overview`）+ 分层、组、依赖方向、禁用调用、参数 / 类行数、注释坏味道、重复度。
-- `docs/ARCHITECTURE.md` 是契约的确定性渲染：1–10 节是项目架构总览，11 节指向 `docs/GLOSSARY.md`，附录 A–E 是分层 / 组、依赖规则、代码规则、放置规则和运行检查。禁止手改；`render check` 做字节比对。
-- `docs/GLOSSARY.md` 继续登记 feature-module 归属与项目术语；本文件第 11 节只链接，不复制术语表。
+- `docs/ARCH-CHECK.json` 是架构依赖边界的唯一机器规范：分层、路径组、禁止依赖方向、禁止循环、禁止调用与组生命周期（`lifecycle`）。
+- `docs/ARCHITECTURE.md` 为**可直接手工编辑**的简洁 Markdown 架构说明（允许自由维护，不再与 `docs/ARCH-CHECK.json` 强绑定字节比对）：`arch_check.py render write` 仅作为按需生成初稿/骨架的辅助命令；`render check` 为非阻塞 no-op（始终返回通过，不因文档格式漂移阻断收口）。
+- `docs/GLOSSARY.md` 继续登记 feature-module 归属与项目术语；`docs/ARCHITECTURE.md` 按需链接，不复制术语表。
 - 旧 `docs/architecture/*.json` 不再读取；`arch_check.py` 只输出 INFO 提示删除。
-- `init` 只生成空规则与 11 节骨架；首次出现架构影响的 `/tech-spec` 在 3.2 补全总览基线，规则变更仍由恰好一张承接票落盘并 `render write`。
+- `init` 创建 `docs/ARCH-CHECK.json` 空规则骨架；若 `docs/ARCHITECTURE.md` 不存在则顺带生成初始骨架，已存在则跳过保留、不覆盖手写文档（若 `docs/ARCH-CHECK.json` 已存在则拒绝覆盖）。规则变更由恰好一张承接票落盘 `docs/ARCH-CHECK.json`，并按需同步维护 `docs/ARCHITECTURE.md`。
 
 ## 规则文件
 
@@ -89,9 +89,9 @@
 }
 ```
 
-## 架构总览字段
+## 架构总览字段（可选，仅 `render write` 使用）
 
-`architecture.overview` 可缺省；缺省时 `docs/ARCHITECTURE.md` 对应节渲染为“未登记”。首次架构变更由 `/tech-spec` 3.2 按代码与 How/Why 证据补全，不能留空跳过。
+`architecture.overview` 为可选结构（仅在显式调用 `arch_check.py render write` 生成草稿时使用）；日常可直接手工编辑 `docs/ARCHITECTURE.md`，不再要求把 11 节文档塞进 JSON。
 
 | 节 | 字段 | 内容 |
 | --- | --- | --- |
@@ -125,16 +125,13 @@
 | `forbidden` | 组 A 的文件 import 组 B 的文件 | 解析 `ast.Import` / `ast.ImportFrom`，只判仓库内部模块；未解析 import 记 INFO |
 | `cycles` | 组级依赖图有环 | 输出环路径与示例 `file:line`；每个环只报一次 |
 | `banned_calls` | `ast.Call` 的限定名匹配 `calls` 通配 | 支持 `import x as y`、`from x import y as z` 别名 |
-| `methods` | 函数参数个数 > `max_params` | 排除 `self` / `cls`；`count_varargs` 控制是否计 `*args/**kwargs` |
-| `types` | 类行数 > `max_lines` | 按 AST 的 `end_lineno - lineno + 1` |
-| `comments` | 注释掉的代码、TODO / 空占位、连续长注释、超长 docstring、复述代码 | `commented_code` / `placeholder` / `long_line` / `long_docstring` 较确定；`restating` 是启发式，默认 warn |
-| `duplication` | 归一化行滑窗重复率 > `max_rate` | 默认窗口 `min_lines` 行；启发式，建议先 warn |
+| `methods` / `types` / `comments` / `duplication` | 代码风格与重复度交由仓库原生 Linter（ruff / eslint 等） | `arch_check.py` 聚焦结构依赖边界；若配置了非空该类规则，检查时输出显式 `WARN` 提示未在内置引擎执行 |
 | `lifecycle`（组级可选字段） | `deprecated` 跨组 import 报 `error`；`frozen` 跨组 import 报 `warn`（配合 `--base <rev>` 时新增文件报 `error`、改旧文件报 `warn`）；`removed` 路径复活任何源码文件报 `error`（语言无关） | `group` 可选 `lifecycle`（`active\|frozen\|deprecated\|removed`）、`replaced_by`、`allow_importers`、`tombstone_reason` |
 
 ## 门禁与豁免
 
 - `arch_check.py check`：0 无 error，1 有 error（`--strict` 时 warn 也算），2 规则 / 输入错误。
-- feature `freeze / check` 从 candidate commit 读取规则并运行；`render check` 比对 `docs/ARCHITECTURE.md` 字节；规则或总览哈希写入 `candidate.json`，冻结后变更即 FAIL。
+- feature `freeze / check` 从 candidate commit 读取 `docs/ARCH-CHECK.json` 并运行 AST 依赖检查，将 `rules` 与 `rules_sha256` 写入 `candidate.json`（冻结后规则变更即 FAIL）；`docs/ARCHITECTURE.md` 允许直接手工维护，`render check` 为非阻塞 no-op，不阻断收口（明显失真由 `/ai-review` 语义核查）。
 - 本地 pre-push hook 由 `install-hook` 安装，检查 `HEAD`；无规则文件时跳过。可用 `--no-verify` 绕过，但 candidate 门仍会拦截。
 - 误报处理：优先加 `exclude` / `allow` 或把规则降为 `warn`；不要删除规则来绕过。规则变更走 tech-spec / 票 scope / ai-review。
 - 非 Python 文件不检查；项目没有 Python 时 `check` 输出 INFO。当前版本不提供其他语言适配器。

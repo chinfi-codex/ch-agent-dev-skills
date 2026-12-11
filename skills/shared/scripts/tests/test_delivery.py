@@ -930,6 +930,81 @@ cases:
             merged = delivery.merge(self.context_path)
         self.assertEqual(merged["status"], "merged")
 
+    def test_parallel_non_ff_target_rejected_frontmatter_status_only_and_descendant_recovery(self):
+        # 1. _replace_frontmatter_status never mutates markdown body code blocks and fails if frontmatter lacks status.
+        body_only = "---\nissue-id: issue-001\n---\n\n```yaml\nstatus: confirmed\n```\n"
+        with self.assertRaisesRegex(delivery.DeliveryError, "frontmatter lacks status"):
+            delivery._replace_frontmatter_status(body_only, "merged")
+        both = "---\nissue-id: issue-001\nstatus: confirmed\n---\n\n```yaml\nstatus: keep-me\n```\n"
+        updated = delivery._replace_frontmatter_status(both, "merged")
+        self.assertIn("\nstatus: merged\n", updated)
+        self.assertIn("\nstatus: keep-me\n", updated)
+
+        # 2. Non-fast-forward target rewrite is rejected by _preflight even with disjoint changed files.
+        self.prepare()
+        # Rewrite target branch history so frozen target_commit is no longer an ancestor of target HEAD.
+        sh(self.integration, "checkout", "--orphan", "rewritten-tmp")
+        (self.integration / "other.txt").write_text("orphan\n", encoding="utf-8")
+        sh(self.integration, "add", "other.txt")
+        sh(self.integration, "commit", "-qm", "orphan history")
+        orphan_sha = sh(self.integration, "rev-parse", "HEAD")
+        sh(self.integration, "checkout", "-B", "feat/demo", orphan_sha)
+        sh(self.integration, "branch", "-D", "rewritten-tmp")
+        with self.assertRaisesRegex(delivery.DeliveryError, "did not fast-forward"):
+            delivery.merge(self.context_path)
+
+        # 3. Post-merge crash before record still recovers when another commit later lands on target (descendant HEAD).
+        self.tearDown()
+        self.setUp()
+        self.prepare()
+        with mock.patch.object(delivery, "_record_ticket", side_effect=delivery.DeliveryError("crash before record")):
+            with self.assertRaisesRegex(delivery.DeliveryError, "crash before record"):
+                self.merge()
+        merge_commit = sh(self.integration, "rev-parse", "HEAD")
+        (self.integration / "later.txt").write_text("subsequent ticket\n", encoding="utf-8")
+        sh(self.integration, "add", "later.txt")
+        sh(self.integration, "commit", "-qm", "later commit on target")
+        recovered = delivery.reconcile(self.context_path)
+        self.assertEqual(recovered["merge_commit"], merge_commit)
+        self.assertEqual(recovered["status"], "merged")
+
+        # 4. _supersede_pending_feature_journal handles a journal without an "authorize" step cleanly.
+        integ = self.fdir / "integration"
+        integ.mkdir(parents=True, exist_ok=True)
+        jpath = integ / "delivery-promote.json"
+        partial = state_store.OperationJournal.create(jpath, "feature-" + "a" * 64, ["merge", "verify", "record"])
+        superseded = delivery._supersede_pending_feature_journal(integ, partial, "feature-" + "b" * 64)
+        self.assertEqual(superseded.operation_id, "feature-" + "b" * 64)
+
+    def test_rebase_conflict_hint_not_masked_and_target_advance_leaves_no_orphan_journal(self):
+        self.start()
+        self.implement()
+        # Advance target with a conflicting change on src/a.py (T1).
+        (self.integration / "src" / "a.py").write_text("x = 100\n", encoding="utf-8")
+        sh(self.integration, "add", "src/a.py")
+        sh(self.integration, "commit", "-qm", "target T1 conflict")
+        with self.assertRaisesRegex(delivery.DeliveryError, "rebase conflict"):
+            delivery.rebase(self.context_path)
+        # While rebase conflict is active, re-calling rebase must report active conflict (NOT masked by _clean).
+        with self.assertRaisesRegex(delivery.DeliveryError, "rebase conflict is still active"):
+            delivery.rebase(self.context_path)
+        # User aborts rebase, meanwhile target advances again to T2 (resolving conflict with non-conflicting change).
+        sh(self.source, "rebase", "--abort")
+        (self.integration / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+        (self.integration / "other.txt").write_text("T2\n", encoding="utf-8")
+        sh(self.integration, "add", "src/a.py", "other.txt")
+        sh(self.integration, "commit", "-qm", "target T2")
+        res = delivery.rebase(self.context_path)
+        self.assertTrue(res["changed"])
+        # No orphan running rebase-operation-*.json remains.
+        active_rebase_journals = [
+            p for p in (self.fdir / "impl" / "issue-001").glob("rebase-operation-*.json")
+            if state_store.OperationJournal.load(p).state != "completed"
+        ]
+        self.assertEqual(active_rebase_journals, [])
+        discovered = delivery.discover_operations(self.root)
+        self.assertTrue(discovered["ok"], discovered)
+
 
 class StubAPI:
     def __init__(self, provider, source, target, merge_commit):
@@ -1013,6 +1088,25 @@ class MRAdapterTest(unittest.TestCase):
                     cls(api).merge("7", source_sha="a" * 40, target_branch="feat/demo",
                                    target_before="c" * 40, mode="server-enforced")
                 self.assertFalse(any(call[0] == "PUT" for call in api.calls))
+
+    def test_gitea_mr_adapter_find_paginates_beyond_50_items(self):
+        source = "a" * 40
+        pages_requested = []
+
+        class PagedGiteaAPI:
+            repo_path = "/repo"
+            def get_json(self, path, query=None):
+                page = (query or {}).get("page", 1)
+                pages_requested.append(page)
+                if page == 1:
+                    return [{"number": i, "head": {"ref": f"other-{i}", "sha": "0" * 40},
+                             "base": {"ref": "main"}} for i in range(1, 51)]
+                return [{"number": 51, "head": {"ref": "feat/demo-issue-001", "sha": source},
+                         "base": {"ref": "feat/demo"}}]
+
+        adapter = delivery.GiteaMRAdapter(PagedGiteaAPI())
+        self.assertEqual(adapter.find("feat/demo-issue-001", "feat/demo", source_sha=source), "51")
+        self.assertEqual(pages_requested, [1, 2])
 
 
 if __name__ == "__main__":

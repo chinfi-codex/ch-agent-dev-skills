@@ -658,6 +658,89 @@ class ProcessCheckV2Test(unittest.TestCase):
         self.assertIsNotNone(absent_test)
         self.assertIn("absent at HEAD", absent_test)
 
+    def test_medium_scope_production_exclude_red_binding_schema_list_and_internal_symlink(self):
+        # #30: _production_files respects verify-policy.scope.production-exclude.
+        sample_files = [
+            {"status": "M", "path": "src/a.py", "old_path": None, "added": 1, "deleted": 0},
+            {"status": "M", "path": "generated/x.py", "old_path": None, "added": 1, "deleted": 0},
+            {"status": "M", "path": "docs/guide.md", "old_path": None, "added": 1, "deleted": 0},
+        ]
+        policy = {"scope": {"mode": "strict", "production-exclude": ["generated/**"]}}
+        prod = [f["path"] for f in pc._production_files(sample_files, policy)]
+        self.assertEqual(prod, ["src/a.py", "docs/guide.md"])
+
+        # #34a: top-level JSON [] in manifest and verification-red.json fail via schema without AttributeError.
+        rep = pc.Report()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            fake_impl = Path(tmp_dir)
+            (fake_impl / "raw" / "g1").mkdir(parents=True)
+            (fake_impl / "raw" / "g1" / pc.MANIFEST_NAME).write_text("[]\n", encoding="utf-8")
+            pc._validate_manifest(rep, fake_impl, "issue-001", {}, "0" * 40)
+            self.assertTrue(rep.failed)
+
+            rep_red = pc.Report()
+            (fake_impl / "verification-red.json").write_text("[]\n", encoding="utf-8")
+            pc._validate_red(rep_red, fake_impl, ["tests/test_new.py"], self.root, self.context["base"],
+                             issue_id="issue-001", head="HEAD")
+            self.assertTrue(rep_red.failed)
+
+            # #35: _safe_artifact rejects internal file and intermediate dir symlinks inside impl_dir.
+            real_log = fake_impl / "raw" / "g1" / "real.log"
+            real_log.write_text("ok\n", encoding="utf-8")
+            (fake_impl / "raw" / "g1" / "link.log").symlink_to(real_log)
+            with self.assertRaisesRegex(pc.InputError, "symlink"):
+                pc._safe_artifact(fake_impl, "raw/g1/link.log")
+            (fake_impl / "raw" / "dir_link").symlink_to(fake_impl / "raw" / "g1")
+            with self.assertRaisesRegex(pc.InputError, "symlink"):
+                pc._safe_artifact(fake_impl, "raw/dir_link/real.log")
+
+        # #34b: _validate_red rejects cross-ticket issue mismatch, base mismatch, and non-ancestor commit.
+        (self.root / "tests/test_new.py").write_text("assert True\n", encoding="utf-8")
+        sh(self.root, "git", "add", "tests/test_new.py")
+        sh(self.root, "git", "commit", "-qm", "add test")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = vi.main([
+                "red", "--issue", str(self.issue), "--repo", str(self.root), "--id", "red-new",
+                "--command", 'python3 -I -c "raise AssertionError(\'first-red\')"',
+                "--expected-output", "first-red", "--test-path", "tests/test_new.py",
+                "--host", "codex", "--agent", "development", "--session", "impl-session",
+                "--model", "provider/dev", "--effort", "medium",
+            ])
+        self.assertEqual(rc, 0)
+        red_path = self.impl / "verification-red.json"
+        orig_red = json.loads(red_path.read_text(encoding="utf-8"))
+
+        # Wrong issue -> FAIL
+        rep_issue = pc.Report()
+        bad_issue = dict(orig_red, issue="issue-999")
+        red_path.write_text(json.dumps(bad_issue), encoding="utf-8")
+        pc._validate_red(rep_issue, self.impl, ["tests/test_new.py"], self.root, self.context["base"],
+                         issue_id="issue-001", head="HEAD")
+        self.assertTrue(any("differs from ticket" in i["msg"] for i in rep_issue.items), rep_issue.items)
+
+        # Wrong base -> FAIL
+        rep_base = pc.Report()
+        bad_base = dict(orig_red, base="f" * 40)
+        red_path.write_text(json.dumps(bad_base), encoding="utf-8")
+        pc._validate_red(rep_base, self.impl, ["tests/test_new.py"], self.root, self.context["base"],
+                         issue_id="issue-001", head="HEAD")
+        self.assertTrue(any("frozen context base" in i["msg"] for i in rep_base.items), rep_base.items)
+
+        # Commit from an unrelated side branch (not ancestor of HEAD) -> FAIL
+        cur_branch = sh(self.root, "git", "rev-parse", "--abbrev-ref", "HEAD")
+        sh(self.root, "git", "checkout", "-q", "-b", "unrelated-branch", self.context["base"])
+        (self.root / "src/a.py").write_text("a = 999\n", encoding="utf-8")
+        sh(self.root, "git", "commit", "-qam", "unrelated commit")
+        unrelated_sha = sh(self.root, "git", "rev-parse", "HEAD")
+        sh(self.root, "git", "checkout", "-q", cur_branch)
+        bad_commit = json.loads(json.dumps(orig_red))
+        bad_commit["red_records"][0]["head"] = unrelated_sha
+        red_path.write_text(json.dumps(bad_commit), encoding="utf-8")
+        rep_anc = pc.Report()
+        pc._validate_red(rep_anc, self.impl, ["tests/test_new.py"], self.root, self.context["base"],
+                         issue_id="issue-001", head="HEAD")
+        self.assertTrue(any("base..HEAD history" in i["msg"] for i in rep_anc.items), rep_anc.items)
+
 
 if __name__ == "__main__":
     unittest.main()

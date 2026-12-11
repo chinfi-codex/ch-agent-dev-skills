@@ -9,12 +9,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import tempfile
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
+
+DEFAULT_GIT_TIMEOUT = 60.0
 
 
 class CommonError(RuntimeError):
@@ -66,6 +69,15 @@ def load_strict_json(path: Path) -> Any:
     return loads_strict_json(Path(path).read_text(encoding="utf-8"))
 
 
+def _fsync_dir(path: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    descriptor = os.open(str(path), flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def atomic_write_text(path: Path, text: str) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -77,6 +89,7 @@ def atomic_write_text(path: Path, text: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, target)
+        _fsync_dir(target.parent)
     except Exception:
         try:
             tmp_path.unlink()
@@ -95,14 +108,19 @@ def git_run(
     check: bool = True,
     error_cls: type[Exception] = CommonError,
     env: Optional[dict] = None,
+    timeout: Optional[float] = DEFAULT_GIT_TIMEOUT,
 ) -> subprocess.CompletedProcess:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        env=env,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise error_cls("git %s timed out after %ss" % (" ".join(args), timeout)) from exc
     if check and proc.returncode != 0:
         msg = (proc.stderr or proc.stdout).strip()
         raise error_cls("git %s failed: %s" % (" ".join(args), msg))
@@ -223,14 +241,21 @@ def repo_root(path: Path, error_cls: type[Exception] = CommonError) -> Path:
 
 
 def is_legacy_local_human(config: dict, created_date: Optional[str]) -> bool:
-    """True when a local-human campaign predates feature-closeout.since."""
+    """True when a local-human/pr campaign predates feature-closeout.since."""
     closeout = config.get("feature-closeout") or {}
-    if closeout.get("mode") != "local-human":
+    if closeout.get("mode") not in ("local-human", "pr"):
         return False
     since = closeout.get("since")
     if not since or not created_date:
         return False
-    return str(created_date) < str(since)
+    since_text = str(since).strip()
+    created_text = str(created_date).strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", since_text) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", created_text):
+        return False
+    try:
+        return date.fromisoformat(created_text) < date.fromisoformat(since_text)
+    except ValueError:
+        return False
 
 
 def emit_cli_json(

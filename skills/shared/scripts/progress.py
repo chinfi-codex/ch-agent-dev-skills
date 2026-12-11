@@ -78,14 +78,7 @@ def coerce(v):
     return v
 
 
-def parse_frontmatter(path):
-    """元数据解析：优先使用 agents_config.parse_yaml_subset（支持多行列表、引号元素与行内注释），
-    仅在历史非标票触发语法异常时回退宽容行解析。
-    非标票（pandu 实测）把元数据写在正文第一个 ```yaml 围栏块，同样解析。"""
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return {}
+def _parse_frontmatter_text(text):
     block = None
     if text.startswith("---"):
         end = text.find("\n---", 3)
@@ -139,6 +132,17 @@ def parse_frontmatter(path):
             if isinstance(data.get(parent), dict):
                 data[parent][key] = coerce(val)
     return data
+
+
+def parse_frontmatter(path):
+    """元数据解析：优先使用 agents_config.parse_yaml_subset（支持多行列表、引号元素与行内注释），
+    仅在历史非标票触发语法异常时回退宽容行解析。
+    非标票（pandu 实测）把元数据写在正文第一个 ```yaml 围栏块，同样解析。"""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    return _parse_frontmatter_text(text)
 
 
 def parse_ts(s):
@@ -288,34 +292,7 @@ def git_last_commit_ts(repo_dir):
     return 0
 
 
-def last_round_text(impl_dir):
-    """impl-log 轮次尾部：最近一轮在做什么（黑盒期的过程叙事，下钻素材的免费投影）。
-    仅扫文本文件（优先 impl-log*.md，再回退 .md/.txt），避免二进制截图触发编码崩溃。"""
-    root = Path(impl_dir)
-    if not root.is_dir():
-        return None
-    best_log = (0.0, None)
-    best_text = (0.0, None)
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-        for f in filenames:
-            low = f.lower()
-            if not (low.endswith(".md") or low.endswith(".txt")):
-                continue
-            p = Path(dirpath) / f
-            try:
-                if p.is_symlink():
-                    continue
-                st = p.lstat()
-                m = st.st_mtime
-            except OSError:
-                continue
-            if low.startswith("impl-log") and low.endswith(".md"):
-                if m >= best_log[0]:
-                    best_log = (m, p)
-            elif m >= best_text[0]:
-                best_text = (m, p)
-    target = best_log[1] or best_text[1]
+def _read_round_tail(target):
     if not target:
         return None
     try:
@@ -331,6 +308,49 @@ def last_round_text(impl_dir):
     if not hits:
         return None
     return hits[-1].strip()[:60]
+
+
+def _scan_impl_dir(impl_dir, skip=SKIP_DIRS, budget=5000):
+    """Single-pass walk of impl_dir returning (newest_ts, newest_path, round_target)."""
+    root = Path(impl_dir)
+    if not root.is_dir():
+        return 0.0, None, None
+    newest_ts, newest_path = 0.0, None
+    best_log = (0.0, None)
+    best_text = (0.0, None)
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in skip]
+        seen += len(filenames)
+        if budget is not None and seen > budget:
+            break
+        for f in filenames:
+            if f in skip:
+                continue
+            p = Path(dirpath) / f
+            try:
+                if p.is_symlink():
+                    continue
+                m = p.lstat().st_mtime
+            except OSError:
+                continue
+            if m > newest_ts:
+                newest_ts, newest_path = m, p
+            low = f.lower()
+            if low.endswith(".md") or low.endswith(".txt"):
+                if low.startswith("impl-log") and low.endswith(".md"):
+                    if m >= best_log[0]:
+                        best_log = (m, p)
+                elif m >= best_text[0]:
+                    best_text = (m, p)
+    return newest_ts, newest_path, best_log[1] or best_text[1]
+
+
+def last_round_text(impl_dir):
+    """impl-log 轮次尾部：最近一轮在做什么（黑盒期的过程叙事，下钻素材的免费投影）。
+    仅扫文本文件（优先 impl-log*.md，再回退 .md/.txt），避免二进制截图触发编码崩溃。"""
+    _, _, target = _scan_impl_dir(impl_dir, budget=None)
+    return _read_round_tail(target)
 
 
 def worktree_index(repo, branches=None):
@@ -371,14 +391,15 @@ def probe_issue(repo, feature_dir, issue_id, wt_entries=()):
         kind = "commit" if gts and gts >= mts - 120 else "touch"
         cands.append((ts, kind, str(rel)))
     impl = feature_dir / "impl" / issue_id
+    round_target = None
     if impl.is_dir():
-        mts, mpath = newest_file(impl)
+        mts, mpath, round_target = _scan_impl_dir(impl)
         if mpath:
             cands.append((mts, "impl", mpath.name))
     if not cands:
         return None
     ts, kind, detail = max(cands)
-    return {"ts": ts, "kind": kind, "detail": detail, "round": last_round_text(impl)}
+    return {"ts": ts, "kind": kind, "detail": detail, "round": _read_round_tail(round_target)}
 
 
 def rel_age(minutes):
@@ -394,12 +415,16 @@ def rel_age(minutes):
 
 # ---------- 票装配 ----------
 
-def load_issues(repo, feature_dir, events, wt_index=None):
+def load_issues(repo, feature_dir, events, wt_index=None, with_probe=True, keep_text=False):
     issues = []
     satisfied_ids = set()
     raw = []
     for f in sorted((feature_dir / "issues").glob("*.md")):
-        fm = parse_frontmatter(f)
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        fm = _parse_frontmatter_text(text)
         m = ISSUE_ID_RE.search(f.stem)
         iid = m.group(0).lower() if m else f.stem
         st = fm.get("status", "未知")
@@ -425,6 +450,8 @@ def load_issues(repo, feature_dir, events, wt_index=None):
             "verify_fails": fm.get("verify-fails", 0) or 0,
             "fm": fm,
         }
+        if keep_text:
+            it["_text"] = text
         if it["status"] in DEPENDENCY_SATISFIED and not closed_as:
             # merged 已合入集成分支、done 已通过 feature 验收；两者都解锁下游。
             # 退役/取消（映射为 done 但带 closed_as）不等于完成，不解锁依赖。
@@ -435,7 +462,7 @@ def load_issues(repo, feature_dir, events, wt_index=None):
             ev = last_event(events, it["id"], "dispatch")
             it["dispatch"] = dispatch_desc(ev)
             it["dispatch_n"] = dispatch_count(events, it["id"])
-        if it["status"] == "in-progress":
+        if with_probe and it["status"] == "in-progress":
             ents = (wt_index or {}).get(it["id"], ())
             # 票号撞号消歧：优先本 feature（模块/slug）名出现在分支名或路径里的 worktree
             pref = [e for e in ents
@@ -1140,24 +1167,40 @@ def build_tree_payload(repo, stall_min, now=None):
         fbrs = [r for r in brows if r["feature"] == slug]
         if not inflight and not fbrs:
             continue
-        # 祖先链只在 feature 内的相关行之间算（嵌套不跨 feature），调用数从 O(n²) 全局降到每 feature 数次
+        # 祖先链只在 feature 内的相关行之间算（嵌套不跨 feature），用 for-each-ref --merged 从 O(M*K) 降到 M 次 git 调用
         rel = list(dict.fromkeys(
             [r["name"] for r in fbrs]
             + [tk[it["key"]]["name"] for it in inflight if it["key"] in tk and tk[it["key"]]]))
+        rel_set = set(rel)
         anc = {n: set() for n in rel}
         # 只需为在途/集成子节点找父；64 个 done 残留之间不做无意义的两两拓扑检查
         active_children = ({r["name"] for r in fbrs if r["hint"] in ("live", "integration", "merged")}
                            | {tk[it["key"]]["name"] for it in inflight
                               if it["key"] in tk and tk[it["key"]]})
-        pairs = [(a, b) for b in rel if b in active_children for a in rel if a != b]
-        def is_ancestor(pair):
-            a, b = pair
-            rc = git_run(repo, "merge-base", "--is-ancestor", a, b)
-            return b, a, bool(rc and rc.returncode == 0)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=GIT_WORKERS) as pool:
-            for b, a, yes in pool.map(is_ancestor, pairs):
-                if yes:
-                    anc[b].add(a)
+        active_list = [b for b in rel if b in active_children]
+        if len(rel) > 1 and active_list:
+            def ancestors_of(b):
+                rc = git_run(repo, "for-each-ref", "--merged", "refs/heads/" + b,
+                             "refs/heads", "--format=%(refname:short)")
+                if rc and rc.returncode == 0:
+                    merged_refs = {ln.strip() for ln in rc.stdout.splitlines() if ln.strip()}
+                    return b, (merged_refs & rel_set) - {b}
+                found = set()
+                for a in rel:
+                    if a == b:
+                        continue
+                    chk = git_run(repo, "merge-base", "--is-ancestor", a, b)
+                    if chk and chk.returncode == 0:
+                        found.add(a)
+                return b, found
+
+            if len(active_list) == 1:
+                b, found = ancestors_of(active_list[0])
+                anc[b].update(found)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(GIT_WORKERS, len(active_list))) as pool:
+                    for b, found in pool.map(ancestors_of, active_list):
+                        anc[b].update(found)
 
         def nearest_displayed(n, displayed):
             cands = [c for c in anc.get(n, ()) if c in displayed and c != n]
@@ -1340,7 +1383,7 @@ def build_swim_payload(repo, now=None, sessions=None):
     for feat in find_features(repo):
         feature_id = artifact_scope.scope_key(feat)
         events = load_events(feat)
-        rows = load_issues(repo, feat, events, {})  # 空 wt_index：泳道不做 worktree 探针，零额外 git 开销
+        rows = load_issues(repo, feat, events, {}, with_probe=False, keep_text=True)  # 泳道不做 worktree/impl 探针，单次读盘复用正文
         meta.append((feature_id, feat, events, rows))
         for it in rows:
             tix_multi.setdefault(it["id"], []).append(it)
@@ -1414,10 +1457,12 @@ def build_swim_payload(repo, now=None, sessions=None):
                 node["merged_target"] = it.get("merged_target") or ""
                 node["merged_commit"] = it.get("merged_commit") or ""
             if it["status"] == "done":
-                try:
-                    txt = Path(it["issue_path"]).read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    txt = ""
+                txt = it.get("_text")
+                if txt is None:
+                    try:
+                        txt = Path(it["issue_path"]).read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        txt = ""
                 node["done_ts"] = _done_ts(events, it["id"], txt)
             fissues.append(node)
             issues_by_uid[uid] = node
@@ -1490,10 +1535,12 @@ def build_swim_payload(repo, now=None, sessions=None):
             tf = match_feature(label)
             target = issues_by_uid.get(f"{tf}#{iid}") if tf else None
             add_edge(node, target["uid"] if target else None, tf, "external", "external-blocked-by", ref)
-        try:
-            text = Path(it["issue_path"]).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = ""
+        text = it.get("_text")
+        if text is None:
+            try:
+                text = Path(it["issue_path"]).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
         if len(text) <= 200_000:
             for lineno, line in enumerate(text.splitlines(), 1):
                 m = EXTERNAL_BODY_RE.search(line)
@@ -1563,7 +1610,7 @@ def build_resume_pack(repo, feature_dir=None):
         if not feat.is_dir():
             continue
         events = load_events(feat)
-        issues = load_issues(repo, feat, events, {})
+        issues = load_issues(repo, feat, events, {}, with_probe=False)
         counts = {}
         in_progress, next_runnable, merged_ids = [], [], []
         for item in issues:
@@ -1651,10 +1698,33 @@ def resume_pack_command(args):
 
 def find_ticket(repo, issue, key=None):
     """Resolve exactly one main-worktree ticket and attach its feature directory."""
+    repo_path = Path(repo).resolve()
+    issue_str = str(issue)
+    cand_path = Path(issue_str)
+    if not cand_path.is_absolute():
+        cand_path = repo_path / cand_path
+    try:
+        resolved_cand = cand_path.resolve()
+    except OSError:
+        resolved_cand = None
+    features = find_features(repo_path)
+    if (resolved_cand is not None and resolved_cand.suffix == ".md"
+            and resolved_cand.is_file() and resolved_cand.parent.name == "issues"):
+        feat_resolved = resolved_cand.parent.parent.resolve()
+        feat_match = next((feat for feat in features if feat.resolve() == feat_resolved), None)
+        if feat_match is not None:
+            for item in load_issues(repo_path, feat_match, load_events(feat_match), {}, with_probe=False):
+                if str(Path(item["issue_path"]).resolve()) == str(resolved_cand):
+                    if key and item["key"] != key:
+                        return None
+                    value = dict(item)
+                    value["feature_dir"] = str(feat_match)
+                    return value
+    target_resolved = str(resolved_cand) if resolved_cand is not None else str((repo_path / issue_str).resolve())
     matches = []
-    for feat in find_features(repo):
-        for item in load_issues(repo, feat, load_events(feat), {}):
-            if item["id"] != issue and item["key"] != issue and str(Path(item["issue_path"]).resolve()) != str((Path(repo) / issue).resolve()):
+    for feat in features:
+        for item in load_issues(repo_path, feat, load_events(feat), {}, with_probe=False):
+            if item["id"] != issue and item["key"] != issue and str(Path(item["issue_path"]).resolve()) != target_resolved:
                 continue
             if key and item["key"] != key:
                 continue
@@ -1681,7 +1751,7 @@ def cleanup_plan(repo, branch=None, issue=None, feature_dir=None, intent="close"
     if not ticket and branch:
         candidates = []
         for feat in find_features(repo):
-            for item in load_issues(repo, feat, load_events(feat), {}):
+            for item in load_issues(repo, feat, load_events(feat), {}, with_probe=False):
                 if pc._branch_matches(dict(item, feature_dir=str(feat)), branch):
                     value = dict(item)
                     value["feature_dir"] = str(feat)
@@ -1737,7 +1807,7 @@ def _read_human_decisions(repo, operation_id=None):
         packets = [packet for packet in packets if packet.get("id") == operation_id]
     contract_errors = []
     for feature in find_features(repo):
-        for item in load_issues(repo, feature, load_events(feature), {}):
+        for item in load_issues(repo, feature, load_events(feature), {}, with_probe=False):
             if item.get("contract_error"):
                 contract_errors.append({"issue": item["id"], "feature": item["feature"],
                                         "error": item["contract_error"]})

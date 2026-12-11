@@ -239,6 +239,47 @@ integration-runtime:
         self.assertFalse(stopped["running"])
         self.assertFalse(stopped["idempotent"])
 
+    def test_binding_round_validation_lease_dedup_ready_clamp_and_error_path_lock(self):
+        # 1. Non-string truthy round values (e.g. int/bool) are rejected by _binding.
+        with self.assertRaisesRegex(runtime.RuntimeFailure, "round"):
+            runtime._binding(self.repo, self.feature, 123, self.candidate, self.worktree, "gen-1")
+        with self.assertRaisesRegex(runtime.RuntimeFailure, "round"):
+            runtime._binding(self.repo, self.feature, True, self.candidate, self.worktree, "gen-1")
+        self.assertEqual(runtime._binding(self.repo, self.feature, "r1", self.candidate, self.worktree, "gen-1")["round"], "r1")
+
+        # 2. Lease located inside runtime-dir/leases/ is not double-counted in resource_state/reconcile.
+        cfg = runtime._load_config(self.repo)
+        cfg["feature-closeout"]["verify-instance"]["lease"] = ".agent-dev/runtime/leases/verify-lease.json"
+        lease = runtime.acquire_lease(**self.binding(), config=cfg)
+        state = runtime.resource_state(self.repo, feature_dir=self.feature, config=cfg)
+        self.assertEqual(len(state["leases"]), 1)
+        self.assertEqual(len(state["blockers"]), 1)
+        runtime.release_lease(self.repo, lease["lease_id"], self.candidate, config=cfg)
+
+        # 3. start_service error path holds lock and does not overwrite concurrent "stopped" state,
+        #    and ready timeout is clamped to remaining deadline.
+        observed_timeouts = []
+        original_run = runtime._run
+        def fake_ready_fail(cmd, rec, timeout=30):
+            observed_timeouts.append(timeout)
+            # Simulate concurrent stop_service writing state="stopped" before start_service's except runs.
+            svc_path = runtime._service_path(self.repo, rec["service_id"])
+            with runtime._service_lock(svc_path):
+                cur = runtime._read(svc_path, rec)
+                cur["state"] = "stopped"
+                cur["revision"] = int(cur.get("revision") or 1) + 1
+                runtime.atomic_json_write(svc_path, cur)
+            raise runtime.RuntimeFailure("ready failed")
+        cfg_short = runtime._load_config(self.repo)
+        cfg_short["integration-runtime"]["ready-timeout-seconds"] = 1
+        with mock.patch.object(runtime, "_run", side_effect=fake_ready_fail):
+            with self.assertRaisesRegex(runtime.RuntimeFailure, "ready failed"):
+                runtime.start_service(**self.binding(), config=cfg_short)
+        self.assertTrue(observed_timeouts and observed_timeouts[0] <= 1.0, observed_timeouts)
+        services = runtime.resource_state(self.repo, feature_dir=self.feature, config=cfg_short)["services"]
+        self.assertEqual(len(services), 1)
+        self.assertEqual(services[0]["state"], "stopped")
+
 
 if __name__ == "__main__":
     unittest.main()

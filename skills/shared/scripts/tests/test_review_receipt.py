@@ -569,6 +569,40 @@ class FeatureReviewReceiptTest(unittest.TestCase):
             coverage_preview=self.preview, output=self.feature / "integration/missing-plan.json")
         self.assertTrue(any("acceptance plan file is missing" in e for e in create_errors), create_errors)
 
+    def test_find_feature_receipt_skips_raw_and_create_reuses_precomputed_diff_and_probes(self):
+        from unittest import mock
+
+        # 1. _find_feature_receipt must skip raw/ subtrees while finding receipts under reviews/.
+        raw_dir = self.feature / "integration/raw/gen-1"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        big_raw = raw_dir / "huge.json"
+        big_raw.write_text('{"schema": "not-a-receipt"}\n', encoding="utf-8")
+        reviews_dir = self.feature / "reviews"
+        reviews_dir.mkdir(parents=True, exist_ok=True)
+        out = reviews_dir / "r1.json"
+        self.write_candidate(round=1)
+        with mock.patch.object(rr, "_feature_diff_sha", wraps=rr._feature_diff_sha) as diff_spy, \
+             mock.patch.object(rr, "_changed_paths", wraps=rr._changed_paths) as changed_spy, \
+             mock.patch.object(rr, "_feature_capability_receipt", wraps=rr._feature_capability_receipt) as cap_spy:
+            receipt, errors = rr.create_feature_receipt(
+                self.feature, self.root, self.candidate_json, report=self.report,
+                coverage_preview=self.preview, output=out)
+            self.assertEqual(errors, [])
+            self.assertEqual(diff_spy.call_count, 1)
+            self.assertEqual(changed_spy.call_count, 1)
+            self.assertEqual(cap_spy.call_count, 1)
+
+        r1_sha = hashlib.sha256(out.read_bytes()).hexdigest()
+        hashed_paths = []
+        real_sha = rr._sha
+        def spy_sha(p):
+            hashed_paths.append(Path(p).resolve())
+            return real_sha(p)
+        with mock.patch.object(rr, "_sha", side_effect=spy_sha):
+            found = rr._find_feature_receipt(self.feature, r1_sha)
+        self.assertEqual(found.resolve(), out.resolve())
+        self.assertNotIn(big_raw.resolve(), hashed_paths)
+
 
 if __name__ == "__main__":
     unittest.main()

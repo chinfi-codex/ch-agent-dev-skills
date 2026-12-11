@@ -60,6 +60,28 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _unique_object(pairs):
+    seen = {}
+    for key, value in pairs:
+        if key in seen:
+            raise CIProofError("duplicate JSON key: %s" % key)
+        seen[key] = value
+    return seen
+
+
+def _reject_constant(value: str):
+    raise CIProofError("non-finite JSON constant: %s" % value)
+
+
+def _loads_strict(text: str, label: str):
+    try:
+        return json.loads(text, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    except CIProofError:
+        raise
+    except ValueError as exc:
+        raise CIProofError("%s is not valid UTF-8 JSON: %s" % (label, exc)) from exc
+
+
 def _full_ref(value) -> str:
     ref = str(value or "").strip()
     if not ref:
@@ -189,19 +211,23 @@ class ProviderAdapter:
     def get_json(self, path, *, query=None):
         payload, _ = self.request(path, query=query)
         try:
-            value = json.loads(payload.decode("utf-8"))
-        except (UnicodeError, ValueError) as exc:
+            text = payload.decode("utf-8")
+        except UnicodeError as exc:
             raise CIProofError("provider returned invalid JSON for %s: %s" % (path, exc)) from exc
+        value = _loads_strict(text, "provider response for %s" % path)
         if not isinstance(value, (dict, list)):
             raise CIProofError("provider JSON root must be an object or array")
         return value
 
     def request_json(self, path, *, method, data):
         payload, _ = self.request(path, method=method, data=data)
+        if not payload:
+            return {}
         try:
-            return json.loads(payload.decode("utf-8")) if payload else {}
-        except (UnicodeError, ValueError) as exc:
+            text = payload.decode("utf-8")
+        except UnicodeError as exc:
             raise CIProofError("provider mutation returned invalid JSON: %s" % exc) from exc
+        return _loads_strict(text, "provider mutation for %s" % path)
 
     def _probe(self, checks, key, function):
         try:
@@ -401,12 +427,24 @@ class GitLabAdapter(ProviderAdapter):
         return "unknown"
 
     def download_verdict(self, run_id, artifact_name):
-        jobs = self.get_json(self.repo_path + "/pipelines/" + urllib.parse.quote(str(run_id), safe="") + "/jobs", query={"per_page": 100})
-        if not isinstance(jobs, list):
-            raise CIProofError("GitLab jobs response is not an array")
+        requested = Path(artifact_name)
+        if requested.is_absolute() or ".." in requested.parts:
+            raise CIProofError("verdict artifact path must be relative and free of '..'")
+        jobs = []
+        jobs_base = self.repo_path + "/pipelines/" + urllib.parse.quote(str(run_id), safe="") + "/jobs"
+        for page in range(1, 21):
+            batch = self.get_json(jobs_base, query={"per_page": 100, "page": page, "scope[]": "success"})
+            if not isinstance(batch, list):
+                raise CIProofError("GitLab jobs response is not an array")
+            jobs.extend(batch)
+            if len(batch) < 100:
+                break
         candidates = []
         for job in jobs:
             if not isinstance(job, dict) or not job.get("id"):
+                continue
+            status = job.get("status")
+            if status is not None and str(status).lower() != "success":
                 continue
             archives = []
             if isinstance(job.get("artifacts_file"), dict):
@@ -415,9 +453,21 @@ class GitLabAdapter(ProviderAdapter):
             if any(str(item.get("filename")) == "artifacts.zip" or item.get("file_type") == "archive" for item in archives):
                 candidates.append(job)
         matches = []
+        direct_suffix = urllib.parse.quote(requested.as_posix().lstrip("/"), safe="/")
         for job in candidates:
-            path = self.repo_path + "/jobs/" + urllib.parse.quote(str(job["id"]), safe="") + "/artifacts"
-            payload, final_url = self.request(path, limit=MAX_ARTIFACT_BYTES)
+            job_base = self.repo_path + "/jobs/" + urllib.parse.quote(str(job["id"]), safe="") + "/artifacts"
+            matched = False
+            if direct_suffix:
+                try:
+                    direct_payload, direct_url = self.request(job_base + "/" + direct_suffix, limit=MAX_JSON_BYTES)
+                    verdict = _verdict_from_artifact(direct_payload, artifact_name, require_zip=False)
+                    matches.append((verdict, direct_payload, direct_url, job))
+                    matched = True
+                except CIProofError:
+                    matched = False
+            if matched:
+                continue
+            payload, final_url = self.request(job_base, limit=MAX_ARTIFACT_BYTES)
             try:
                 verdict = _verdict_from_artifact(payload, artifact_name, require_zip=True)
             except CIProofError:
@@ -468,13 +518,18 @@ class GitLabAdapter(ProviderAdapter):
             return isinstance(value, list)
         self._probe(checks, "post_merge_read", mr_read)
         quoted_branch = urllib.parse.quote(branch, safe="")
+        branch_protection = {}
         def protected():
             value = self.get_json(self.repo_path + "/protected_branches/" + quoted_branch)
+            if isinstance(value, dict):
+                branch_protection["value"] = value
             return isinstance(value, dict) and bool(value.get("name"))
         protection = self._probe(checks, "protected_branch", protected)
         if protection is True:
             def required():
-                value = self.get_json(self.repo_path + "/protected_branches/" + quoted_branch)
+                value = branch_protection.get("value")
+                if not isinstance(value, dict):
+                    value = self.get_json(self.repo_path + "/protected_branches/" + quoted_branch)
                 checks_value = value.get("required_status_checks")
                 if isinstance(checks_value, list):
                     return bool(checks_value)
@@ -521,46 +576,62 @@ def require_capabilities(document, mode, *, remote_merge=False):
 
 
 def _verdict_from_artifact(payload, artifact_name, require_zip=False):
+    is_zip = True
     try:
-        archive = zipfile.ZipFile(io.BytesIO(payload))
+        zip_ctx = zipfile.ZipFile(io.BytesIO(payload))
     except zipfile.BadZipFile:
-        archive = None
-    if require_zip and archive is None:
+        zip_ctx = None
+        is_zip = False
+    if require_zip and not is_zip:
         raise CIProofError("GitLab artifact is not a valid artifacts.zip")
-    if archive is not None:
-        candidates = []
-        requested = Path(artifact_name)
-        if requested.is_absolute() or ".." in requested.parts:
-            raise CIProofError("verdict artifact path must be relative and free of '..'")
-        names = archive.namelist()
-        exact = [name for name in names if name == requested.as_posix()]
-        if exact:
-            candidates = exact
-        else:
-            # A bare filename may match a unique basename anywhere in the ZIP;
-            # nested requested paths never get relaxed to a different location.
-            if len(requested.parts) == 1:
-                candidates = [name for name in names if Path(name).name == artifact_name]
-            if not candidates and len(requested.parts) == 1 and len([name for name in names if name.lower().endswith(".json")]) == 1:
-                candidates = [name for name in names if name.lower().endswith(".json")]
-        if len(candidates) != 1:
-            raise CIProofError("verdict ZIP must contain exactly one path-matched JSON verdict")
-        name = candidates[0]
-        path = Path(name)
-        if path.is_absolute() or ".." in path.parts:
-            raise CIProofError("verdict ZIP contains an unsafe path")
-        info = archive.getinfo(name)
-        if info.file_size > MAX_JSON_BYTES:
-            raise CIProofError("verdict JSON is too large")
-        data = archive.read(name)
+    if is_zip and zip_ctx is not None:
+        with zip_ctx as archive:
+            candidates = []
+            requested = Path(artifact_name)
+            if requested.is_absolute() or ".." in requested.parts:
+                raise CIProofError("verdict artifact path must be relative and free of '..'")
+            names = archive.namelist()
+            exact = [name for name in names if name == requested.as_posix()]
+            if exact:
+                candidates = exact
+            else:
+                # A bare filename may match a unique basename anywhere in the ZIP;
+                # nested requested paths never get relaxed to a different location.
+                if len(requested.parts) == 1:
+                    candidates = [name for name in names if Path(name).name == artifact_name]
+                if not candidates and len(requested.parts) == 1 and len([name for name in names if name.lower().endswith(".json")]) == 1:
+                    candidates = [name for name in names if name.lower().endswith(".json")]
+            if len(candidates) != 1:
+                raise CIProofError("verdict ZIP must contain exactly one path-matched JSON verdict")
+            name = candidates[0]
+            path = Path(name)
+            if path.is_absolute() or ".." in path.parts:
+                raise CIProofError("verdict ZIP contains an unsafe path")
+            info = archive.getinfo(name)
+            if info.file_size > MAX_JSON_BYTES:
+                raise CIProofError("verdict JSON is too large")
+            # Stream-read with a hard byte cap so a forged ZIP header cannot explode RAM.
+            with archive.open(info, "r") as member:
+                chunks = []
+                total = 0
+                while True:
+                    chunk = member.read(min(65536, MAX_JSON_BYTES + 1 - total))
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_JSON_BYTES:
+                        raise CIProofError("verdict JSON is too large")
+                    chunks.append(chunk)
+                data = b"".join(chunks)
     else:
         data = payload
     if len(data) > MAX_JSON_BYTES:
         raise CIProofError("verdict JSON is too large")
     try:
-        value = json.loads(data.decode("utf-8"))
-    except (UnicodeError, ValueError) as exc:
+        text = data.decode("utf-8")
+    except UnicodeError as exc:
         raise CIProofError("artifact %s is not valid UTF-8 JSON: %s" % (artifact_name, exc)) from exc
+    value = _loads_strict(text, "artifact %s" % artifact_name)
     if not isinstance(value, dict):
         raise CIProofError("verdict artifact root must be an object")
     return value
@@ -728,16 +799,17 @@ def fetch_proof(provider, repository, workflow, run_id, *, base_url, token=None,
         "workflow": str(workflow), "tree": tree, "artifact": artifact, "verdict": verdict,
         **normalized,
     }
-    errors = validate_proof(proof, repo=repo, expected_ref=expected_ref,
+    # tree was already verified against repo above when repo is not None; avoid
+    # spawning a second identical `git rev-parse` inside validate_proof.
+    errors = validate_proof(proof, repo=None, expected_ref=expected_ref,
                             expected_commit=expected_commit, expected_tree=tree,
                             expected_run_id=run_id, expected_attempt=expected_attempt,
                             expected_event=expected_event)
     if errors:
         raise CIProofError("CI proof rejected:\n  " + "\n  ".join(errors))
     if output is not None:
-        target = Path(output)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(proof, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        import state_store
+        state_store.atomic_json_write(Path(output), proof, mode=0o644)
     return proof
 
 
@@ -756,7 +828,7 @@ def recheck_proof(proof, *, base_url=None, token=None, repo=None, expected_ref=N
     """Repeat provider and artifact reads at promotion; never trust a file replay."""
     if not isinstance(proof, dict):
         raise CIProofError("proof must be an object returned by fetch_proof")
-    required = ("provider", "repository", "workflow", "run_id", "attempt", "ref", "commit", "tree", "artifact")
+    required = ("provider", "repository", "workflow", "run_id", "attempt", "event", "ref", "commit", "tree", "artifact")
     if any(key not in proof for key in required):
         raise CIProofError("cannot recheck an incomplete proof")
     artifact = proof["artifact"]

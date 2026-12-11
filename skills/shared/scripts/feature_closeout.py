@@ -31,6 +31,7 @@ from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_scope
+import shared_common
 from process_check import (  # noqa: E402  共享解析与 git 辅助，不另写第二份
     InputError, Report, git, parse_yaml_subset, read_first_yaml_block, read_frontmatter,
     md_section, _table_rows, _evidence_pointer_problem, _placeholder,
@@ -43,6 +44,8 @@ CANDIDATE_VERIFICATION_SCHEMA_PATH = (Path(__file__).resolve().parent.parent / "
 FEATURE_REVIEW_RECEIPT = "feature-review-receipt.json"
 REVIEW_HANDOFF = "review-handoff.json"
 REVIEW_HANDOFF_SCHEMA = "agent-dev.review-handoff/v1"
+GATE_CACHE = "gate-cache.json"
+GATE_CACHE_SCHEMA = "agent-dev.gate-cache/v1"
 PHASE_TIMING_KIND = "feature-phase-timing"
 PHASES = ("review", "candidate-verification", "conformance", "acceptance", "report")
 CANDIDATE_VERIFICATION = "candidate-verification.json"
@@ -108,7 +111,7 @@ def yaml_head(path: Path) -> dict:
 
 
 def sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return shared_common.sha256_file(path)
 
 
 def plan_source(feature_dir: Path) -> Path:
@@ -430,7 +433,7 @@ def _active_decision_records(feature_dir: Path, issue_id=None):
             if issue_id is not None and hasattr(hd, "active_for_issue"):
                 value = hd.active_for_issue(root, feature, issue_id)
                 if value:
-                    found.append(value)
+                    found.extend(value if isinstance(value, list) else [value])
             elif hasattr(hd, "active_for_feature"):
                 found.extend(hd.active_for_feature(root, feature))
             else:
@@ -450,8 +453,8 @@ def _active_decision_records(feature_dir: Path, issue_id=None):
     for path in sorted((feature_dir / "decisions").glob("*.json")):
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
+        except (OSError, ValueError) as exc:
+            raise InputError(f"人工决策文件损坏，fail closed：{path}：{exc}")
         values = value if isinstance(value, list) else [value]
         for item in values:
             if not isinstance(item, dict):
@@ -616,68 +619,72 @@ def record_phase(feature_dir: Path, repo: Path, phase: str, action: str, round=N
         raise InputError("phase 必须是 " + "/".join(PHASES))
     if action not in ("start", "finish"):
         raise InputError("phase action 必须是 start/finish")
-    cand = _phase_candidate(feature_dir, repo, round)
-    events = load_progress_events(feature_dir)
-    matched = _matching_phase_events(events, cand, round, phase)
-    start_id, candidate_path = _phase_event_id(cand, round, phase, "start")
-    finish_id, finish_path = _phase_event_id(cand, round, phase, "finish")
-    if finish_path != candidate_path:
-        raise InputError("阶段计时 candidate 路径不一致")
-    by_id = {event.get("event_id"): event for event in matched}
-    if len(by_id) != len(matched):
-        raise InputError("阶段计时事件缺稳定 event_id")
-    allowed = {start_id, finish_id}
-    unexpected = sorted(set(by_id) - allowed)
-    if unexpected:
-        raise InputError("阶段计时 event_id 与 candidate/tree/round/phase 不匹配：" + ", ".join(unexpected))
-    start = by_id.get(start_id)
-    finish = by_id.get(finish_id)
-    if start is not None:
-        _validate_running_phase(start)
-    if finish is not None and (finish.get("state") != "finished" or finish.get("action") != "finish"):
-        raise InputError("阶段 finish 事件 state/action 非法")
+    integ = integ_dir(SimpleNamespace(feature_dir=str(feature_dir), round=round))
+    if not (integ / "candidate.json").is_file():
+        raise InputError("integration/candidate.json 不存在：先 freeze")
+    store = _module_state_store()
+    with store.FileLock(feature_dir / ".phase-timing.lock"):
+        cand = _phase_candidate(feature_dir, repo, round)
+        events = load_progress_events(feature_dir)
+        matched = _matching_phase_events(events, cand, round, phase)
+        start_id, candidate_path = _phase_event_id(cand, round, phase, "start")
+        finish_id, finish_path = _phase_event_id(cand, round, phase, "finish")
+        if finish_path != candidate_path:
+            raise InputError("阶段计时 candidate 路径不一致")
+        by_id = {event.get("event_id"): event for event in matched}
+        if len(by_id) != len(matched):
+            raise InputError("阶段计时事件缺稳定 event_id")
+        allowed = {start_id, finish_id}
+        unexpected = sorted(set(by_id) - allowed)
+        if unexpected:
+            raise InputError("阶段计时 event_id 与 candidate/tree/round/phase 不匹配：" + ", ".join(unexpected))
+        start = by_id.get(start_id)
+        finish = by_id.get(finish_id)
+        if start is not None:
+            _validate_running_phase(start)
+        if finish is not None and (finish.get("state") != "finished" or finish.get("action") != "finish"):
+            raise InputError("阶段 finish 事件 state/action 非法")
 
-    if action == "start" and start is not None:
-        return start
-    if action == "finish":
-        if start is None:
-            raise InputError("finish 须已有同 candidate/tree/round/phase 的 start")
-        _phase_time(start.get("started_at"), "phase started_at")
-        if finish is not None:
-            _finish_duration(start, finish)
-            return finish
+        if action == "start" and start is not None:
+            return start
+        if action == "finish":
+            if start is None:
+                raise InputError("finish 须已有同 candidate/tree/round/phase 的 start")
+            _phase_time(start.get("started_at"), "phase started_at")
+            if finish is not None:
+                _finish_duration(start, finish)
+                return finish
 
-    if sha256_file(candidate_path) != cand["candidate_sha256"]:
-        raise InputError("candidate.json 字节在计时期间漂移，拒绝追加旧候选事件")
-    timestamp = _phase_now()
-    if action == "start":
-        event = {
-            "event_id": start_id, "ts": timestamp, "event": "digest", "issue": "feature",
-            "kind": PHASE_TIMING_KIND, "candidate": cand["candidate"],
-            "candidate_tree": cand["candidate_tree"], "candidate_sha256": cand["candidate_sha256"],
-            "round": round, "phase": phase,
-            "state": "running", "action": "start", "started_at": timestamp,
-            "ended_at": None, "duration_seconds": 0,
-        }
-    else:
-        elapsed = (_phase_time(timestamp, "phase ended_at")
-                   - _phase_time(start["started_at"], "phase started_at")).total_seconds()
-        if elapsed < 0:
-            raise InputError("当前时间早于阶段 started_at，拒绝记录负耗时")
-        event = {
-            "event_id": finish_id, "ts": timestamp, "event": "digest", "issue": "feature",
-            "kind": PHASE_TIMING_KIND, "candidate": cand["candidate"],
-            "candidate_tree": cand["candidate_tree"], "candidate_sha256": cand["candidate_sha256"],
-            "round": round, "phase": phase,
-            "state": "finished", "action": "finish", "started_at": start["started_at"],
-            "ended_at": timestamp, "duration_seconds": elapsed,
-        }
-    try:
-        store = importlib.import_module("state_store")
-        store.append_event_once(feature_dir / JOURNAL, event, event["event_id"])
-    except (ImportError, ValueError, OSError) as exc:
-        raise InputError(f"无法追加阶段计时事件：{exc}")
-    return event
+        if sha256_file(candidate_path) != cand["candidate_sha256"]:
+            raise InputError("candidate.json 字节在计时期间漂移，拒绝追加旧候选事件")
+        timestamp = _phase_now()
+        if action == "start":
+            event = {
+                "event_id": start_id, "ts": timestamp, "event": "digest", "issue": "feature",
+                "kind": PHASE_TIMING_KIND, "candidate": cand["candidate"],
+                "candidate_tree": cand["candidate_tree"], "candidate_sha256": cand["candidate_sha256"],
+                "round": round, "phase": phase,
+                "state": "running", "action": "start", "started_at": timestamp,
+                "ended_at": None, "duration_seconds": 0,
+            }
+        else:
+            elapsed = (_phase_time(timestamp, "phase ended_at")
+                       - _phase_time(start["started_at"], "phase started_at")).total_seconds()
+            if elapsed < 0:
+                raise InputError("当前时间早于阶段 started_at，拒绝记录负耗时")
+            event = {
+                "event_id": finish_id, "ts": timestamp, "event": "digest", "issue": "feature",
+                "kind": PHASE_TIMING_KIND, "candidate": cand["candidate"],
+                "candidate_tree": cand["candidate_tree"], "candidate_sha256": cand["candidate_sha256"],
+                "round": round, "phase": phase,
+                "state": "finished", "action": "finish", "started_at": start["started_at"],
+                "ended_at": timestamp, "duration_seconds": elapsed,
+            }
+        try:
+            store.append_event_once(feature_dir / JOURNAL, event, event["event_id"])
+        except (ImportError, ValueError, OSError) as exc:
+            raise InputError(f"无法追加阶段计时事件：{exc}")
+        return event
 
 
 def phase_timing_summary(feature_dir: Path, cand: dict, round=None):
@@ -1254,8 +1261,60 @@ def _load_spec_entries_for_feature(fdir: Path, plan: Optional[dict]):
         return None
 
 
+def _load_gate_cache(integ: Optional[Path]) -> dict:
+    if integ is None:
+        return {}
+    path = integ / GATE_CACHE
+    if not path.is_file() or path.is_symlink():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or data.get("schema") != GATE_CACHE_SCHEMA:
+        return {}
+    return data
+
+
+def _save_gate_cache(integ: Optional[Path], updates: dict) -> None:
+    if integ is None or not updates:
+        return
+    path = integ / GATE_CACHE
+    current = _load_gate_cache(integ)
+    merged = {"schema": GATE_CACHE_SCHEMA}
+    for key in ("arch_check", "test_hygiene"):
+        if key in updates:
+            merged[key] = updates[key]
+        elif key in current:
+            merged[key] = current[key]
+    if current == merged and path.is_file():
+        return
+    try:
+        _module_state_store().atomic_json_write(path, merged, mode=0o644)
+    except (InputError, ValueError, OSError):
+        pass
+
+
+def _valid_cached_items(items, expected_check: Optional[str] = None) -> bool:
+    if not isinstance(items, list):
+        return False
+    for item in items:
+        if not isinstance(item, dict):
+            return False
+        if expected_check is not None and item.get("check") != expected_check:
+            return False
+        if not isinstance(item.get("check"), str) or not isinstance(item.get("msg"), str):
+            return False
+        if item.get("level") not in ("INFO", "PASS", "WARN"):
+            return False
+    return True
+
+
 def _check_test_hygiene(rep: Report, fdir: Path, repo: Path, review_base: str,
-                        candidate_head: str, cfg: dict, plan: Optional[dict]):
+                        candidate_head: str, cfg: dict, plan: Optional[dict], *,
+                        candidate_tree: Optional[str] = None,
+                        cache_data: Optional[dict] = None,
+                        cache_out: Optional[dict] = None):
     """Run deterministic candidate test hygiene checks (transient cleanup, quarantine TTL, delta)."""
     try:
         th = importlib.import_module("test_hygiene")
@@ -1263,6 +1322,34 @@ def _check_test_hygiene(rep: Report, fdir: Path, repo: Path, review_base: str,
         rep.add("test-hygiene", "FAIL", f"test_hygiene unavailable: {exc}")
         return None
     policy = (cfg or {}).get("verify-policy") or {}
+    cache_key = None
+    if cache_data is not None or cache_out is not None:
+        try:
+            tree_oid = candidate_tree or git(repo, "rev-parse", candidate_head + "^{tree}").strip()
+            spec_name = str((plan or {}).get("tech_spec") or "").strip()
+            spec_path = (fdir / spec_name) if spec_name else None
+            spec_sha = sha256_file(spec_path) if (spec_path is not None and spec_path.is_file()) else None
+            script_file = getattr(th, "__file__", None)
+            script_sha = sha256_file(Path(script_file)) if script_file and Path(script_file).is_file() else None
+            cache_key = {
+                "candidate": candidate_head,
+                "candidate_tree": tree_oid,
+                "review_base": review_base,
+                "policy_sha256": _canonical_sha(policy),
+                "spec_sha256": spec_sha,
+                "today": datetime.now().date().isoformat(),
+                "script_sha256": script_sha,
+            }
+        except (InputError, OSError, TypeError, ValueError):
+            cache_key = None
+    if cache_key is not None and isinstance(cache_data, dict):
+        cached = cache_data.get("test_hygiene")
+        if (isinstance(cached, dict) and cached.get("key") == cache_key
+                and isinstance(cached.get("meta"), dict)
+                and _valid_cached_items(cached.get("items"))):
+            for item in cached["items"]:
+                rep.add(item["check"], item["level"], item["msg"])
+            return copy.deepcopy(cached["meta"])
     spec_entries = _load_spec_entries_for_feature(fdir, plan)
     try:
         result = th.check_candidate_hygiene(repo, review_base, candidate_head, spec_entries, policy)
@@ -1271,13 +1358,24 @@ def _check_test_hygiene(rep: Report, fdir: Path, repo: Path, review_base: str,
         return None
     for item in result["items"]:
         rep.add(item["check"], item["level"], item["msg"])
-    return {
+    meta = {
         "test_delta": result["test_delta"],
         "test_disposition": result["test_disposition"],
     }
+    if (cache_key is not None and cache_out is not None
+            and _valid_cached_items(result["items"])):
+        cache_out["test_hygiene"] = {
+            "key": cache_key,
+            "meta": copy.deepcopy(meta),
+            "items": [dict(item) for item in result["items"]],
+        }
+    return meta
 
 
-def _check_arch_rules(rep: Report, repo: Path, head: str):
+def _check_arch_rules(rep: Report, repo: Path, head: str, *,
+                      candidate_tree: Optional[str] = None,
+                      cache_data: Optional[dict] = None,
+                      cache_out: Optional[dict] = None):
     """Run the Python ARCH-CHECK on a frozen candidate and bind rules/guide hashes."""
     try:
         import arch_check
@@ -1291,6 +1389,34 @@ def _check_arch_rules(rep: Report, repo: Path, head: str):
         if raw is None:
             rep.add("arch-check", "INFO", f"{rules_rel} 不存在；arch-check 跳过")
             return None
+        rules_sha = arch_check._sha256(raw)
+        meta = {
+            "rules": rules_rel,
+            "rules_sha256": rules_sha,
+        }
+        cache_key = None
+        if cache_data is not None or cache_out is not None:
+            try:
+                tree_oid = candidate_tree or git(repo, "rev-parse", head + "^{tree}").strip()
+                script_file = getattr(arch_check, "__file__", None)
+                script_sha = sha256_file(Path(script_file)) if script_file and Path(script_file).is_file() else None
+                cache_key = {
+                    "candidate": head,
+                    "candidate_tree": tree_oid,
+                    "rules": rules_rel,
+                    "rules_sha256": rules_sha,
+                    "script_sha256": script_sha,
+                }
+            except (InputError, OSError, TypeError, ValueError):
+                cache_key = None
+        if cache_key is not None and isinstance(cache_data, dict):
+            cached = cache_data.get("arch_check")
+            if (isinstance(cached, dict) and cached.get("key") == cache_key
+                    and cached.get("meta") == meta
+                    and _valid_cached_items(cached.get("items"), expected_check="arch-check")):
+                for item in cached["items"]:
+                    rep.add(item["check"], item["level"], item["msg"])
+                return dict(meta)
         rules = arch_check._load_rules_bytes(raw, rules_rel)
         errors = arch_check.validate_rules(rules)
         if errors:
@@ -1298,17 +1424,25 @@ def _check_arch_rules(rep: Report, repo: Path, head: str):
                 rep.add("arch-check", "FAIL", error)
             return None
         findings, infos, _ = arch_check.check_repo(repo, head, rules=rules)
+        gate_items = []
         for finding in findings:
             level = {"error": "FAIL", "warn": "WARN", "info": "INFO"}.get(finding["severity"], "INFO")
-            rep.add("arch-check", level, "[%s] %s:%d — %s\n  %s" % (
+            msg = "[%s] %s:%d — %s\n  %s" % (
                 finding["rule"], finding["path"], finding["line"], finding["message"],
-                finding["remediation"].replace("\n", "\n  ")))
+                finding["remediation"].replace("\n", "\n  "))
+            rep.add("arch-check", level, msg)
+            gate_items.append({"check": "arch-check", "level": level, "msg": msg})
         for info in infos:
             rep.add("arch-check", "INFO", info)
-        return {
-            "rules": rules_rel,
-            "rules_sha256": arch_check._sha256(raw),
-        }
+            gate_items.append({"check": "arch-check", "level": "INFO", "msg": info})
+        if (cache_key is not None and cache_out is not None
+                and _valid_cached_items(gate_items, expected_check="arch-check")):
+            cache_out["arch_check"] = {
+                "key": cache_key,
+                "meta": dict(meta),
+                "items": gate_items,
+            }
+        return meta
     except (InputError, ValueError, OSError, TypeError) as exc:
         rep.add("arch-check", "FAIL", f"arch-check failed: {exc}")
         return None
@@ -1356,6 +1490,14 @@ def freeze(args) -> Report:
         rep.add("branch", "FAIL", f"集成 worktree 当前分支 {branch} ≠ 约定 {expected}（每需求使用独立 feature candidate）")
 
     dirty = [l for l in git(repo, "status", "--porcelain").splitlines() if l.strip()]
+    dev_link = repo / "dev"
+    if dirty and dev_link.is_symlink():
+        try:
+            main_dev = (repo_root_of(fdir) / "dev").resolve()
+            if dev_link.resolve() == main_dev:
+                dirty = [line for line in dirty if line not in ("?? dev", "!! dev")]
+        except (InputError, OSError):
+            pass
     if dirty:
         rep.add("worktree", "FAIL", f"集成 worktree 有未提交或未跟踪改动 {len(dirty)} 处；冻结前先提交、清理或还原")
 
@@ -1364,12 +1506,15 @@ def freeze(args) -> Report:
     files = sorted((fdir / "issues").glob("issue-*.md"))
     if not files:
         rep.add("issues", "FAIL", f"{fdir / 'issues'} 下没有票文件")
+    parsed_files = []
     available = set()
     for f in files:
         fm = read_frontmatter(f)
         m = re.match(r"issue-[0-9]+[a-z]?", f.stem)
         iid = str(fm.get("issue-id") or (m.group(0) if m else f.stem))
-        if str(fm.get("status") or "") != "deferred":
+        status = str(fm.get("status") or "")
+        parsed_files.append((f, fm, iid, status))
+        if status != "deferred":
             available.add(iid)
     if not available:
         rep.add("issues", "FAIL", "没有可冻结的非 deferred 票；全过滤/空集合不得形成 candidate")
@@ -1381,11 +1526,7 @@ def freeze(args) -> Report:
         if missing:
             rep.add("issues", "FAIL", "--issues 请求集合不完整，遗漏：" + ", ".join(missing))
     scope = available if requested is None else requested
-    for f in files:
-        fm = read_frontmatter(f)
-        m = re.match(r"issue-[0-9]+[a-z]?", f.stem)
-        iid = str(fm.get("issue-id") or (m.group(0) if m else f.stem))
-        status = str(fm.get("status") or "")
+    for f, fm, iid, status in parsed_files:
         if status == "deferred" or (scope and iid not in scope):
             continue
         merged_commit = merged.get(iid)
@@ -1420,14 +1561,17 @@ def freeze(args) -> Report:
                     rep.add("issues", "FAIL", f"{iid} merged commit {merged_commit[:12]} 不是当前 candidate 的祖先")
             except InputError as exc:
                 rep.add("issues", "FAIL", f"{iid} merged commit 不可用：{exc}")
-        check_no_active_decisions(rep, fdir, iid)
     check_no_active_decisions(rep, fdir)
-    candidate_head, _ = head_info(repo)
-    arch_check_meta = _check_arch_rules(rep, repo, candidate_head)
+    head, tree = head_info(repo)
+    gate_cache = _load_gate_cache(integ)
+    gate_cache_updates = {}
+    arch_check_meta = _check_arch_rules(
+        rep, repo, head, candidate_tree=tree,
+        cache_data=gate_cache, cache_out=gate_cache_updates,
+    )
 
     main = cfg["main-branch"]
     main_head = git(repo, "rev-parse", main).strip()
-    head, tree = head_info(repo)
     merge_base = git(repo, "merge-base", main, "HEAD").strip()
     stack_base, predecessor_tip = None, None
     if artifact_scope.stack_declared(fdir):
@@ -1451,7 +1595,10 @@ def freeze(args) -> Report:
                                      f"先在集成 worktree git merge {main}")
 
     effective_review_base = stack_base["commit"] if stack_base is not None else main_head
-    test_hygiene_meta = _check_test_hygiene(rep, fdir, repo, effective_review_base, head, cfg, plan)
+    test_hygiene_meta = _check_test_hygiene(
+        rep, fdir, repo, effective_review_base, head, cfg, plan,
+        candidate_tree=tree, cache_data=gate_cache, cache_out=gate_cache_updates,
+    )
 
     if rep.failed:
         return rep
@@ -1492,6 +1639,7 @@ def freeze(args) -> Report:
         rep.add("plan", "PASS", "验收计划已换版：旧业务结果、人工确认与报告全部失效")
     handoff = build_review_handoff(fdir, repo, integ, old, old_handoff, cand)
     _atomic_freeze_artifacts(integ, plan, cand, handoff)
+    _save_gate_cache(integ, gate_cache_updates)
     rep.add("candidate", "PASS", f"已冻结 {branch}@{head[:8]} tree {tree[:8]}（{len(issues)} 票，{len(plan['cases'])} 条 AC，mode={mode}）")
     return rep
 
@@ -1702,76 +1850,91 @@ def _check_reclassification(rep: Report, spec: dict, item: dict) -> bool:
     return ok
 
 
-def _check_results(rep: Report, fdir: Path, results: dict, plan: dict, cand: dict, phase: str):
+def _check_results(rep: Report, fdir: Path, results: dict, plan: dict, cand: dict, phase: str,
+                   *, verify_rep: Optional[Report] = None):
+    def _add(check_name: str, level: str, msg: str, *, merge_only: bool = False):
+        rep.add(check_name, level, msg)
+        if verify_rep is not None and not merge_only:
+            verify_rep.add(check_name, level, msg)
+
     if not results:
-        rep.add("business", "FAIL", "integration/business-results.json 不存在")
+        _add("business", "FAIL", "integration/business-results.json 不存在")
         return
     if results.get("schema") != RESULTS_SCHEMA:
-        rep.add("business", "FAIL", f"business-results schema 应为 {RESULTS_SCHEMA}")
+        _add("business", "FAIL", f"business-results schema 应为 {RESULTS_SCHEMA}")
     if results.get("candidate") != cand.get("candidate") or results.get("candidate_tree") != cand.get("candidate_tree"):
-        rep.add("business", "FAIL", "business-results 绑定的 candidate / candidate_tree 与候选不一致（证据过期）")
+        _add("business", "FAIL", "business-results 绑定的 candidate / candidate_tree 与候选不一致（证据过期）")
     if results.get("plan_sha256") != (cand.get("acceptance_plan") or {}).get("sha256"):
-        rep.add("business", "FAIL", "business-results 绑定的验收计划哈希与冻结计划不一致")
+        _add("business", "FAIL", "business-results 绑定的验收计划哈希与冻结计划不一致")
     environment = results.get("environment")
     if not isinstance(environment, dict) or not environment.get("name"):
-        rep.add("business", "FAIL", "business-results 缺 environment.name（实际测试环境）")
+        _add("business", "FAIL", "business-results 缺 environment.name（实际测试环境）")
     cases = plan.get("cases") or {}
     if not cases:
-        rep.add("plan", "FAIL", "integration/acceptance-plan.json 不存在或与候选索引不一致")
+        _add("plan", "FAIL", "integration/acceptance-plan.json 不存在或与候选索引不一致")
         return
     items = results.get("items")
     if not isinstance(items, list) or not items:
-        rep.add("business", "FAIL", "business-results 没有任何 AC 条目")
+        _add("business", "FAIL", "business-results 没有任何 AC 条目")
         return
     seen = set()
     counts = {"auto-pass": 0, "unverified": 0, "human-open": 0}
     for it in items:
         if not isinstance(it, dict):
-            rep.add("business", "FAIL", "AC 结果条目必须是映射")
+            _add("business", "FAIL", "AC 结果条目必须是映射")
             continue
         aid = it.get("id") or "<无 id>"
         if aid in seen:
-            rep.add("coverage", "FAIL", f"{aid} 结果重复")
+            _add("coverage", "FAIL", f"{aid} 结果重复")
             continue
         seen.add(aid)
         spec = cases.get(aid)
         if spec is None:
-            rep.add("coverage", "FAIL", f"{aid} 不在冻结验收计划中，不得额外混入结果")
+            _add("coverage", "FAIL", f"{aid} 不在冻结验收计划中，不得额外混入结果")
             continue
         required = spec.get("required") is True
         oracle = it.get("oracle")
         executor = it.get("executor")
         if oracle not in ORACLES:
-            rep.add("business", "FAIL", f"{aid} oracle={oracle!r} 非法（{' / '.join(ORACLES)}）")
+            _add("business", "FAIL", f"{aid} oracle={oracle!r} 非法（{' / '.join(ORACLES)}）")
             continue
         if executor not in EXECUTORS:
-            rep.add("business", "FAIL", f"{aid} executor={executor!r} 非法（{' / '.join(EXECUTORS)}）")
+            _add("business", "FAIL", f"{aid} executor={executor!r} 非法（{' / '.join(EXECUTORS)}）")
             continue
+        before_rec = len(rep.items)
         _check_reclassification(rep, spec, it)
+        if verify_rep is not None:
+            verify_rep.items.extend(rep.items[before_rec:])
         status = it.get("status")
         human = it.get("human") or {}
         hstat = human.get("status") or "pending"
         if hstat not in ("pending", "confirmed", "waived", "fail"):
-            rep.add("human", "FAIL", f"{aid} human.status={hstat!r} 非法")
+            _add("human", "FAIL", f"{aid} human.status={hstat!r} 非法")
             continue
         if oracle == "human":
             if status not in (None, "unverified"):
-                rep.add("business", "FAIL", f"{aid} 最终判定为 human，不得填写自动 pass / fail；另记人工结果")
+                _add("business", "FAIL", f"{aid} 最终判定为 human，不得填写自动 pass / fail；另记人工结果")
         elif status == "fail":
-            rep.add("business", "FAIL" if required else "INFO", f"{aid} 自动执行失败")
+            _add("business", "FAIL" if required else "INFO", f"{aid} 自动执行失败")
         elif status == "unverified":
             counts["unverified"] += 1
             if not it.get("reason"):
-                rep.add("business", "FAIL", f"{aid} 标 unverified 但缺 reason")
+                _add("business", "FAIL", f"{aid} 标 unverified 但缺 reason")
         elif status == "pass":
             counts["auto-pass"] += 1
+            before_pass = len(rep.items)
             _check_auto_pass(rep, fdir, it, cand, spec)
+            if verify_rep is not None:
+                verify_rep.items.extend(rep.items[before_pass:])
         else:
-            rep.add("business", "FAIL", f"{aid} 自动部分 status={status!r}，须 pass / fail / unverified")
+            _add("business", "FAIL", f"{aid} 自动部分 status={status!r}，须 pass / fail / unverified")
         if status != "pass" and it.get("artifacts"):
+            before_art = len(rep.items)
             _check_artifacts(rep, fdir, aid, it.get("artifacts"), cand)
+            if verify_rep is not None:
+                verify_rep.items.extend(rep.items[before_art:])
         if hstat == "fail":
-            rep.add("human", "FAIL" if required else "INFO", f"{aid} 人工测试未通过：{human.get('note') or '见清单'}")
+            _add("human", "FAIL" if required else "INFO", f"{aid} 人工测试未通过：{human.get('note') or '见清单'}")
         if phase != "merge" or not required:
             continue
         need_human = oracle in ("human", "auto+human-review") or status == "unverified"
@@ -1779,17 +1942,17 @@ def _check_results(rep: Report, fdir: Path, results: dict, plan: dict, cand: dic
             continue
         if hstat not in ("confirmed", "waived"):
             counts["human-open"] += 1
-            rep.add("human", "FAIL", f"{aid}（{oracle}{'，自动未验证' if status == 'unverified' else ''}）人工结果 {hstat}，须 confirmed / waived")
+            _add("human", "FAIL", f"{aid}（{oracle}{'，自动未验证' if status == 'unverified' else ''}）人工结果 {hstat}，须 confirmed / waived", merge_only=True)
         elif not human.get("by"):
-            rep.add("human", "FAIL", f"{aid} 人工结果缺 by（谁确认）")
+            _add("human", "FAIL", f"{aid} 人工结果缺 by（谁确认）", merge_only=True)
         elif hstat == "waived" and not human.get("note"):
-            rep.add("human", "FAIL", f"{aid} waived 须写豁免理由 note")
+            _add("human", "FAIL", f"{aid} waived 须写豁免理由 note", merge_only=True)
         elif status == "unverified" and oracle != "human" and hstat != "waived":
-            rep.add("human", "FAIL", f"{aid} 自动未验证项只能由人显式 waived；若人已实际测试，须登记向 human 的分类调整")
+            _add("human", "FAIL", f"{aid} 自动未验证项只能由人显式 waived；若人已实际测试，须登记向 human 的分类调整", merge_only=True)
     missing = sorted(set(cases) - seen)
     for aid in missing:
-        rep.add("coverage", "FAIL", f"{aid} 在冻结验收计划中但没有结果，不得漏验")
-    rep.add("business", "INFO", f"计划 {len(cases)} 条，结果 {len(seen & set(cases))} 条；自动通过 {counts['auto-pass']}，未验证 {counts['unverified']}，人工待定 {counts['human-open']}")
+        _add("coverage", "FAIL", f"{aid} 在冻结验收计划中但没有结果，不得漏验")
+    _add("business", "INFO", f"计划 {len(cases)} 条，结果 {len(seen & set(cases))} 条；自动通过 {counts['auto-pass']}，未验证 {counts['unverified']}，人工待定 {counts['human-open']}")
 
 
 # ---------- 报告 ----------
@@ -2139,8 +2302,8 @@ def report(args) -> int:
     plan = frozen_plan(cand, integ)
     if not plan:
         raise InputError("integration/acceptance-plan.json 不存在或与候选索引不一致：重新 freeze")
-    text = render_report(fdir, integ, cand, plan)
-    (integ / "acceptance-report.md").write_text(text, encoding="utf-8")
+    text = render_report(fdir, integ, cand, plan, cfg=cfg)
+    _module_state_store().atomic_write(integ / "acceptance-report.md", text, mode=0o644)
     print(text, end="")
     return 0
 
@@ -2589,18 +2752,31 @@ def check(args) -> Report:
             rep.add("candidate", "FAIL", "candidate integration branch differs from campaign")
     tree = cand.get("candidate_tree")
     head, head_tree = head_info(repo)
-    if head != cand.get("candidate") or head_tree != tree:
+    candidate_matches = head == cand.get("candidate") and head_tree == tree
+    if not candidate_matches:
         rep.add("candidate", "FAIL", f"集成分支 HEAD/tree 与冻结候选不一致：冻结后有新提交或 tree 改写，重新 freeze")
     _check_main_unchanged(rep, repo, cfg, cand, phase=args.phase)
     _check_stack_base(rep, fdir, repo, cand)
     check_plan_unchanged(rep, fdir, cand)
     _check_ticket_states(rep, fdir, repo, cand)
-    arch_check_meta = _check_arch_rules(rep, repo, str(cand.get("candidate")))
+    gate_cache = _load_gate_cache(integ) if candidate_matches else None
+    gate_cache_updates = {} if candidate_matches else None
+    arch_check_meta = _check_arch_rules(
+        rep, repo, str(cand.get("candidate")),
+        candidate_tree=head_tree if candidate_matches else None,
+        cache_data=gate_cache, cache_out=gate_cache_updates,
+    )
     if arch_check_meta != cand.get("arch_check"):
         rep.add("arch-check", "FAIL", "arch-check rules/guide changed since freeze; re-freeze the candidate")
     plan = frozen_plan(cand, integ)
     if cand.get("candidate") and cand.get("main_head"):
-        _check_test_hygiene(rep, fdir, repo, _review_base(cand), str(cand.get("candidate")), cfg, plan)
+        _check_test_hygiene(
+            rep, fdir, repo, _review_base(cand), str(cand.get("candidate")), cfg, plan,
+            candidate_tree=head_tree if candidate_matches else None,
+            cache_data=gate_cache, cache_out=gate_cache_updates,
+        )
+    if candidate_matches and gate_cache_updates:
+        _save_gate_cache(integ, gate_cache_updates)
 
     ev = yaml_head(integ / "evidence.md")
     if not ev:
@@ -2617,14 +2793,17 @@ def check(args) -> Report:
 
     results = load_json(integ / "business-results.json")
     results_rep = Report()
-    _check_results(results_rep, fdir, results, plan, cand, args.phase)
+    verify_results_rep = Report() if args.phase == "merge" else None
+    _check_results(results_rep, fdir, results, plan, cand, args.phase, verify_rep=verify_results_rep)
     rep.items.extend(results_rep.items)
 
     if plan:
-        # Reuse precomputed validation when phase == verify to avoid running _check_results twice.
-        expected_report = render_report(fdir, integ, cand, plan,
-                                        validation=results_rep if args.phase == "verify" else None,
-                                        cfg=cfg)
+        # Reuse precomputed verify-phase validation in both verify and merge phases.
+        expected_report = render_report(
+            fdir, integ, cand, plan,
+            validation=verify_results_rep if verify_results_rep is not None else results_rep,
+            cfg=cfg,
+        )
         report_path = integ / "acceptance-report.md"
         if not report_path.is_file():
             rep.add("report", "FAIL", "acceptance-report.md 不存在：自动阶段后先生成报告，再进入人工或合并")
@@ -2652,8 +2831,17 @@ def check(args) -> Report:
     if not rep.failed and args.record:
         event = "feature-verified" if args.phase == "verify" else "feature-confirmed"
         note = f"{cand.get('integration_branch')}@{head[:8]}；验收报告已生成"
-        append_event(fdir, event, event_id=f"{event}:{cand['candidate']}", ts=cand.get("frozen_at"),
-                     tree=tree[:12], note=note)
+        record_material = json.dumps({
+            "candidate": cand["candidate"],
+            "candidate_tree": tree,
+            "frozen_at": cand.get("frozen_at"),
+            "integration_branch": cand.get("integration_branch"),
+            "round": cand.get("round"),
+            "plan_sha256": (cand.get("acceptance_plan") or {}).get("sha256"),
+        }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        record_digest = hashlib.sha256(record_material.encode("utf-8")).hexdigest()[:12]
+        append_event(fdir, event, event_id=f"{event}:{cand['candidate']}:{record_digest}",
+                     ts=cand.get("frozen_at"), tree=tree[:12], note=note)
     return rep
 
 
@@ -2856,8 +3044,12 @@ def record_merge(authorization, merge_result) -> Report:
         commit = git(repo, "rev-parse", "--verify", str(merge_result.get("commit")) + "^{commit}").strip()
         if merge_result.get("operation_id") != authorization.get("operation_id"):
             rep.add("merge", "FAIL", "merge_result operation_id 与精确授权事务不一致")
-        if git(repo, "rev-parse", "HEAD").strip() != commit:
-            rep.add("merge", "FAIL", "merge_result 不是当前 main HEAD；不接受任意历史 commit")
+        head_now = git(repo, "rev-parse", "HEAD").strip()
+        branch_now = git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+        if branch_now != cand.get("main_branch"):
+            rep.add("merge", "FAIL", f"主工作区当前在 {branch_now}，不在 {cand.get('main_branch')}")
+        elif head_now != commit and not subprocess_run_ancestor(repo, commit, head_now):
+            rep.add("merge", "FAIL", "merge_result 不是当前 main HEAD 或其祖先；不接受无关历史 commit")
         tree = git(repo, "rev-parse", commit + "^{tree}").strip()
         if tree != authorization["candidate_tree"]:
             rep.add("tree", "FAIL", "最终 tree 不等于 candidate tree；额外改动不得随合并混入")
@@ -2937,12 +3129,30 @@ def _ticket_identity(fdir: Path, issue: Path, iid: str) -> dict:
     }
 
 
-def _cleanup_ticket(rep: Report, repo: Path, fdir: Path, iid: str, issue: Path):
+def _replace_frontmatter_status(text: str, new_status: str) -> str:
+    match = re.match(r"\A(---\r?\n)(.*?)(\r?\n---(?:\r?\n|\Z))", text, flags=re.S)
+    if not match:
+        raise InputError("票文件缺少 YAML frontmatter，拒绝写回 status")
+    head, body, tail = match.groups()
+    updated_body, count = re.subn(
+        r"^(status:\s*).*$",
+        lambda m: f"{m.group(1)}{new_status}",
+        body,
+        count=1,
+        flags=re.M,
+    )
+    if count != 1:
+        raise InputError("票文件 YAML frontmatter 缺少 status 字段，拒绝写回")
+    return head + updated_body + tail + text[match.end():]
+
+
+def _cleanup_ticket(rep: Report, repo: Path, fdir: Path, iid: str, issue: Path, resources=None):
     try:
         pc = importlib.import_module("progress_cleanup")
         progress = importlib.import_module("progress")
         ticket = progress.find_ticket(repo, str(issue.resolve())) or _ticket_identity(fdir, issue, iid)
-        resources = pc.discover_resources(repo)
+        if resources is None:
+            resources = pc.discover_resources(repo)
         branch = next((name for name in resources["local_branches"]
                        if pc._branch_matches(ticket, name)), None)
         worktrees = [item for item in resources["worktrees"]
@@ -3014,8 +3224,12 @@ def finalize_tickets(fdir: Path, repo: Path, round_name=None, cleanup=True) -> R
     except InputError as exc:
         rep.add("repo", "FAIL", str(exc))
         return rep
-    if head != merged_commit or branch != cand.get("main_branch"):
+    if branch != cand.get("main_branch"):
         rep.add("merge", "FAIL", f"主工作区须停在 {cand.get('main_branch')}@{merged_commit[:12]}；"
+                                      f"实际 {branch}@{head[:12]}")
+        return rep
+    if head != merged_commit and not subprocess_run_ancestor(repo, merged_commit, head):
+        rep.add("merge", "FAIL", f"主工作区须停在 {cand.get('main_branch')}@{merged_commit[:12]} 或其后续提交；"
                                       f"实际 {branch}@{head[:12]}")
         return rep
     events = load_progress_events(fdir)
@@ -3050,6 +3264,12 @@ def finalize_tickets(fdir: Path, repo: Path, round_name=None, cleanup=True) -> R
         if status != "merged":
             rep.add("finalize", "FAIL", f"{iid} status={status or '<空>'}，只有 merged 票可 finalize")
             continue
+        text = issue.read_text(encoding="utf-8")
+        try:
+            updated = _replace_frontmatter_status(text, "done")
+        except InputError as exc:
+            rep.add("finalize", "FAIL", f"{iid} {exc}")
+            continue
         event_id = f"accepted:{iid}:{cand['candidate']}"
         if event_id not in accepted:
             append_event(fdir, "accepted", event_id=event_id, issue=iid,
@@ -3057,20 +3277,25 @@ def finalize_tickets(fdir: Path, repo: Path, round_name=None, cleanup=True) -> R
                          candidate_tree=cand["candidate_tree"], target=cand.get("main_branch"),
                          branch=cand.get("integration_branch"), host=host,
                          note="feature candidate 通过评审/复跑/符合性并完成 merge-main")
-        text = issue.read_text(encoding="utf-8")
-        updated = re.sub(r"^status:\s*.*$", "status: done", text, count=1, flags=re.M)
         _module_state_store().atomic_write(issue, updated, mode=0o644)
         rep.add("finalize", "PASS", f"{iid} merged → done（accepted {event_id}）")
     if rep.failed or not cleanup:
         if not rep.failed:
             rep.add("cleanup", "INFO", "已按 --no-cleanup 保留 worktree/branch 与过程物")
         return rep
-    for item in cand.get("issues") or []:
-        iid = str(item.get("id"))
-        if str(item.get("status")) != "merged":
-            continue
-        if iid in records:
-            _cleanup_ticket(rep, repo, fdir, iid, records[iid][0])
+    ticket_items = [
+        (str(item.get("id")), records[str(item.get("id"))][0])
+        for item in cand.get("issues") or []
+        if str(item.get("status")) == "merged" and str(item.get("id")) in records
+    ]
+    if ticket_items:
+        try:
+            pc = importlib.import_module("progress_cleanup")
+            resources = pc.discover_resources(repo)
+        except (ImportError, ValueError, OSError, RuntimeError):
+            resources = None
+        for iid, issue_path in ticket_items:
+            _cleanup_ticket(rep, repo, fdir, iid, issue_path, resources=resources)
     _cleanup_feature(rep, repo, fdir, cand, round_name)
     return rep
 
@@ -3248,9 +3473,9 @@ def _emit(rep: Report, title: str, out) -> int:
     for i in rep.items:
         print(f"  [{i['level']}] {i['check']}: {i['msg']}")
     if out:
-        Path(out).parent.mkdir(parents=True, exist_ok=True)
-        Path(out).write_text(json.dumps({"verdict": verdict, "step": title, "items": rep.items},
-                                        ensure_ascii=False, indent=2), encoding="utf-8")
+        _module_state_store().atomic_json_write(
+            Path(out), {"verdict": verdict, "step": title, "items": rep.items}, mode=0o644
+        )
     return 1 if rep.failed else 0
 
 

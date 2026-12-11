@@ -1,6 +1,6 @@
 # 需求收口产物模板（feature-closeout: local-human）
 
-功能验收计划的唯一真源是当前 campaign 目录 `acceptance-plan.yaml`，结构见 `shared/templates/acceptance-plan.yaml`。其余产物写**主工作区** `./dev/features/<feature-module>/<feature-slug>/campaigns/<campaign-id>/integration/[round/]`，不写集成 worktree、不提交到集成分支。`feature_closeout.py freeze` 冻结代码候选、票组、merged commit 与计划哈希；票只须 `merged` 或 `done`，不再要求每票 conformance。`check` 对候选评审、候选复跑、feature conformance、计划、实际结果、人工确认和报告逐条对账；`finalize` 在 feature-merged 后写 accepted/done 并清理。
+功能验收计划的唯一真源是当前 campaign 目录 `acceptance-plan.yaml`，结构见 `shared/templates/acceptance-plan.yaml`。其余产物写**主工作区** `./dev/features/<feature-module>/<feature-slug>/campaigns/<campaign-id>/integration/[round/]`，不写集成 worktree、不提交到集成分支。`feature_closeout.py freeze` 冻结代码候选、票组、merged commit 与计划哈希；票只须 `merged` 或 `done`，不再要求每票独立 conformance。`check` 对候选评审（含 `## 需求覆盖核对`）、候选复跑、计划、实际结果、人工确认和报告逐条对账；`finalize` 在 feature-merged 后写 accepted/done 并清理。
 
 ## 0. 候选级门（freeze 之后、report 之前各做一次）
 
@@ -8,15 +8,14 @@
 | --- | --- | --- | --- |
 | `integration/review-handoff.json` | `feature_closeout.py freeze` 从结构化 candidate / receipt / 修复票证据确定性生成 | 新 candidate / tree / review_base、完整 diff 与文件清单；复审另含上轮 receipt/findings、增量 diff、修复票证据哈希与 `review_scope_recommendation`（`incremental` / `full`） | 只作定位与模式判定线索，不作为通过结论；仅当 `main_head` 与 `spec/plan/config` 未变且上轮 receipt 有效时允许增量复审，旧 BLOCKER 是否闭合仍由本轮独立评审判断 |
 | `integration/candidate-verification.json` | `verify_issue.py run-candidate --candidate ... --repo <集成 worktree>` 逐票真实执行冻结 DoD + 去重 1 遍 fast；**先于独立 `/ai-review` 执行**（产出每票 `verification-supervisor.json` 供评审引用，任一失败直接回修不耗评审 token） | candidate / tree / main_head / plan_sha256；每票 `verification_path` + SHA256 | 任一票失败、漏票、额外票、证据哈希不匹配或候选不 clean |
-| `integration/feature-review[-rN].md` + `integration/feature-review-receipt.json` | **`run-candidate` 全通过后**由独立 `/ai-review` 执行（首轮审 `review_base..candidate`，回修轮按 `freeze → run-candidate → /ai-review` 走增量 `incremental_base..candidate`，未改文件自动 `carried-over` 继承自上轮回执并保留上轮报告原文件）；`review_receipt.py create-feature` 生成回执 | candidate / tree / merge_base / diff_sha256 / plan_sha256 / 报告哈希 / 全部 implementer 身份（增量轮另绑定 `review_scope` / `incremental_base` / `incremental_diff_sha256`） | reviewer 与任一 implementer 同 session/agent；verdict=blocked；任一 critical/high（含上轮遗留）未闭合；候选、报告或覆盖变化 |
-| `integration/conformance-feature.md` | 主会话或独立监督会话按 tech-spec 全节 + 全部票矩阵并集核对 | candidate / tree / coverage.issues / specs hash | verdict≠conform、漏票、漏 spec、空表或证据指针无效 |
-| arch-check + `docs/ARCHITECTURE.md` | `feature_closeout` freeze/check 从 candidate 读取 `docs/ARCH-CHECK.json`，运行 Python AST 检查并 `render check` | rules / guide SHA256 写入 `candidate.json` | error 违规、总览缺失 / 过期、首次架构影响后仍是骨架、冻结后规则或总览变更 |
+| `integration/feature-review[-rN].md` + `integration/feature-review-receipt.json` | **`run-candidate` 全通过后**由独立 `/ai-review` 一次完成代码质量评审与反向需求覆盖核对（`## 需求覆盖核对` 表，不再单跑独立 `conformance-feature.md`；回修轮按 `freeze → run-candidate → /ai-review` 走增量 `incremental_base..candidate`，未改文件自动 `carried-over` 继承自上轮回执并保留上轮报告原文件）；`review_receipt.py create-feature` 生成回执 | candidate / tree / merge_base / diff_sha256 / plan_sha256 / 报告哈希 / 全部 implementer 身份（增量轮另绑定 `review_scope` / `incremental_base` / `incremental_diff_sha256`） | reviewer 与任一 implementer 同 session/agent；verdict=blocked；任一 critical/high（含上轮遗留）未闭合；需求覆盖缺失/偏差/缺 `#` 锚点或证据指针无效；候选、报告或覆盖变化 |
+| arch-check（`docs/ARCH-CHECK.json`） | `feature_closeout` freeze/check 从 candidate 读取 `docs/ARCH-CHECK.json` 并运行 Python AST 依赖边界检查（`docs/ARCHITECTURE.md` 可直接手工维护，`render check` 为非阻塞 no-op） | `rules` 与 `rules_sha256` 写入 `candidate.json` | error 违规、规则校验失败或冻结后 `docs/ARCH-CHECK.json` 变更 |
 
-票级不再生成 `review-receipt.json`、不再跑 supervisor 复跑或 `conformance-<issue>.md`；票级覆盖矩阵保留在 impl-log，供 feature conformance 汇总。
+票级不再生成 `review-receipt.json`、不再跑 supervisor 复跑或 `conformance-<issue>.md`，也不要求在 impl-log 手抄完整需求覆盖矩阵；需求覆盖核对统一由独立 `/ai-review` 在 `feature-review[-rN].md` 的 `## 需求覆盖核对` 节完成。
 
 候选复跑再次调用时，先逐票重验同 candidate 的完整证据；完整通过则不重复执行。中断 / 部分失败后显式加 `--resume`，只重跑缺失、失败或复验不通过的票。复验覆盖 candidate 字节、commit/tree、冻结票上下文和命令、身份、声明环境、原始日志及哈希；旧格式缺绑定或任何一项变化均真实重跑。新 candidate（包括同 tree 的新 commit）不得复用旧候选证据。
 
-评审、候选复跑、conformance、验收和报告通过 `feature_closeout.py phase --phase <阶段> --event start|finish` 写入 `progress.jsonl` 的 digest 计时事件；候选复跑由 runner 自动记录。事件绑定 candidate/tree/candidate.json SHA256/round，重复 start/finish 保留首次事实，不能靠重试刷新耗时；同提交换计划或配置会开始新计时并隐藏旧计时。报告只读这些真实事件汇总，不要求另写时间文件。
+评审、候选复跑、验收和报告通过 `feature_closeout.py phase --phase <阶段> --event start|finish` 写入 `progress.jsonl` 的 digest 计时事件；候选复跑由 runner 自动记录。事件绑定 candidate/tree/candidate.json SHA256/round，重复 start/finish 保留首次事实，不能靠重试刷新耗时；同提交换计划或配置会开始新计时并隐藏旧计时。报告只读这些真实事件汇总，不要求另写时间文件。
 
 ## 1. evidence.md（关联自动检查）
 
@@ -188,27 +187,10 @@ business_results_sha256: <最终 business-results.json 的 SHA256>
 | 时间 | 候选 tree | 计划哈希 | 触发 | 跑了什么 | 结果 | 下一步 |
 |---|---|---|---|---|---|---|
 
-## 6. conformance-feature.md
+## 6. 需求覆盖核对（内嵌于 `feature-review[-rN].md`）
 
-`issue: feature`，并绑定 `candidate: <完整 commit>`、`candidate_tree: <tree>`、`verdict: conform`。多叶子不在各票提前做 feature 全量；全部票 merged/done 后只在本 candidate 统一核一次。YAML 必须声明完整作用域，正文必须有非空覆盖表，且每张票至少一行有效证据：
+反向需求覆盖核对已并入独立 `/ai-review` 产出的 `integration/[round/]feature-review[-rN].md`（详见 `shared/templates/dev-review-report.md` 的 `## 需求覆盖核对` 6 列表：`# | 需求点 | 来源 | 票 | 判定 | 核对依据`），不再要求另建独立 `conformance-feature.md`：
 
-```yaml
-issue: feature
-candidate: <完整 commit>
-candidate_tree: <tree>
-verdict: conform
-checker: main-session
-checker_session: <实际会话>
-date: YYYY-MM-DD
-coverage:
-  issues: [issue-001, issue-002]       # 与 candidate 冻结票组精确一致
-  specs:
-    - {path: dev/features/<module>/<slug>/<spec>.md, sha256: <当前 spec SHA256>}
-```
-
-| 编号 | 需求点 | 来源（spec 节锚点） | 票 | 判定 | 证据 |
-| --- | --- | --- | --- | --- | --- |
-| 1 | <feature 行为点> | <spec>#<节> | issue-001 | 已实现 | <candidate HEAD 的代码:符号 + 测试 + verification-supervisor.json#DoD-1> |
-| 2 | <跨叶子接缝> | <spec>#<节> | issue-002 | 已实现 | <该票 impl 下的代码:符号 + 测试 + verification-supervisor.json#DoD-1> |
-
-对 tech-spec 全节枚举需求点，对照各票覆盖矩阵并集抓票间接缝缺口。另核 PRD 或 change-request delta + retained baseline AC 全部进入 `acceptance-plan.yaml`，且每条 AC 都有执行方式、最终判定和实际结果，不能用票级 DoD 并集代替需求级功能验收。只有 YAML 头、漏票/漏 spec、空表、未知票或不存在的代码/测试/verification fragment 均不得通过。
+- `来源` 列必须包含 `#` 节/AC 锚点（如 `prd#AC-01`、`tech-spec#3.3`）；`核对依据` 须给出 candidate 代码 `path:symbol` + 测试路径 + `candidate-verification.json` 绑定的 `verification-supervisor.json#DoD-N`。
+- `full` 模式覆盖全部非 deferred 票与 PRD/spec 需求点；`incremental` 模式覆盖本轮新增/变更修复票与受影响 AC（未改动老票沿用上轮已通过评审报告链）。
+- 历史遗留的独立 `conformance-feature.md` 仅作旧轮次兼容回退，新 campaign 不再产出。

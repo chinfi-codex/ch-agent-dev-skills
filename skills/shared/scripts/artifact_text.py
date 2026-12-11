@@ -18,25 +18,32 @@ def source(root, item):
 def bundle(root, manifest):
     grouped = {}
     for item in manifest['sources']:
-        path, raw = source(root, item)
-        lines = raw.decode('utf-8').splitlines(keepends=True)
+        path = (root / item['path']).resolve()
+        cached = grouped.get(path)
+        if cached is None:
+            path, raw = source(root, item)
+            digest = item['sha256']
+            lines = raw.decode('utf-8').splitlines(keepends=True)
+            cached = (raw, digest, lines, [])
+            grouped[path] = cached
+        else:
+            raw, digest, lines, _ = cached
+            if item['sha256'] != digest:
+                raise ValueError(f'source hash mismatch: {path}')
         start, end = item.get('start', 1), item.get('end', len(lines))
         if type(start) is not int or type(end) is not int or not 1 <= start <= end <= len(lines):
             raise ValueError(f'invalid source range: {path}')
-        if path in grouped and grouped[path][0] != raw:
-            raise ValueError(f'source changed during bundle: {path}')
-        grouped.setdefault(path, (raw, []))[1].append((start, end))
+        cached[3].append((start, end))
     result = []
-    for path, (raw, ranges) in grouped.items():
+    for path, (_raw, digest, lines, ranges) in grouped.items():
         merged = []
         for start, end in sorted(ranges):
             if merged and start <= merged[-1][1] + 1:
                 merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
             else:
                 merged.append((start, end))
-        lines = raw.decode('utf-8').splitlines(keepends=True)
         for start, end in merged:
-            result.append({'path': str(path), 'sha256': hashlib.sha256(raw).hexdigest(),
+            result.append({'path': str(path), 'sha256': digest,
                            'start': start, 'end': end, 'text': ''.join(lines[start - 1:end])})
     return {'sources': result}
 
@@ -81,9 +88,10 @@ def render(root, manifest):
         raise ValueError('report fields must contain non-empty authored text')
     text = re.sub(r'\{\{([A-Za-z][A-Za-z0-9_]*)\}\}', lambda m: fields[m[1]], template)
     output = (root / manifest['output']).resolve()
+    data = text.encode('utf-8')
     with output.open('xb') as stream:
-        stream.write(text.encode('utf-8'))
-    return {'path': str(output), 'sha256': hashlib.sha256(text.encode('utf-8')).hexdigest(),
+        stream.write(data)
+    return {'path': str(output), 'sha256': hashlib.sha256(data).hexdigest(),
             'template_sha256': manifest['sha256']}
 
 

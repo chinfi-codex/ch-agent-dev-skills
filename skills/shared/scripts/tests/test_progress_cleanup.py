@@ -894,5 +894,109 @@ integration-runtime:
         self.assertTrue(wt.exists())
         self.assertEqual(self.git("rev-parse", "--verify", "refs/heads/" + parent, check=False).returncode, 0)
 
+    def test_discard_status_only_reads_and_edits_frontmatter(self):
+        # 1) _replace_issue_status never touches body code blocks when frontmatter lacks status
+        missing_fm_status = "---\nissue-id: issue-001\ntitle: demo\n---\n\n```yaml\nstatus: in-progress\n```\n"
+        with self.assertRaisesRegex(pc.CleanupError, "缺少 status"):
+            pc._replace_issue_status(missing_fm_status, "deferred")
+
+        # 2) Body containing `status: deferred` does not fool discard into skipping frontmatter update
+        issue_file = self.feature_dir / "issues" / "issue-001-sample.md"
+        issue_file.write_text(
+            "---\nfeature-slug: slug\nissue-id: issue-001\ntitle: 测试票\nstatus: in-progress\n---\n\n"
+            "示例文档：\n```yaml\nstatus: deferred\n```\n",
+            encoding="utf-8",
+        )
+        plan = progress.cleanup_plan(self.repo, issue="issue-001-sample", intent="discard")
+        self.assertTrue(plan["eligible"], plan.get("reason"))
+        result = self.apply(plan)
+        self.assertTrue(result["ok"], result)
+        updated = issue_file.read_text(encoding="utf-8")
+        self.assertEqual(pc._extract_issue_status(updated), "deferred")
+        self.assertIn("```yaml\nstatus: deferred\n```", updated)
+        self.assertEqual(issue_file.stat().st_mode & 0o777, 0o644)
+
+    def test_feature_cleanup_deleted_branch_child_campaign_collision_and_main_branch_protection(self):
+        # 1) Feature cleanup succeeds when integration branch was already deleted but dev files remain
+        self._promoted_round("r1", "feat/slug-r1")
+        self.git("branch", "-D", "feat/slug-r1")
+        plan = pc.make_plan(self.repo, feature_dir=self.feature_dir, intent="close", round="r1")
+        self.assertTrue(plan["eligible"], plan.get("reason"))
+        self.assertFalse(plan["delete_branch"])
+        result = self.apply(plan)
+        self.assertTrue(result["ok"], result)
+        self.assertFalse((self.impl_dir / "old.orig").exists())
+
+        # 2) Child campaign sharing the same integration_branch MUST block legacy feature cleanup
+        self.tearDown(); self.setUp()
+        self._promoted_round("r1", "feat/slug-shared")
+        camp_integ = self.feature_dir / "campaigns" / "camp-2" / "integration"
+        camp_integ.mkdir(parents=True)
+        (camp_integ / "candidate.json").write_text(json.dumps({
+            "schema": "agent-dev.feature-candidate/v2",
+            "integration_branch": "feat/slug-shared",
+        }), encoding="utf-8")
+        with self.assertRaisesRegex(pc.CleanupError, "共享"):
+            pc._feature_candidate(self.repo, self.feature_dir, round_name="r1")
+
+        # 3) Configured non-main `main-branch: master` is protected in discover_resources and feature cleanup
+        self.tearDown(); self.setUp()
+        self.git("branch", "-m", "main", "master")
+        cfg_path = self.repo / "dev" / "agents-config.md"
+        cfg_path.write_text(cfg_path.read_text(encoding="utf-8").replace("main-branch: main", "main-branch: master"), encoding="utf-8")
+        resources = pc.discover_resources(self.repo, main_branch="master")
+        self.assertTrue(resources["local_branches"]["master"]["protected"])
+        self.assertTrue(resources["worktrees"][0]["protected"])
+
+    def test_reconcile_event_id_recovery_on_deleted_worktree_and_dev_cache_dir_pruning(self):
+        import shutil as _shutil
+
+        # 1) DEV_CACHE_DIRS pruned as a single schema-valid dev-cache-dir entry & removed cleanly
+        cache_pkg = self.impl_dir / "node_modules" / "pkg"
+        cache_pkg.mkdir(parents=True)
+        (cache_pkg / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
+        branch, wt, _, _ = self.merged_worktree()
+        plan = self.plan()
+        self.assertTrue(plan["eligible"], plan.get("reason"))
+        import json_schema
+        self.assertEqual(json_schema.load_validate(SCRIPT_DIR.parent / "references/cleanup-operation.schema.json", plan["_auth"]), [])
+        cache_entries = [e for e in plan["_dev"]["entries"] if e["kind"] == "dev-cache-dir"]
+        self.assertEqual(len(cache_entries), 1)
+        self.assertEqual(Path(cache_entries[0]["abs"]).resolve(), (self.impl_dir / "node_modules").resolve())
+
+        result = self.apply(plan)
+        self.assertTrue(result["ok"], result)
+        self.assertFalse((self.impl_dir / "node_modules").exists())
+
+        # Event host is derived from config ("codex"), never hardcoded "dsh"
+        events = [json.loads(line) for line in (self.feature_dir / "progress.jsonl").read_text(encoding="utf-8").splitlines()]
+        close_ev = next(e for e in events if e["event"] == "close-clean")
+        self.assertEqual(close_ev["host"], "codex")
+
+        # 2) Reconcile on completed journal: path reappears -> needs-attention, then removed -> completed (no event_id collision)
+        wt.mkdir(parents=True)
+        r1 = pc.reconcile_operations(self.repo, plan["operation_id"], apply=True)["operations"][0]
+        self.assertEqual(r1["state"], "needs-attention")
+        wt.rmdir()
+        r2 = pc.reconcile_operations(self.repo, plan["operation_id"], apply=True)["operations"][0]
+        self.assertTrue(r2["ok"], r2)
+        self.assertEqual(r2["state"], "completed")
+
+        # 3) Crash recovery when worktree dir vanished on disk while still registered converges via git worktree prune
+        self.tearDown(); self.setUp()
+        _, wt2, _, _ = self.merged_worktree()
+        plan2 = self.plan()
+        journal = pc.OperationJournal.load(pc.operation_path(self.repo, plan2["operation_id"]))
+        for step_id in ("quiesced", "salvaged", "accounted"):
+            journal.advance(step_id, expected=pc._step_expected(plan2, step_id), observed={"ok": True})
+        journal.advance("worktree-removed", expected=pc._step_expected(plan2, "worktree-removed"))
+        _shutil.rmtree(wt2)
+        self.assertTrue(pc._worktree_registration(self.repo, wt2))
+        rec = pc.reconcile_operations(self.repo, plan2["operation_id"], apply=True)["operations"][0]
+        self.assertTrue(rec["ok"], rec)
+        self.assertEqual(rec["state"], "completed")
+        self.assertFalse(pc._worktree_registration(self.repo, wt2))
+
+
 if __name__ == "__main__":
     unittest.main()

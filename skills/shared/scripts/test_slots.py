@@ -29,6 +29,7 @@ import argparse
 import fcntl
 import json
 import os
+import random
 import signal
 import subprocess
 import sys
@@ -43,7 +44,9 @@ from state_store import FileLock, atomic_json_write
 EXIT_QUEUE_TIMEOUT = 75
 DEFAULT_MAX_RUNS = 2
 DEFAULT_QUEUE_TIMEOUT = 1200  # 大于常见 full 套件 P90，避免正常排队被误杀
-POLL_SECONDS = 1.0
+POLL_MIN_SECONDS = 0.05
+POLL_MAX_SECONDS = 0.5
+POLL_SECONDS = POLL_MAX_SECONDS
 LOAD_SAMPLE_SECONDS = 5.0
 
 
@@ -187,18 +190,40 @@ def _write_meta(fd: int, meta: dict):
     os.fsync(fd)
 
 
+def _has_earlier_waiter(waiters: list[dict], my_since: float, my_file: str) -> bool:
+    my_key = (my_since, my_file)
+    for w in waiters:
+        wfile = str(w.get("_file") or "")
+        if wfile == my_file:
+            continue
+        try:
+            wsince = float(w.get("since"))
+        except (TypeError, ValueError):
+            wsince = float("inf")
+        if (wsince, wfile) < my_key:
+            return True
+    return False
+
+
 def acquire(d: Path, budget: dict, want: int, label: str, cmd_str: str,
             timeout: float) -> tuple[HeldLock | None, int, float]:
     """阻塞到拿槽或超时。返回 (持有锁, 分得槽数, 排队秒数)；超时持有锁为 None。"""
-    t0 = time.time()
+    since_wall = time.time()
+    mono_start = time.monotonic()
     wait_path = d / f"wait-{uuid.uuid4().hex[:12]}.lock"
     wait_fd: int | None = None
+    poll_delay = POLL_MIN_SECONDS
     try:
         while True:
             with AllocLock(d):
-                holders, _ = _gc_and_list(d)
+                holders, waiters = _gc_and_list(d)
                 used = sum(int(h.get("workers") or 0) for h in holders)
-                if len(holders) < budget["max-runs"] and used < budget["total"]:
+                can_take = (
+                    len(holders) < budget["max-runs"]
+                    and used < budget["total"]
+                    and not _has_earlier_waiter(waiters, since_wall, wait_path.name)
+                )
+                if can_take:
                     grant = max(1, min(want, budget["total"] - used))
                     run_path = d / f"run-{uuid.uuid4().hex[:12]}.lock"
                     run_fd = os.open(run_path, os.O_CREAT | os.O_RDWR, 0o644)
@@ -213,13 +238,13 @@ def acquire(d: Path, budget: dict, want: int, label: str, cmd_str: str,
                         except OSError:
                             pass
                         raise
-                    return HeldLock(run_path, run_fd), grant, time.time() - t0
+                    return HeldLock(run_path, run_fd), grant, time.monotonic() - mono_start
                 if wait_fd is None:
                     # 在 AllocLock 临界区内建锁并持 flock，防止并发 _gc_and_list 误删刚创建未加锁的排队文件。
                     fd = os.open(wait_path, os.O_CREAT | os.O_RDWR, 0o644)
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX)
-                        _write_meta(fd, {"pid": os.getpid(), "label": label, "want": want, "since": t0})
+                        _write_meta(fd, {"pid": os.getpid(), "label": label, "want": want, "since": since_wall})
                     except BaseException:
                         os.close(fd)
                         try:
@@ -228,10 +253,13 @@ def acquire(d: Path, budget: dict, want: int, label: str, cmd_str: str,
                             pass
                         raise
                     wait_fd = fd
-            remaining = timeout - (time.time() - t0)
+            elapsed = time.monotonic() - mono_start
+            remaining = timeout - elapsed
             if remaining <= 0:
-                return None, 0, time.time() - t0
-            time.sleep(min(POLL_SECONDS, remaining))
+                return None, 0, elapsed
+            jittered = poll_delay * random.uniform(0.85, 1.15)
+            time.sleep(min(jittered, POLL_MAX_SECONDS, remaining))
+            poll_delay = min(POLL_MAX_SECONDS, poll_delay * 1.8)
     finally:
         if wait_fd is not None:
             try:
@@ -267,15 +295,20 @@ def cmd_run(args) -> int:
     peak = [0.0]
     stop = threading.Event()
 
+    def _sample_load():
+        try:
+            peak[0] = max(peak[0], os.getloadavg()[0])
+        except OSError:
+            pass
+
+    _sample_load()
+
     def monitor():
         while not stop.wait(LOAD_SAMPLE_SECONDS):
-            try:
-                peak[0] = max(peak[0], os.getloadavg()[0])
-            except OSError:
-                pass
+            _sample_load()
 
     env = dict(os.environ, JOBS=str(grant))
-    t0 = time.time()
+    t0 = time.monotonic()
     rc = 127
     try:
         proc = subprocess.Popen(cmd, env=env)
@@ -283,6 +316,13 @@ def cmd_run(args) -> int:
         print(f"test-slots: 命令不存在：{cmd[0]}", file=sys.stderr)
         held.release()
         return 2
+    except OSError as exc:
+        print(f"test-slots: 启动命令失败：{cmd[0]}：{exc}", file=sys.stderr)
+        held.release()
+        return 126
+    except BaseException:
+        held.release()
+        raise
     received: list[int] = []
 
     def forward(sig, _frame):
@@ -310,8 +350,10 @@ def cmd_run(args) -> int:
         stop.set()
         for sig, h in old_handlers.items():
             signal.signal(sig, h)
-        ran = time.time() - t0
-        if received and rc >= 0:
+        ran = time.monotonic() - t0
+        if rc < 0:
+            rc = 128 + (-rc)
+        elif received and rc >= 0:
             rc = 128 + received[-1]
         print(f"test-slots: label={label} granted={grant} queue-seconds={queued:.1f} "
               f"run-seconds={ran:.1f} load-peak={peak[0]:.1f} exit={rc}", file=sys.stderr)

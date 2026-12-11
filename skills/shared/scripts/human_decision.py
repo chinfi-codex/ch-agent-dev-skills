@@ -22,6 +22,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 import artifact_scope
 import json_schema
 from shared_common import atomic_write_json, load_strict_json, repo_root, utc_now
+from state_store import FileLock
 
 SCHEMA = "ch-agent.human-decision/v2"
 LEGACY_SCHEMA = "ch-agent.human-decision/v1"
@@ -174,9 +175,10 @@ def ask(
     }
     _validate(packet)
     path = _packet_path(root, feature, did)
-    if path.exists():
-        raise DecisionError("decision already exists: %s" % did)
-    atomic_write_json(path, packet)
+    with FileLock(str(path) + ".lock"):
+        if path.exists():
+            raise DecisionError("decision already exists: %s" % did)
+        atomic_write_json(path, packet)
     return packet
 
 
@@ -189,19 +191,20 @@ def answer(
     feature: Optional[str] = None,
 ) -> dict:
     """Record the human's decision on an open packet."""
+    if not isinstance(selected, str) or not selected.strip():
+        raise ValidationError("selected answer must be a non-empty string")
     root = _root(repo)
-    path, packet = _find_packet(root, decision_id, feature)
-    if packet.get("status") != "open":
-        raise DecisionError("cannot answer decision in status %r" % (packet.get("status"),))
-    option_ids = {opt["id"] for opt in packet.get("options") or []}
-    if selected not in option_ids and not str(selected).strip():
-        raise ValidationError("selected answer must be non-empty")
-    now = utc_now()
-    packet["status"] = "answered"
-    packet["answer"] = {"selected": str(selected).strip(), "note": str(note or "").strip(), "answered_at": now}
-    packet["updated_at"] = now
-    _validate(packet)
-    atomic_write_json(path, packet)
+    path, _ = _find_packet(root, decision_id, feature)
+    with FileLock(str(path) + ".lock"):
+        packet = load_strict_json(path)
+        if packet.get("status") != "open":
+            raise DecisionError("cannot answer decision in status %r" % (packet.get("status"),))
+        now = utc_now()
+        packet["status"] = "answered"
+        packet["answer"] = {"selected": selected.strip(), "note": str(note or "").strip(), "answered_at": now}
+        packet["updated_at"] = now
+        _validate(packet)
+        atomic_write_json(path, packet)
     return packet
 
 
@@ -213,17 +216,23 @@ def close(
     note: str = "",
     feature: Optional[str] = None,
 ) -> dict:
-    """Close an open or answered decision packet."""
+    """Close an open, answered, or legacy v1 active decision packet."""
     root = _root(repo)
-    path, packet = _find_packet(root, decision_id, feature)
-    if packet.get("status") == "closed":
-        return packet
-    now = utc_now()
-    packet["status"] = "closed"
-    packet["resolution"] = {"outcome": str(outcome or "applied").strip(), "note": str(note or "").strip(), "closed_at": now}
-    packet["updated_at"] = now
-    _validate(packet)
-    atomic_write_json(path, packet)
+    path, _ = _find_packet(root, decision_id, feature)
+    with FileLock(str(path) + ".lock"):
+        packet = load_strict_json(path)
+        if packet.get("status") == "closed":
+            return packet
+        now = utc_now()
+        packet["status"] = "closed"
+        packet["resolution"] = {"outcome": str(outcome or "applied").strip(), "note": str(note or "").strip(), "closed_at": now}
+        packet["updated_at"] = now
+        if packet.get("schema") == LEGACY_SCHEMA:
+            if not isinstance(packet.get("id"), str) or not packet["id"]:
+                raise ValidationError("legacy human-decision packet lacks id")
+        else:
+            _validate(packet)
+        atomic_write_json(path, packet)
     return packet
 
 

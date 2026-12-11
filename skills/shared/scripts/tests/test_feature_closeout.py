@@ -215,7 +215,7 @@ class FeatureCloseoutTest(unittest.TestCase):
         (self.fdir / "acceptance-plan.yaml").write_text(plan_text(self.cases, documents))
 
     def run_cli(self, *args, script=SCRIPT):
-        return subprocess.run([sys.executable, "-I", str(script), *args], capture_output=True, text=True)
+        return subprocess.run([sys.executable, "-IB", str(script), *args], capture_output=True, text=True)
 
     def freeze(self):
         return self.run_cli("freeze", "--feature-dir", str(self.fdir), "--repo", str(self.wt))
@@ -2030,6 +2030,224 @@ baseline_ac:
         self.assertIn("验收条件已满足，等待人的合并授权", rendered)
         rendered_b = fc.render_report(self.fdir, integ, self.candidate, plan, cfg={"repo-level": "B"})
         self.assertNotIn("验收条件已满足，等待人的合并授权", rendered_b)
+
+    def test_active_decisions_issue_list_corrupt_fail_closed_dev_symlink_and_concurrent_phase(self):
+        import concurrent.futures
+
+        # 1. _active_decision_records must not drop list returned by hd.active_for_issue.
+        self.create_active_decision("issue-only-dec")
+        recs = fc._active_decision_records(self.fdir, "issue-001")
+        self.assertEqual([r["id"] for r in recs], ["issue-only-dec"])
+        # Even when decisions/ has no matching file, hd.active_for_issue list return must be flattened (not dropped).
+        fake_dec = {"id": "stub-issue-dec", "status": "open", "blocking": True,
+                    "scope": {"feature": "mod/demo", "issue": "issue-001"}}
+        with mock.patch.object(hd, "active_for_issue", return_value=[fake_dec]):
+            recs_hd_only = fc._active_decision_records(self.fdir, "issue-001")
+        self.assertIn("stub-issue-dec", [r["id"] for r in recs_hd_only])
+
+        # 2. Corrupt JSON under decisions/ must fail closed both normally and when human_decision import fails.
+        corrupt = self.fdir / "decisions" / "corrupt.json"
+        corrupt.write_text("{broken json", encoding="utf-8")
+        try:
+            with self.assertRaises(fc.InputError):
+                fc._active_decision_records(self.fdir)
+            real_import = fc.importlib.import_module
+            def no_hd(name, *args, **kwargs):
+                if name == "human_decision":
+                    raise ImportError("simulated missing human_decision")
+                return real_import(name, *args, **kwargs)
+            with mock.patch.object(fc.importlib, "import_module", side_effect=no_hd):
+                with self.assertRaisesRegex(fc.InputError, "损坏|fail closed"):
+                    fc._active_decision_records(self.fdir)
+        finally:
+            corrupt.unlink()
+        hd.close(self.root, "issue-only-dec", outcome="applied", note="resolved", feature="mod/demo")
+
+        # 3. freeze() exempts the main-workspace dev symlink, but rejects a dev symlink to elsewhere.
+        dev_link = self.wt / "dev"
+        dev_link.symlink_to(self.root / "dev")
+        try:
+            res_ok = self.freeze()
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        finally:
+            dev_link.unlink()
+        other_dir = self.root.parent / "unrelated-dev"
+        other_dir.mkdir(exist_ok=True)
+        dev_link.symlink_to(other_dir)
+        try:
+            res_bad = self.freeze()
+            self.assertEqual(res_bad.returncode, 1, res_bad.stdout + res_bad.stderr)
+            self.assertIn("未提交或未跟踪", res_bad.stdout)
+        finally:
+            dev_link.unlink()
+
+        # 4. Concurrent record_phase calls serialize cleanly without ts collision on event_id.
+        self.assertEqual(self.freeze().returncode, 0)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(fc.record_phase, self.fdir, self.wt, "review", "start") for _ in range(6)]
+            events = [f.result() for f in futs]
+        first = events[0]
+        for ev in events[1:]:
+            self.assertEqual(ev, first)
+        recorded = [e for e in fc.load_progress_events(self.fdir)
+                    if e.get("kind") == fc.PHASE_TIMING_KIND and e.get("phase") == "review"]
+        self.assertEqual(len(recorded), 1)
+
+    def test_refreeze_record_event_id_descendant_main_and_frontmatter_only_finalize(self):
+        # 1. check --record stays idempotent on same freeze and does not collide after re-freeze with new frozen_at.
+        self.ready_local("merged")
+        res1 = self.check("verify", "--record")
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+        res2 = self.check("verify", "--record", generate_report=False)
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        verified_before = [e for e in fc.load_progress_events(self.fdir) if e.get("event") == "feature-verified"]
+        self.assertEqual(len(verified_before), 1)
+
+        # Simulate re-freezing the same candidate commit with a newer frozen_at.
+        cand_path = self.fdir / "integration" / "candidate.json"
+        cand = json.loads(cand_path.read_text(encoding="utf-8"))
+        cand["frozen_at"] = "2099-01-01T00:00:00+00:00"
+        cand_path.write_text(json.dumps(cand, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.assertEqual(self.report().returncode, 0)
+        res3 = self.check("verify", "--record", generate_report=False)
+        self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
+        verified_after = [e for e in fc.load_progress_events(self.fdir) if e.get("event") == "feature-verified"]
+        self.assertEqual(len(verified_after), 2)
+
+        # 2. record_merge and finalize_tickets recover cleanly when main HEAD is a descendant of merge_commit.
+        self.confirm()
+        captured = {}
+        real_record = fc.record_merge
+        def crash_record(auth, merge_res):
+            captured["auth"] = auth
+            captured["merge_res"] = dict(merge_res)
+            raise delivery.DeliveryError("simulated crash after merge before record")
+        with mock.patch.object(fc, "record_merge", side_effect=crash_record):
+            with self.assertRaisesRegex(delivery.DeliveryError, "simulated crash"):
+                self.promote()
+        merge_commit = captured["merge_res"]["commit"]
+        # Advance main past merge_commit so HEAD != merge_commit (merge_commit is strict ancestor).
+        (self.root / "later_on_main.txt").write_text("subsequent commit\n", encoding="utf-8")
+        sh(self.root, "add", "later_on_main.txt")
+        sh(self.root, "commit", "-qm", "later commit on main")
+        descendant_head = sh(self.root, "rev-parse", "HEAD")
+        self.assertNotEqual(descendant_head, merge_commit)
+
+        # record_merge accepts descendant main HEAD and rejects non-ancestor commit.
+        rep_rec = real_record(captured["auth"], captured["merge_res"])
+        self.assertFalse(rep_rec.failed, rep_rec.items)
+
+        # 3. finalize_tickets mutates ONLY YAML frontmatter status: (never body code blocks) and works on descendant main.
+        issue_path = next((self.fdir / "issues").glob("issue-001*.md"))
+        orig_text = issue_path.read_text(encoding="utf-8")
+        issue_path.write_text(
+            orig_text + "\n```yaml\nstatus: open\n```\n",
+            encoding="utf-8",
+        )
+        rep_fin = fc.finalize_tickets(self.fdir, self.root, cleanup=False)
+        self.assertFalse(rep_fin.failed, rep_fin.items)
+        final_text = issue_path.read_text(encoding="utf-8")
+        self.assertEqual(fc.read_frontmatter(issue_path).get("status"), "done")
+        self.assertIn("```yaml\nstatus: open\n```", final_text)
+
+        # Single discover_resources snapshot is shared across all ticket cleanup checks.
+        import progress_cleanup as pc
+        import shutil
+        if (self.fdir / "impl").exists():
+            shutil.rmtree(self.fdir / "impl")
+        with mock.patch.object(pc, "discover_resources", wraps=pc.discover_resources) as spy_disc, \
+             mock.patch.object(fc, "_cleanup_feature"):
+            rep_clean = fc.finalize_tickets(self.fdir, self.root, cleanup=True)
+        self.assertFalse(rep_clean.failed, rep_clean.items)
+        self.assertEqual(spy_disc.call_count, 1)
+
+        # Fail-closed frontmatter helpers reject missing frontmatter / missing status field.
+        with self.assertRaises(fc.InputError):
+            fc._replace_frontmatter_status("no frontmatter\nstatus: merged\n", "done")
+        with self.assertRaises(fc.InputError):
+            fc._replace_frontmatter_status("---\ntitle: x\n---\nstatus: merged\n", "done")
+
+        # finalize_tickets still rejects when main is reset to a commit that is not a descendant of merged_commit.
+        sh(self.root, "reset", "--hard", self.candidate["main_head"])
+        rep_bad = fc.finalize_tickets(self.fdir, self.root, cleanup=False)
+        self.assertTrue(rep_bad.failed, rep_bad.items)
+
+    def test_gate_cache_hits_and_invalidates_and_merge_check_single_pass_results(self):
+        from types import SimpleNamespace
+        import arch_check
+        import test_hygiene
+
+        self._write_arch_rules(self._base_arch_rules())
+        self.merged_commit = sh(self.wt, "rev-parse", "HEAD")
+        self.write_merged(self.merged_commit)
+        res_freeze = self.freeze()
+        self.assertEqual(res_freeze.returncode, 0, res_freeze.stdout + res_freeze.stderr)
+        integ = self.fdir / "integration"
+        cache_path = integ / fc.GATE_CACHE
+        self.assertTrue(cache_path.is_file())
+
+        self.write_evidence([self.auto_result(), self.human_result(True)])
+        self.assertEqual(self.report().returncode, 0)
+        self.confirm()
+
+        # Both verify and merge hit gate-cache without re-running arch_check.check_repo or test_hygiene.check_candidate_hygiene,
+        # and _check_results runs exactly once per check() call even in phase=merge.
+        with mock.patch.object(arch_check, "check_repo", side_effect=AssertionError("arch gate cache miss")), \
+             mock.patch.object(test_hygiene, "check_candidate_hygiene", side_effect=AssertionError("hygiene gate cache miss")), \
+             mock.patch.object(fc, "_check_results", wraps=fc._check_results) as spy_results:
+            args_verify = SimpleNamespace(
+                feature_dir=str(self.fdir), repo=str(self.wt), phase="verify",
+                round=None, main_repo=None, record=False,
+            )
+            rep_v = fc.check(args_verify)
+            self.assertFalse(rep_v.failed, rep_v.items)
+
+            args_merge = SimpleNamespace(
+                feature_dir=str(self.fdir), repo=str(self.wt), phase="merge",
+                round=None, main_repo=str(self.root), record=False,
+            )
+            rep_m = fc.check(args_merge)
+            self.assertFalse(rep_m.failed, rep_m.items)
+            self.assertEqual(spy_results.call_count, 2)
+
+        # In phase=merge with pending human item, single-pass verify_rep keeps report matching (fails only on human, not report).
+        self.write_evidence([self.auto_result(), self.human_result(False)])
+        self.assertEqual(self.report().returncode, 0)
+        with mock.patch.object(arch_check, "check_repo", side_effect=AssertionError("arch gate cache miss")), \
+             mock.patch.object(test_hygiene, "check_candidate_hygiene", side_effect=AssertionError("hygiene gate cache miss")):
+            rep_pending = fc.check(args_merge)
+        self.assertTrue(rep_pending.failed)
+        fail_checks = {item["check"] for item in rep_pending.items if item["level"] == "FAIL"}
+        self.assertIn("human", fail_checks)
+        self.assertNotIn("report", fail_checks)
+
+        # Cache invalidation: stale date forces test_hygiene re-run.
+        cache_obj = json.loads(cache_path.read_text(encoding="utf-8"))
+        cache_obj["test_hygiene"]["key"]["today"] = "2020-01-01"
+        cache_path.write_text(json.dumps(cache_obj), encoding="utf-8")
+        with mock.patch.object(test_hygiene, "check_candidate_hygiene", wraps=test_hygiene.check_candidate_hygiene) as spy_th:
+            fc.check(args_verify)
+            self.assertEqual(spy_th.call_count, 1)
+
+        # Cache invalidation: changing verify-policy in agents-config.md forces test_hygiene re-run.
+        cfg_path = self.root / "dev" / "agents-config.md"
+        cfg_path.write_text(cfg_path.read_text(encoding="utf-8").replace("ticket-max-loc: 400", "ticket-max-loc: 450"), encoding="utf-8")
+        with mock.patch.object(test_hygiene, "check_candidate_hygiene", wraps=test_hygiene.check_candidate_hygiene) as spy_th:
+            fc.check(args_verify)
+            self.assertEqual(spy_th.call_count, 1)
+
+        # Corrupt gate-cache.json falls back cleanly to live execution, and _emit writes valid JSON atomically.
+        cache_path.write_text("{corrupt", encoding="utf-8")
+        with mock.patch.object(arch_check, "check_repo", wraps=arch_check.check_repo) as spy_arch, \
+             mock.patch.object(test_hygiene, "check_candidate_hygiene", wraps=test_hygiene.check_candidate_hygiene) as spy_th:
+            rep_fallback = fc.check(args_verify)
+            self.assertEqual(spy_arch.call_count, 1)
+            self.assertEqual(spy_th.call_count, 1)
+        out_json = integ / "emit-check.json"
+        rc = fc._emit(rep_fallback, "check", str(out_json))
+        self.assertEqual(rc, 0)
+        emitted = json.loads(out_json.read_text(encoding="utf-8"))
+        self.assertEqual(emitted["verdict"], "PASS")
 
 
 if __name__ == "__main__":

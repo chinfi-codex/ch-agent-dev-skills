@@ -369,6 +369,39 @@ class ArtifactGCTest(unittest.TestCase):
             value = json.loads((SCRIPT_DIR.parent / "references" / name).read_text())
             self.assertEqual(value["type"], "object")
 
+    def test_discover_skips_heavy_dirs_streaming_budget_and_tombstone_mode_0644(self):
+        # 1) discover_generations skips node_modules and .worktrees
+        for skipped in ("node_modules/pkg", ".worktrees/wt1"):
+            d = self.root / skipped
+            d.mkdir(parents=True)
+            (d / gc.MANIFEST_NAME).write_text("{corrupt-json-must-not-be-read", encoding="utf-8")
+        self.manifest("g1", "superseded")
+        self.manifest("g2", "superseded", "g1")
+        self.manifest("g3", "current", "g2")
+        records = gc.discover_generations(self.root)
+        self.assertEqual({r["manifest"]["generation"] for r in records}, {"g1", "g2", "g3"})
+
+        # 2) measure_budget streams line counts (binary-safe) and caches across multiple *-lines limits
+        bdir = self.root / "budget_dir"
+        bdir.mkdir()
+        (bdir / "text.txt").write_bytes(b"line1\nline2\nline3")  # 3 lines (no trailing LF)
+        (bdir / "bin.dat").write_bytes(b"\x89PNG\r\n\xff\xfe\n")  # 2 lines
+        with mock.patch.object(gc, "_count_lines_stream", wraps=gc._count_lines_stream) as spy_lines:
+            res = gc.measure_budget([bdir], {"soft-lines": 4, "hard-lines": 5})
+        self.assertEqual(spy_lines.call_count, 2)  # 2 files counted ONCE across 2 limits
+        self.assertTrue(res["over_budget"]["soft-lines"])
+        self.assertFalse(res["over_budget"]["hard-lines"])
+
+        # 3) apply_gc preserves 0o644 on tombstone manifest and avoids redundant 3rd hash pass
+        plan = gc.authorize_gc(gc.preview(self.root))
+        tombstone_path = Path(plan["candidates"][0]["manifest_path"])
+        with mock.patch.object(gc, "_sha256", wraps=gc._sha256) as spy_sha:
+            applied = gc.apply_gc(plan)
+        self.assertTrue(applied["ok"], applied)
+        # 4 candidate files hashed ONCE (during _current_gc_plan under lock), reused during unlink
+        self.assertEqual(spy_sha.call_count, len(plan["candidates"]))
+        self.assertEqual(tombstone_path.stat().st_mode & 0o777, 0o644)
+
 
 if __name__ == "__main__":
     unittest.main()

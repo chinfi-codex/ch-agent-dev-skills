@@ -89,7 +89,7 @@ allowed-tools:
 
 1. 读 `../shared/templates/dev-review-report.md`，写入报告：首轮写 `integration/[round/]feature-review.md`，**复审轮（`round > 1`）写 `integration/[round/]feature-review-r<N>.md`**（保留上轮报告原文件以供增量覆盖链哈希校验），包含 `total/reviewed/skipped`（增量含 `carried-over`）统计、findings 原样映射、`## 需求覆盖核对` 表与 BLOCKER 清单。
 2. 结论判定：无 BLOCKER（含上轮遗留 BLOCKER 全部 `closed`）且需求覆盖全部 `已实现` → `pass`（仅 Medium/Low → `pass-with-notes`）；任一 critical/high 未闭合或覆盖缺失/偏差 → `blocked`。
-3. 返回结构化 receipt 输入 JSON（增量轮注明 `review_scope: "incremental"` 与 `incremental_base`），由调用方执行 `review_receipt.py create-feature`（**本 skill 不直接写 receipt**）：
+3. 返回结构化 receipt 输入 JSON（`--input` 须携带 `candidate_path` 指向当前 `integration/[round/]candidate.json` 或直接嵌入 `candidate` 对象，并包含 `reviewer`、`findings`、`verdict` 等评审元数据；增量轮另注明 `review_scope: "incremental"` 与 `incremental_base`），由调用方执行 `review_receipt.py create-feature`（**本 skill 不直接写 receipt**）：
    ```bash
    python3 ../shared/scripts/review_receipt.py create-feature \
      --feature-dir <主工作区 feature 目录> --repo <集成 worktree> \

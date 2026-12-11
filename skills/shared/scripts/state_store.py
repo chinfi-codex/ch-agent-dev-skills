@@ -33,6 +33,7 @@ implicit worktree state are used.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import tempfile
@@ -203,6 +204,35 @@ def _event_id(event: Dict[str, Any], explicit: Any) -> str:
     return values.pop()
 
 
+# Bounded per-process verified-prefix index for append_event_once:
+# resolved_path -> (verified_len, sha256_digest, {event_id: canonical_bytes}).
+_EVENT_LOG_CACHE: Dict[str, Tuple[int, bytes, Dict[str, bytes]]] = {}
+_EVENT_LOG_CACHE_MAX = 64
+
+
+def _parse_event_segment(path: Path, raw_segment: bytes, start_line: int,
+                         id_map: Dict[str, bytes]) -> int:
+    """Validate and index JSONL lines in a single pass; return next line number."""
+    line_no = start_line
+    for raw_line in raw_segment.splitlines():
+        if not raw_line.strip():
+            raise StateError("%s:%d: blank event lines are corrupt" % (path, line_no))
+        try:
+            text_line = raw_line.decode("utf-8")
+            event = json.loads(text_line, object_pairs_hook=_unique_object,
+                               parse_constant=_reject_constant)
+        except (UnicodeError, ValueError, StateError) as exc:
+            raise StateError("%s:%d: corrupt JSON event: %s" % (path, line_no, exc))
+        if not isinstance(event, dict):
+            raise StateError("%s:%d: event must be an object" % (path, line_no))
+        current_id = _event_id(event, None)
+        canonical = _event_line(event)
+        if current_id not in id_map:
+            id_map[current_id] = canonical
+        line_no += 1
+    return line_no
+
+
 def _load_json_lines(path: Path) -> List[Dict[str, Any]]:
     try:
         text = path.read_text(encoding="utf-8")
@@ -228,6 +258,12 @@ def _load_json_lines(path: Path) -> List[Dict[str, Any]]:
     return events
 
 
+def _cache_event_index(key: str, verified_len: int, digest: bytes, id_map: Dict[str, bytes]) -> None:
+    if len(_EVENT_LOG_CACHE) >= _EVENT_LOG_CACHE_MAX and key not in _EVENT_LOG_CACHE:
+        _EVENT_LOG_CACHE.clear()
+    _EVENT_LOG_CACHE[key] = (verified_len, digest, id_map)
+
+
 def append_event_once(path: Any, event: Any, event_id: Any = None,
                       lock_path: Any = None) -> bool:
     """Atomically append an event once; return False for an identical replay."""
@@ -242,18 +278,41 @@ def append_event_once(path: Any, event: Any, event_id: Any = None,
             raise StateError("event_id has surrounding whitespace")
     else:
         candidate["event_id"] = identifier
+    payload = _event_line(candidate)
     target = Path(path)
+    cache_key = str(target.resolve())
     lock = FileLock(lock_path or str(target) + ".lock")
     with lock:
-        existing = _load_json_lines(target)
-        for current in existing:
-            current_id = _event_id(current, None)
-            if current_id == identifier:
-                if _same(current, candidate):
-                    return False
-                raise StateError("event ID %s was reused with different data" % identifier)
+        try:
+            raw = target.read_bytes()
+        except FileNotFoundError:
+            raw = b""
+        except OSError as exc:
+            raise StateError("cannot read event log %s: %s" % (target, exc))
+        if raw and not raw.endswith(b"\n"):
+            raise StateError("%s: unterminated final event; refusing to append after a partial write" % target)
+        cached = _EVENT_LOG_CACHE.get(cache_key)
+        if cached is not None and len(raw) >= cached[0] and hashlib.sha256(raw[:cached[0]]).digest() == cached[1]:
+            verified_len, _, id_map = cached
+            if len(raw) > verified_len:
+                start_line = raw[:verified_len].count(b"\n") + 1
+                tail_map: Dict[str, bytes] = {}
+                _parse_event_segment(target, raw[verified_len:], start_line, tail_map)
+                raw_digest = hashlib.sha256(raw).digest()
+                for key_id, canonical in tail_map.items():
+                    id_map.setdefault(key_id, canonical)
+                _cache_event_index(cache_key, len(raw), raw_digest, id_map)
+        else:
+            id_map = {}
+            if raw:
+                _parse_event_segment(target, raw, 1, id_map)
+            _cache_event_index(cache_key, len(raw), hashlib.sha256(raw).digest(), id_map)
+        existing_payload = id_map.get(identifier)
+        if existing_payload is not None:
+            if existing_payload == payload:
+                return False
+            raise StateError("event ID %s was reused with different data" % identifier)
         target.parent.mkdir(parents=True, exist_ok=True)
-        payload = _event_line(candidate)
         try:
             with target.open("ab") as stream:
                 stream.write(payload)
@@ -262,6 +321,11 @@ def append_event_once(path: Any, event: Any, event_id: Any = None,
             _fsync_directory(target.parent)
         except OSError as exc:
             raise StateError("cannot append event log %s: %s" % (target, exc))
+        hasher = hashlib.sha256(raw)
+        hasher.update(payload)
+        new_digest = hasher.digest()
+        id_map[identifier] = payload
+        _cache_event_index(cache_key, len(raw) + len(payload), new_digest, id_map)
         return True
 
 
@@ -369,6 +433,8 @@ def _validate_journal(data: Dict[str, Any]) -> None:
     elif data["state"] == "running":
         if "error" in data:
             raise StateError("running journal cannot contain an error")
+        if any(step["status"] == "failed" for step in steps):
+            raise StateError("running journal cannot contain a failed step")
         expected_current = None if all_done else steps[first_open]["id"]
         if current != expected_current:
             raise StateError("running journal current_step is inconsistent")
@@ -475,42 +541,42 @@ class OperationJournal:
     def advance(self, step_id: str, expected: Any = _UNSET,
                 observed: Any = _UNSET) -> bool:
         """Record step intent, or its observed result, exactly once and in order."""
-        if self.state != "running":
-            raise StateError("only a running journal can advance")
-        data = self.data
-        index = next((i for i, step in enumerate(data["steps"]) if step["id"] == step_id), None)
-        if index is None:
-            raise StateError("unknown journal step: %s" % step_id)
-        step = data["steps"][index]
-        if step["status"] == "done":
-            if expected is not _UNSET and not _same(step["expected"], expected):
-                raise StateError("completed step expected value conflicts with replay")
-            if observed is not _UNSET and not _same(step["observed"], observed):
-                raise StateError("completed step observed value conflicts with replay")
-            return False
-        first_open = next(i for i, item in enumerate(data["steps"]) if item["status"] != "done")
-        if index != first_open or data["current_step"] != step_id:
-            raise StateError("journal steps must advance in declared order")
-        if expected is not _UNSET:
-            if "expected" in step and not _same(step["expected"], expected):
-                raise StateError("step expected value cannot change during retry")
-            step["expected"] = copy.deepcopy(expected)
-        if "expected" not in step:
-            raise StateError("advance requires an expected value")
-        changed = step["status"] != "running"
-        step["status"] = "running"
-        if observed is not _UNSET:
-            step["observed"] = copy.deepcopy(observed)
-            step["status"] = "done"
-            next_step = data["steps"][index + 1]["id"] if index + 1 < len(data["steps"]) else None
-            data["current_step"] = next_step
-            changed = True
-        if not changed:
-            return False
         with FileLock(self.lock_path):
             self._reload_for_write()
+            if self.state != "running":
+                raise StateError("only a running journal can advance")
+            data = self.data
+            index = next((i for i, step in enumerate(data["steps"]) if step["id"] == step_id), None)
+            if index is None:
+                raise StateError("unknown journal step: %s" % step_id)
+            step = data["steps"][index]
+            if step["status"] == "done":
+                if expected is not _UNSET and not _same(step["expected"], expected):
+                    raise StateError("completed step expected value conflicts with replay")
+                if observed is not _UNSET and not _same(step["observed"], observed):
+                    raise StateError("completed step observed value conflicts with replay")
+                return False
+            first_open = next(i for i, item in enumerate(data["steps"]) if item["status"] != "done")
+            if index != first_open or data["current_step"] != step_id:
+                raise StateError("journal steps must advance in declared order")
+            if expected is not _UNSET:
+                if "expected" in step and not _same(step["expected"], expected):
+                    raise StateError("step expected value cannot change during retry")
+                step["expected"] = copy.deepcopy(expected)
+            if "expected" not in step:
+                raise StateError("advance requires an expected value")
+            changed = step["status"] != "running"
+            step["status"] = "running"
+            if observed is not _UNSET:
+                step["observed"] = copy.deepcopy(observed)
+                step["status"] = "done"
+                next_step = data["steps"][index + 1]["id"] if index + 1 < len(data["steps"]) else None
+                data["current_step"] = next_step
+                changed = True
+            if not changed:
+                return False
             self._save(data)
-        return True
+            return True
 
     def complete(self) -> bool:
         """Mark a fully observed operation complete; replay is a no-op."""
@@ -535,7 +601,17 @@ class OperationJournal:
         if self.state == "completed":
             raise StateError("completed journal cannot fail")
         if self.state == "failed":
-            if self._data.get("error") == error and observed is _UNSET:
+            if self._data.get("error") != error:
+                raise StateError("failed journal cannot be overwritten with another failure")
+            if step is not None and step != self._data.get("current_step"):
+                raise StateError("failed journal cannot be overwritten with another failure")
+            if observed is _UNSET:
+                return False
+            step_id = step if step is not None else self._data.get("current_step")
+            if step_id is None:
+                raise StateError("failed journal cannot be overwritten with another failure")
+            current = next((item for item in self._data["steps"] if item["id"] == step_id), None)
+            if current is not None and "observed" in current and _same(current["observed"], observed):
                 return False
             raise StateError("failed journal cannot be overwritten with another failure")
         data = self.data

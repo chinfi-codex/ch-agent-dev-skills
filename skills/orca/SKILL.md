@@ -59,7 +59,7 @@ disable-model-invocation: true
 3. 派发：依赖 merged/done 才解锁；scope 不相交且预算允许才并行。按项目 parallel-max、host-budget 和用户授权取严格限制。每票由独立 worker 执行 /implement；使用 references/worker-brief.md。
 4. 监督：按当前 Orca guide 的消息/唤醒机制处理整个 Delivery，再 ack。关联 taskId 与当前 dispatchId；重复消息不重复推进，旧尝试消息不推进新尝试。不要额外建立轮询服务或定时自动化。
 5. 票级收口：worker_done 仅代表执行结束。核对 ticket-context、verification、process-check-ticket、impl-log、提交与活动决策；通过后先释放该票已结束的实现 worker（确保工作区不再被占用或写入），再执行 `delivery.py merge`，并核对返回 `release.status == "released"`（若未释放按提示排障/reconcile）。票级不新增独立评审或候选复跑。
-6. 需求收口：全部票满足条件后，严格执行 ../shared/fragments/supervision-loop.md 中当前 closeout 模式的流程：freeze，同一候选上的独立 /ai-review 与候选复跑，conformance、scoped/AC、报告、所需人工验收及确认，promote、finalize。full 只走项目允许的 CI。修复通过正式修复票，重新冻结后按 `review-handoff.json` 推荐走增量复审（`review_scope_recommendation.mode == "incremental"`）并重验。
+6. 需求收口：全部票满足条件后，严格执行 ../shared/fragments/supervision-loop.md 中当前 closeout 模式的流程：freeze，先执行 `verify_issue.py run-candidate`（全通过），再在同候选执行独立 `/ai-review`（含反向需求覆盖核对，不再另建 `conformance-feature.md`），随后完成 scoped/AC、报告、所需人工验收及确认，promote、finalize。full 只走项目允许的 CI。修复通过正式修复票，重新冻结后先重跑 `run-candidate` 通过，再按 `review-handoff.json` 推荐走增量复审（`review_scope_recommendation.mode == "incremental"`）并重验。
 7. 完结：按当前 guide 释放已结束的自有 worker；工作区清理由项目工具负责。核验最终状态与清理结果，报告提交/候选、验证证据及残留。不能停在“已派发”或“worker 完成”。
 
 ## 决策、故障与恢复

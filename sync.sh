@@ -21,14 +21,15 @@ if find "$PACK" \( -type d -name __pycache__ -o -type f -name '*.py[cod]' \) -pr
 fi
 
 FLAT_ITEMS=(ceo-office pd-plan issue prd pd-review review how why recall orca tech-spec issue-split implement ai-review setup-dev prototype handoff shared)
+SRC_ITEMS=()
+for item in "${FLAT_ITEMS[@]}"; do
+  SRC_ITEMS+=("$PACK/$item")
+done
 
 sync_flat() {
   local target_root="$1"
   mkdir -p "$target_root"
-  local item
-  for item in "${FLAT_ITEMS[@]}"; do
-    rsync -a --delete "$PACK/$item" "$target_root/"
-  done
+  rsync -a --delete "${SRC_ITEMS[@]}" "$target_root/"
   echo "synced (flat)   -> $target_root"
 }
 

@@ -258,23 +258,61 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _read_bytes_and_sha(path: Path):
+    data = path.read_bytes()
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def _cached_sha(path: Path, sha_cache=None, stat_res=None):
+    st = stat_res if stat_res is not None else path.stat()
+    if sha_cache is not None:
+        key = (str(path), st.st_mtime_ns, st.st_size)
+        cached = sha_cache.get(key)
+        if cached is not None:
+            return cached, st.st_size
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        sha_cache[key] = digest
+        return digest, st.st_size
+    return hashlib.sha256(path.read_bytes()).hexdigest(), st.st_size
+
+
 def _canonical_hash(value) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
                                      separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
 
 
-def _load_json(path: Path):
+def _parse_json_bytes(raw: bytes, source):
     def no_duplicates(pairs):
         value = {}
         for key, item in pairs:
             if key in value:
-                raise InputError("duplicate JSON key %s in %s" % (key, path))
+                raise InputError("duplicate JSON key %s in %s" % (key, source))
             value[key] = item
         return value
     try:
-        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=no_duplicates)
-    except (OSError, UnicodeError, ValueError) as exc:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicates)
+    except (UnicodeError, ValueError) as exc:
+        raise InputError("cannot read JSON %s: %s" % (source, exc))
+
+
+def _load_json(path: Path):
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
         raise InputError("cannot read JSON %s: %s" % (path, exc))
+    return _parse_json_bytes(raw, path)
+
+
+def _load_json_and_sha(path: Path, sha_cache=None):
+    try:
+        st = path.stat()
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise InputError("cannot read JSON %s: %s" % (path, exc))
+    digest = hashlib.sha256(raw).hexdigest()
+    if sha_cache is not None:
+        sha_cache[(str(path.resolve()), st.st_mtime_ns, st.st_size)] = digest
+    return _parse_json_bytes(raw, path), digest
 
 
 def _check_context_freshness(rep, issue, root, context):
@@ -298,7 +336,13 @@ def _all_paths(file):
 
 
 def _production_files(files, policy):
-    excluded = policy.get("production-exclude") or DEFAULT_NON_PRODUCTION
+    scope = policy.get("scope")
+    if isinstance(scope, dict) and "production-exclude" in scope:
+        excluded = scope["production-exclude"]
+    elif "production-exclude" in policy:
+        excluded = policy["production-exclude"]
+    else:
+        excluded = DEFAULT_NON_PRODUCTION
     result = []
     for file in files:
         path = file["old_path"] if file["status"] == "D" and file.get("old_path") else file["path"]
@@ -333,9 +377,16 @@ def _check_scope_redlines(rep, files, context, policy, repo_level="B"):
 
 def _safe_artifact(root: Path, relative: str):
     path = Path(relative)
-    if path.is_absolute() or ".." in path.parts:
+    if not relative or path.is_absolute() or ".." in path.parts:
         raise InputError("artifact path must remain relative to impl dir: %s" % relative)
-    resolved = (root / path).resolve()
+    cur = root
+    for part in path.parts:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            raise InputError("artifact path must not traverse or point to symlink: %s" % relative)
+    resolved = cur.resolve()
     try:
         resolved.relative_to(root.resolve())
     except ValueError:
@@ -343,20 +394,27 @@ def _safe_artifact(root: Path, relative: str):
     return resolved
 
 
-def _check_aux_raw(rep, document, path, label):
+def _check_aux_raw(rep, document, path, label, sha_cache=None):
     records = list(document.get("red_records", []))
     bug = document.get("bug_regression") or {}
     records += list(bug.get("revert", [])) + list(bug.get("restore", []))
     records += [bug[key] for key in ("red", "green") if bug.get(key)]
+    verifier = _sibling("verify_issue") if records else None
     for record in records:
         raw = record.get("raw_log") or {}
         try:
             raw_path = _safe_artifact(path.parent, raw.get("path", ""))
-            if raw_path.is_symlink() or not raw_path.is_file() or _sha(raw_path) != raw.get("sha256"):
+            if not raw_path.is_file():
+                rep.add("evidence-raw", "FAIL", "%s %s raw log missing/symlink/hash mismatch" % (label, record.get("id")))
+                continue
+            st = raw_path.stat()
+            raw_bytes, digest = _read_bytes_and_sha(raw_path)
+            if sha_cache is not None:
+                sha_cache[(str(raw_path), st.st_mtime_ns, st.st_size)] = digest
+            if digest != raw.get("sha256"):
                 rep.add("evidence-raw", "FAIL", "%s %s raw log missing/symlink/hash mismatch" % (label, record.get("id")))
             else:
-                verifier = _sibling("verify_issue")
-                rep.extend("evidence-raw", verifier.record_semantic_errors(record, raw_path.read_bytes()))
+                rep.extend("evidence-raw", verifier.record_semantic_errors(record, raw_bytes))
         except (InputError, OSError) as exc:
             rep.add("evidence-raw", "FAIL", "%s %s raw log invalid: %s" % (label, record.get("id"), exc))
 
@@ -385,8 +443,17 @@ def _verification_generation(document):
     return parts[1] if len(parts) == 3 and parts[0] == "raw" and parts[2] == MANIFEST_NAME else None
 
 
-def _validate_manifest(rep, impl_dir: Path, issue_id: str, budget, tree, primary=None):
-    paths = sorted((impl_dir / "raw").glob("*/" + MANIFEST_NAME)) if (impl_dir / "raw").is_dir() else []
+def _validate_manifest(rep, impl_dir: Path, issue_id: str, budget, tree, primary=None,
+                       *, sha_cache=None, walk_info=None, root_docs=None, evidence_bytes=None):
+    raw_root = impl_dir / "raw"
+    if walk_info is not None:
+        if walk_info["raw_root_symlink"]:
+            rep.add("artifact-raw", "FAIL", "raw root must not be a symlink")
+        paths = walk_info["manifest_paths"]
+    else:
+        if raw_root.is_symlink():
+            rep.add("artifact-raw", "FAIL", "raw root must not be a symlink")
+        paths = sorted(raw_root.glob("*/" + MANIFEST_NAME)) if (raw_root.is_dir() and not raw_root.is_symlink()) else []
     if not paths:
         rep.add("artifact-manifest", "FAIL", "no generation artifact-generation-manifest.json found")
         return
@@ -402,7 +469,10 @@ def _validate_manifest(rep, impl_dir: Path, issue_id: str, budget, tree, primary
             continue
         try:
             manifest = _load_json(path)
-            rep.extend("artifact-manifest", schema.load_validate(schema_path, manifest))
+            schema_errors = schema.load_validate(schema_path, manifest)
+            if schema_errors:
+                rep.extend("artifact-manifest", schema_errors)
+                continue
         except (InputError, ValueError, OSError) as exc:
             rep.add("artifact-manifest", "FAIL", "manifest invalid: %s" % exc)
             continue
@@ -427,10 +497,11 @@ def _validate_manifest(rep, impl_dir: Path, issue_id: str, budget, tree, primary
             seen.add(relative)
             try:
                 artifact = _safe_artifact(path.parent, relative)
-                if artifact.is_symlink() or not artifact.is_file():
+                if not artifact.is_file():
                     rep.add("artifact-manifest", "FAIL", "manifest artifact missing/symlink: %s" % relative)
                     continue
-                if _sha(artifact) != entry.get("sha256") or artifact.stat().st_size != entry.get("size"):
+                digest, size = _cached_sha(artifact, sha_cache=sha_cache)
+                if digest != entry.get("sha256") or size != entry.get("size"):
                     rep.add("artifact-manifest", "FAIL", "manifest artifact hash/size mismatch: %s" % relative)
                 absolute = artifact.resolve()
                 if absolute in indexed and indexed[absolute] != entry:
@@ -447,7 +518,9 @@ def _validate_manifest(rep, impl_dir: Path, issue_id: str, budget, tree, primary
                 candidate_path = impl_dir / ("verification-%s.json" % runner)
                 if candidate_path.is_file():
                     candidate = _load_json(candidate_path)
-                    if _verification_generation(candidate) == current.get("generation") and candidate.get("tree") == tree:
+                    if (isinstance(candidate, dict)
+                            and _verification_generation(candidate) == current.get("generation")
+                            and candidate.get("tree") == tree):
                         primary = candidate
                         break
         expected_relative = "raw/%s/%s" % (_verification_generation(primary), MANIFEST_NAME)
@@ -464,12 +537,17 @@ def _validate_manifest(rep, impl_dir: Path, issue_id: str, budget, tree, primary
             rep.add("artifact-manifest", "FAIL", "archived primary verification missing: %s" % exc)
         evidence_name = "evidence-%s.md" % issue_id
         try:
-            if (path.parent / evidence_name).read_bytes() != (impl_dir / evidence_name).read_bytes():
+            root_ev_bytes = evidence_bytes if evidence_bytes is not None else (impl_dir / evidence_name).read_bytes()
+            if (path.parent / evidence_name).read_bytes() != root_ev_bytes:
                 rep.add("artifact-manifest", "FAIL", "archived evidence rendering differs from current root copy")
             for name in ("verification-red.json", "bug-regression.json"):
                 root_copy = impl_dir / name
-                if root_copy.is_file() and _load_json(path.parent / name) != _load_json(root_copy):
-                    rep.add("artifact-manifest", "FAIL", "archived auxiliary evidence differs: %s" % name)
+                if root_copy.is_file():
+                    root_val = (root_docs or {}).get(name)
+                    if root_val is None:
+                        root_val = _load_json(root_copy)
+                    if _load_json(path.parent / name) != root_val:
+                        rep.add("artifact-manifest", "FAIL", "archived auxiliary evidence differs: %s" % name)
         except (InputError, OSError) as exc:
             rep.add("artifact-manifest", "FAIL", "archived evidence missing/unreadable: %s" % exc)
         supersedes = current.get("supersedes")
@@ -477,59 +555,88 @@ def _validate_manifest(rep, impl_dir: Path, issue_id: str, budget, tree, primary
             previous = manifests.get(supersedes)
             if previous is None or previous[1].get("status") != "superseded":
                 rep.add("artifact-manifest", "FAIL", "current supersedes chain is broken")
-    raw_root = impl_dir / "raw"
-    if raw_root.is_symlink():
-        rep.add("artifact-raw", "FAIL", "raw root must not be a symlink")
-    elif raw_root.is_dir():
-        for directory, dirs, names in os.walk(str(raw_root), followlinks=False):
-            linked = [name for name in dirs if (Path(directory) / name).is_symlink()]
-            dirs[:] = [name for name in dirs if name not in linked]
-            for name in linked:
-                rep.add("artifact-raw", "FAIL", "raw directory symlink is forbidden: %s" % (Path(directory) / name))
-            for name in names:
-                artifact = Path(directory) / name
-                if name == MANIFEST_NAME:
-                    continue
-                if artifact.is_symlink():
-                    rep.add("artifact-raw", "FAIL", "raw file symlink is forbidden: %s" % artifact)
-                elif artifact.resolve() not in indexed:
-                    rep.add("artifact-raw", "FAIL", "raw file is not manifest-indexed by any generation: %s" % artifact)
+    if walk_info is not None:
+        for linked_dir in walk_info["raw_dir_symlinks"]:
+            rep.add("artifact-raw", "FAIL", "raw directory symlink is forbidden: %s" % linked_dir)
+        for linked_file in walk_info["raw_file_symlinks"]:
+            rep.add("artifact-raw", "FAIL", "raw file symlink is forbidden: %s" % linked_file)
+        for artifact in walk_info["raw_regular_files"]:
+            if artifact.resolve() not in indexed:
+                rep.add("artifact-raw", "FAIL", "raw file is not manifest-indexed by any generation: %s" % artifact)
+    else:
+        if raw_root.is_dir() and not raw_root.is_symlink():
+            for directory, dirs, names in os.walk(str(raw_root), followlinks=False):
+                linked = [name for name in dirs if (Path(directory) / name).is_symlink()]
+                dirs[:] = [name for name in dirs if name not in linked]
+                for name in linked:
+                    rep.add("artifact-raw", "FAIL", "raw directory symlink is forbidden: %s" % (Path(directory) / name))
+                for name in names:
+                    artifact = Path(directory) / name
+                    if name == MANIFEST_NAME:
+                        continue
+                    if artifact.is_symlink():
+                        rep.add("artifact-raw", "FAIL", "raw file symlink is forbidden: %s" % artifact)
+                    elif artifact.resolve() not in indexed:
+                        rep.add("artifact-raw", "FAIL", "raw file is not manifest-indexed by any generation: %s" % artifact)
 
 
-def _validate_verification(rep, impl_dir, repo, context, issue_id, runner, require_fast=True):
+def _validate_verification(rep, impl_dir, repo, context, issue_id, runner, require_fast=True,
+                           *, expected_tasks=None, head_tree=None, sha_cache=None):
     path = impl_dir / ("verification-%s.json" % runner)
     if not path.is_file():
         rep.add("evidence", "FAIL", "verification JSON missing: %s" % path.name)
-        return None
+        return None, None
     try:
-        document = _load_json(path)
+        document, digest = _load_json_and_sha(path, sha_cache=sha_cache)
         verifier = _sibling("verify_issue")
-        errors = verifier.validate_verification(document, path, repo, expected_runner=runner,
-                                                expected_issue=issue_id, require_fast=require_fast)
+        errors = verifier.validate_verification(
+            document, path, repo, expected_runner=runner,
+            expected_issue=issue_id, require_fast=require_fast,
+            expected_tasks=expected_tasks, head_tree=head_tree,
+        )
         rep.extend("evidence-%s" % runner, errors)
+        if not isinstance(document, dict):
+            return None, digest
         if document.get("base") != context["base"]:
             rep.add("evidence-%s" % runner, "FAIL", "verification base differs from frozen context")
-        _check_aux_raw(rep, document, path, runner)
-        return document
+        _check_aux_raw(rep, document, path, runner, sha_cache=sha_cache)
+        return document, digest
     except (InputError, ImportError, ValueError, OSError) as exc:
         rep.add("evidence-%s" % runner, "FAIL", "verification validation failed: %s" % exc)
-        return None
+        return None, None
 
 
-def _validate_red(rep, impl_dir, added_tests, repo, base):
+def _is_ancestor(repo: Path, older: str, newer: str) -> bool:
+    result = subprocess.run(
+        ["git", "-c", "core.quotepath=off", "-C", str(repo), "merge-base", "--is-ancestor", older, newer],
+        capture_output=True, text=True, check=False,
+    )
+    return result.returncode == 0
+
+
+def _validate_red(rep, impl_dir, added_tests, repo, base, *, issue_id=None, head="HEAD", sha_cache=None):
     if not added_tests:
-        return
+        return None
     path = impl_dir / "verification-red.json"
     if not path.is_file():
         rep.add("test-change", "FAIL", "added tests lack verify_issue red structured record: %s" % ", ".join(added_tests))
-        return
+        return None
     try:
         document = _load_json(path)
         schema = _sibling("json_schema")
         schema_path = Path(__file__).resolve().parent.parent / "references" / "verification.schema.json"
-        rep.extend("test-change", schema.load_validate(schema_path, document))
+        schema_errors = schema.load_validate(schema_path, document)
+        if schema_errors:
+            rep.extend("test-change", schema_errors)
+            return None
+        if issue_id is not None and document.get("issue") != issue_id:
+            rep.add("test-change", "FAIL", "red verification issue %r differs from ticket %s" % (
+                document.get("issue"), issue_id))
+        if document.get("base") != base:
+            rep.add("test-change", "FAIL", "red verification base %r differs from frozen context base %s" % (
+                document.get("base"), base))
         records = document.get("red_records", [])
-        _check_aux_raw(rep, document, path, "red")
+        _check_aux_raw(rep, document, path, "red", sha_cache=sha_cache)
         for test in added_tests:
             matches = [r for r in records if test in r.get("test_paths", [])]
             if not matches:
@@ -541,11 +648,17 @@ def _validate_red(rep, impl_dir, added_tests, repo, base):
                         and record.get("output_matched") is True):
                     rep.add("test-change", "FAIL", "red record is not a completed assertion failure: %s" % test)
                 try:
-                    git(repo, "cat-file", "-e", record["head"] + "^{commit}")
+                    red_head = record["head"]
+                    git(repo, "cat-file", "-e", red_head + "^{commit}")
+                    if not _is_ancestor(repo, base, red_head) or not _is_ancestor(repo, red_head, head):
+                        rep.add("test-change", "FAIL",
+                                "red record commit %s is not in frozen base..HEAD history for %s" % (red_head, test))
                 except (InputError, KeyError) as exc:
                     rep.add("test-change", "FAIL", "red record Git commit invalid for %s: %s" % (test, exc))
+        return document
     except (InputError, ImportError, ValueError, OSError) as exc:
         rep.add("test-change", "FAIL", "invalid red verification: %s" % exc)
+        return None
 
 
 def _test_mappings(log_text):
@@ -568,23 +681,34 @@ def _slug(text):
     return re.sub(r"\s", "-", value)
 
 
-def _valid_spec_anchor(anchor, context, root):
+def _valid_spec_anchor(anchor, context, root, heading_cache=None):
     if not isinstance(anchor, str) or "#" not in anchor:
         return False
     path, fragment = anchor.split("#", 1)
     if path != context.get("spec_path") or not fragment:
         return False
-    try:
-        text = (root / path).read_text(encoding="utf-8")
-    except OSError:
-        return False
-    headings = [re.sub(r"^#+\s*", "", line).strip() for line in text.splitlines() if line.startswith("#")]
-    return any(fragment == heading or fragment == _slug(heading) for heading in headings)
+    cache_key = str((root / path).resolve())
+    valid_fragments = heading_cache.get(cache_key) if heading_cache is not None else None
+    if valid_fragments is None:
+        try:
+            text = (root / path).read_text(encoding="utf-8")
+        except OSError:
+            return False
+        valid_fragments = set()
+        for line in text.splitlines():
+            if line.startswith("#"):
+                heading = re.sub(r"^#+\s*", "", line).strip()
+                valid_fragments.add(heading)
+                valid_fragments.add(_slug(heading))
+        if heading_cache is not None:
+            heading_cache[cache_key] = valid_fragments
+    return fragment in valid_fragments
 
 
 def _validate_test_mappings(rep, paths, mappings, context, root, *, require_all=False):
     real_dod = {item["id"] for item in context["dod"]}
     pending = []
+    heading_cache = {}
     for path in paths:
         matches = [m for m in mappings if isinstance(m, dict) and m.get("path") == path]
         if not matches:
@@ -600,7 +724,7 @@ def _validate_test_mappings(rep, paths, mappings, context, root, *, require_all=
         scope = mapping.get("scope")
         if dod_id not in real_dod:
             rep.add("test-change", "FAIL", "%s mapping does not reference a real DoD ID" % path)
-        if not _valid_spec_anchor(anchor, context, root):
+        if not _valid_spec_anchor(anchor, context, root, heading_cache=heading_cache):
             rep.add("test-change", "FAIL", "%s mapping lacks a real frozen spec anchor" % path)
         if not isinstance(conflict, str) or not conflict.strip():
             rep.add("test-change", "FAIL", "%s mapping lacks conflict explanation" % path)
@@ -613,7 +737,8 @@ def _validate_test_mappings(rep, paths, mappings, context, root, *, require_all=
     return pending
 
 
-def _check_test_changes(rep, files, policy, context, repo, impl_dir, root, log_text, head="HEAD"):
+def _check_test_changes(rep, files, policy, context, repo, impl_dir, root, log_text, head="HEAD",
+                        *, issue_id=None, sha_cache=None):
     th = _sibling("test_hygiene")
     gov = th.governance_policy(policy)
     quarantine_file = gov.get("quarantine-file")
@@ -636,7 +761,8 @@ def _check_test_changes(rep, files, policy, context, repo, impl_dir, root, log_t
         red_targets = list(classified["added"])
         if gov.get("require-red-on-append", True):
             red_targets = sorted(set(red_targets) | set(classified["appended"]))
-        _validate_red(rep, impl_dir, red_targets, repo, context["base"])
+        red_doc = _validate_red(rep, impl_dir, red_targets, repo, context["base"],
+                                issue_id=issue_id, head=head, sha_cache=sha_cache)
         for item in classified["items"]:
             rep.add(item["check"], item["level"], item["msg"])
         review_queue = classified["review_queue"]
@@ -645,24 +771,25 @@ def _check_test_changes(rep, files, policy, context, repo, impl_dir, root, log_t
                 mappings = _test_mappings(log_text)
             except InputError as exc:
                 rep.add("test-change", "FAIL", str(exc))
-                return classified["changed"], classified["disposition"], classified["metrics"]
+                return classified["changed"], classified["disposition"], classified["metrics"], red_doc
             pending = _validate_test_mappings(rep, review_queue, mappings, context, root)
             if pending:
                 rep.add("test-change", "REVIEW", "existing test changes queued for feature review: %s" % ", ".join(pending))
-        return classified["changed"], classified["disposition"], classified["metrics"]
+        return classified["changed"], classified["disposition"], classified["metrics"], red_doc
 
     changed = [f for f in files if match_any(f["path"], policy.get("test-change") or TEST_PATTERNS)
                or (f.get("old_path") and match_any(f["old_path"], policy.get("test-change") or TEST_PATTERNS))]
     added = sorted(f["path"] for f in changed if f["status"] == "A")
-    _validate_red(rep, impl_dir, added, repo, context["base"])
+    red_doc = _validate_red(rep, impl_dir, added, repo, context["base"],
+                            issue_id=issue_id, head=head, sha_cache=sha_cache)
     existing = [f for f in changed if f["status"] != "A"]
     if not existing:
-        return changed, [], {}
+        return changed, [], {}, red_doc
     try:
         mappings = _test_mappings(log_text)
     except InputError as exc:
         rep.add("test-change", "FAIL", str(exc))
-        return changed, [], {}
+        return changed, [], {}, red_doc
     non_deleted = []
     for file in existing:
         path = file["path"]
@@ -673,7 +800,7 @@ def _check_test_changes(rep, files, policy, context, repo, impl_dir, root, log_t
     pending = _validate_test_mappings(rep, non_deleted, mappings, context, root)
     if pending:
         rep.add("test-change", "REVIEW", "existing test changes queued for feature review: %s" % ", ".join(pending))
-    return changed, [], {}
+    return changed, [], {}, red_doc
 
 
 def _run_generator(rep, repo, head, tree, entry, changed_paths):
@@ -750,12 +877,79 @@ def _check_worktree_dev(rep, repo, root):
         rep.add("worktree-dev", "FAIL", "worktree dev symlink is broken: %s" % exc)
 
 
-def _check_budget(rep, impl_dir, issue_id, budget):
+def _walk_impl_dir(rep, impl_dir: Path):
+    """Single-pass os.walk over impl_dir collecting size budget, symlinks, and raw manifest/files."""
+    impl_resolved = impl_dir.resolve()
+    raw_root = impl_dir / "raw"
+    raw_root_symlink = raw_root.is_symlink()
+    manifest_paths = []
+    raw_dir_symlinks = []
+    raw_file_symlinks = []
+    raw_regular_files = []
+    total = 0
+    for directory, dirs, names in os.walk(str(impl_dir), followlinks=False):
+        dir_path = Path(directory)
+        try:
+            rel_dir = dir_path.relative_to(impl_dir)
+        except ValueError:
+            rel_dir = Path()
+        in_raw = bool(rel_dir.parts) and rel_dir.parts[0] == "raw"
+        kept_dirs = []
+        for d in sorted(dirs):
+            sub = dir_path / d
+            if sub.is_symlink():
+                if in_raw:
+                    raw_dir_symlinks.append(sub)
+                elif rel_dir == Path() and d == "raw":
+                    # Handled via raw_root_symlink.
+                    pass
+                else:
+                    try:
+                        sub.resolve(strict=True).relative_to(impl_resolved)
+                    except (ValueError, OSError):
+                        rep.add("artifact-budget", "FAIL", "impl directory symlink escapes impl dir: %s" % sub)
+            else:
+                kept_dirs.append(d)
+        dirs[:] = kept_dirs
+        for name in sorted(names):
+            path = dir_path / name
+            try:
+                if path.is_symlink():
+                    if in_raw:
+                        raw_file_symlinks.append(path)
+                    try:
+                        path.resolve(strict=True).relative_to(impl_resolved)
+                    except (ValueError, OSError):
+                        rep.add("artifact-budget", "FAIL", "impl artifact symlink escapes impl dir: %s" % path)
+                        continue
+                total += path.stat().st_size
+                if in_raw and not path.is_symlink():
+                    if name == MANIFEST_NAME and len(rel_dir.parts) == 2:
+                        manifest_paths.append(path)
+                    elif name != MANIFEST_NAME:
+                        raw_regular_files.append(path)
+            except OSError as exc:
+                rep.add("artifact-budget", "FAIL", "cannot stat artifact %s: %s" % (path, exc))
+    return {
+        "total_bytes": total,
+        "raw_root_symlink": raw_root_symlink,
+        "manifest_paths": sorted(manifest_paths),
+        "raw_dir_symlinks": raw_dir_symlinks,
+        "raw_file_symlinks": raw_file_symlinks,
+        "raw_regular_files": raw_regular_files,
+    }
+
+
+def _check_budget(rep, impl_dir, issue_id, budget, *, log_text=None, walk_info=None):
     # Only enforce line budget on hand-written impl-log; auto-generated evidence-*.md
     # should never self-fail when a ticket has several DoD or red records.
     log_path = impl_dir / ("impl-log-%s.md" % issue_id)
     maximum_lines = int(budget.get("impl-log-max-lines", 120))
-    if not log_path.is_file():
+    if log_text is not None:
+        lines = len(log_text.splitlines())
+        if lines > maximum_lines:
+            rep.add("artifact-budget", "FAIL", "impl-log lines %s > %s" % (lines, maximum_lines))
+    elif not log_path.is_file():
         rep.add("artifact-budget", "FAIL", "impl-log missing: %s" % log_path.name)
     else:
         try:
@@ -764,21 +958,8 @@ def _check_budget(rep, impl_dir, issue_id, budget):
                 rep.add("artifact-budget", "FAIL", "impl-log lines %s > %s" % (lines, maximum_lines))
         except OSError as exc:
             rep.add("artifact-budget", "FAIL", "cannot read impl-log: %s" % exc)
-    total = 0
-    for directory, dirs, names in os.walk(str(impl_dir), followlinks=False):
-        dirs[:] = [d for d in dirs if not (Path(directory) / d).is_symlink()]
-        for name in names:
-            path = Path(directory) / name
-            try:
-                if path.is_symlink():
-                    try:
-                        path.resolve(strict=True).relative_to(impl_dir.resolve())
-                    except (ValueError, OSError):
-                        rep.add("artifact-budget", "FAIL", "impl artifact symlink escapes impl dir: %s" % path)
-                        continue
-                total += path.stat().st_size
-            except OSError as exc:
-                rep.add("artifact-budget", "FAIL", "cannot stat artifact %s: %s" % (path, exc))
+    info = walk_info if walk_info is not None else _walk_impl_dir(rep, impl_dir)
+    total = info["total_bytes"]
     maximum = int(budget.get("impl-dir-max-mb", 20)) * 1024 * 1024
     if total > maximum:
         rep.add("artifact-budget", "FAIL", "impl directory bytes %s > %s" % (total, maximum))
@@ -925,8 +1106,10 @@ def run(args):
         rep.add("ticket-size", "WARN", "production LOC %s > %s (advisory; consider splitting)" % (production_loc, max_loc))
 
     log_path = impl_dir / ("impl-log-%s.md" % issue_id)
+    log_loaded = None
     try:
         log_text = log_path.read_text(encoding="utf-8")
+        log_loaded = log_text
         if not log_text.strip():
             rep.add("impl-log", "FAIL", "impl-log is empty: %s" % log_path.name)
     except OSError:
@@ -935,35 +1118,52 @@ def run(args):
 
     integration = _integration_ticket(issue, issue_id, tc.parse_issue)
 
-    implementer = _validate_verification(rep, impl_dir, repo, context, issue_id, "implementer")
+    sha_cache = {}
+    verifier = _sibling("verify_issue")
+    try:
+        expected_tasks = verifier.verification_tasks(parsed, context, config, root)
+    except (ValueError, OSError):
+        expected_tasks = None
+
+    implementer, verif_sha = _validate_verification(
+        rep, impl_dir, repo, context, issue_id, "implementer",
+        expected_tasks=expected_tasks, head_tree=(head, tree), sha_cache=sha_cache,
+    )
     primary = implementer
+    evidence_bytes = None
     if primary is not None:
         try:
-            verifier = _sibling("verify_issue")
             evidence_path = impl_dir / ("evidence-%s.md" % issue_id)
             expected = verifier.render_evidence(primary, issue_id)
-            if not evidence_path.is_file() or evidence_path.read_text(encoding="utf-8") != expected:
+            if not evidence_path.is_file():
                 rep.add("evidence-rendering", "FAIL", "evidence Markdown is not deterministic rendering of current verification JSON")
+            else:
+                evidence_bytes = evidence_path.read_bytes()
+                if evidence_bytes.decode("utf-8", errors="replace") != expected:
+                    rep.add("evidence-rendering", "FAIL", "evidence Markdown is not deterministic rendering of current verification JSON")
         except (ImportError, OSError) as exc:
             rep.add("evidence-rendering", "FAIL", "cannot validate evidence rendering: %s" % exc)
 
-    _, test_disposition, test_metrics = _check_test_changes(
-        rep, files, policy, context, repo, impl_dir, root, log_text, head=head
+    _, test_disposition, test_metrics, red_document = _check_test_changes(
+        rep, files, policy, context, repo, impl_dir, root, log_text, head=head,
+        issue_id=issue_id, sha_cache=sha_cache,
     )
+    root_docs = {}
     red_path = impl_dir / "verification-red.json"
     if red_path.is_file():
         try:
-            red_document = _load_json(red_path)
-            if implementer is not None and _red_semantics(implementer.get("red_records", [])) != _red_semantics(red_document.get("red_records", [])):
-                rep.add("test-change", "FAIL", "implementer verification does not bind current red records")
+            if red_document is None:
+                red_document = _load_json(red_path)
+            if isinstance(red_document, dict):
+                root_docs["verification-red.json"] = red_document
+                if implementer is not None and _red_semantics(implementer.get("red_records", [])) != _red_semantics(red_document.get("red_records", [])):
+                    rep.add("test-change", "FAIL", "implementer verification does not bind current red records")
+            else:
+                rep.add("test-change", "FAIL", "verification-red.json must be a JSON object")
         except InputError as exc:
             rep.add("test-change", "FAIL", str(exc))
-    _check_generated(rep, repo, files, policy, head, tree)
-    _check_worktree_dev(rep, repo, root)
-    budget = config.get("artifact-budget") or {}
-    _check_budget(rep, impl_dir, issue_id, budget)
-    _validate_manifest(rep, impl_dir, issue_id, budget, tree, primary)
 
+    bug_doc = None
     if parsed.get("frontmatter", {}).get("type") == "bug":
         bug_path = impl_dir / "bug-regression.json"
         if not bug_path.is_file():
@@ -971,23 +1171,37 @@ def run(args):
         else:
             try:
                 bug_doc = _load_json(bug_path)
-                verifier = _sibling("verify_issue")
+                if isinstance(bug_doc, dict):
+                    root_docs["bug-regression.json"] = bug_doc
                 rep.extend("bug-regression", verifier.validate_verification(
-                    bug_doc, bug_path, repo, expected_issue=issue_id, require_fast=False))
-                bug = bug_doc.get("bug_regression") or {}
-                if not bug.get("pass") or not bug.get("revert") or not bug.get("restore"):
-                    rep.add("bug-regression", "FAIL", "structured revert/red/restore/green proof is incomplete")
-                if not (implementer or {}).get("bug_regression"):
-                    rep.add("bug-regression", "FAIL", "implementer verification does not bind bug regression proof")
-                elif _bug_semantics(implementer["bug_regression"]) != _bug_semantics(bug_doc.get("bug_regression")):
-                    rep.add("bug-regression", "FAIL", "implementer bug regression proof differs from bug-regression.json")
+                    bug_doc, bug_path, repo, expected_issue=issue_id, require_fast=False,
+                    head_tree=(head, tree)))
+                if isinstance(bug_doc, dict):
+                    bug = bug_doc.get("bug_regression") or {}
+                    if not bug.get("pass") or not bug.get("revert") or not bug.get("restore"):
+                        rep.add("bug-regression", "FAIL", "structured revert/red/restore/green proof is incomplete")
+                    if not (implementer or {}).get("bug_regression"):
+                        rep.add("bug-regression", "FAIL", "implementer verification does not bind bug regression proof")
+                    elif _bug_semantics(implementer["bug_regression"]) != _bug_semantics(bug_doc.get("bug_regression")):
+                        rep.add("bug-regression", "FAIL", "implementer bug regression proof differs from bug-regression.json")
             except (InputError, ImportError, ValueError, OSError) as exc:
                 rep.add("bug-regression", "FAIL", "bug regression proof invalid: %s" % exc)
 
+    _check_generated(rep, repo, files, policy, head, tree)
+    _check_worktree_dev(rep, repo, root)
+    budget = config.get("artifact-budget") or {}
+    walk_info = _walk_impl_dir(rep, impl_dir) if impl_dir.is_dir() else None
+    _check_budget(rep, impl_dir, issue_id, budget, log_text=log_loaded, walk_info=walk_info)
+    _validate_manifest(
+        rep, impl_dir, issue_id, budget, tree, primary,
+        sha_cache=sha_cache, walk_info=walk_info, root_docs=root_docs, evidence_bytes=evidence_bytes,
+    )
+
     _check_human_decisions(rep, root, context, issue_id)
 
-    verif_path = impl_dir / "verification-implementer.json"
-    verif_sha = hashlib.sha256(verif_path.read_bytes()).hexdigest() if verif_path.is_file() else None
+    if verif_sha is None:
+        verif_path = impl_dir / "verification-implementer.json"
+        verif_sha = _sha(verif_path) if verif_path.is_file() else None
     meta = {
         "issue": issue_id, "phase": "ticket", "target-branch": target,
         "target-commit": target_commit, "base": base, "head": head, "tree": tree,

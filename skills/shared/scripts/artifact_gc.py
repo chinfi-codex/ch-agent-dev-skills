@@ -29,6 +29,10 @@ STATUSES = ("running", "current", "superseded")
 OID_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 OPERATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$")
+SKIP_DISCOVER_DIRS = {
+    ".git", ".salvage", ".staging", "node_modules", ".venv", "venv",
+    ".worktrees", "dist", "build", "target", "__pycache__",
+}
 
 
 class ArtifactGCError(RuntimeError):
@@ -52,6 +56,21 @@ def _sha256(path):
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _cached_sha256(path, stat_cache=None, st=None):
+    if stat_cache is None:
+        return _sha256(path)
+    if st is None:
+        st = Path(path).lstat()
+    key = str(path)
+    sig = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    cached = stat_cache.get(key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    digest = _sha256(path)
+    stat_cache[key] = (sig, digest)
+    return digest
 
 
 def _safe_relative(value):
@@ -120,7 +139,7 @@ def discover_generations(root):
         return records
     for directory, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames[:] = [name for name in dirnames
-                       if name not in (".git", ".salvage", ".staging")
+                       if name not in SKIP_DISCOVER_DIRS
                        and not (Path(directory) / name).is_symlink()
                        and not (Path(directory) == root and name == "campaigns"
                                 and root.parent.parent.name == "features"
@@ -136,7 +155,7 @@ def discover_generations(root):
             raise ArtifactGCError("manifest 不可读：%s：%s" % (path, exc), "invalid-manifest")
         if not isinstance(raw, dict) or raw.get("schema") != SCHEMA:
             continue  # legacy artifact inventories are not generation evidence
-        manifest = load_manifest(path)
+        manifest = validate_manifest(raw)
         records.append({"manifest_path": str(path), "root": str(path.parent), "manifest": manifest})
     records.sort(key=lambda item: (item["manifest"]["subject"], item["manifest"]["generation"], item["manifest_path"]))
     return records
@@ -186,7 +205,7 @@ def _matches_identity(record, identity):
     return identity in (record["manifest"]["generation"], record["manifest"]["candidate_tree"])
 
 
-def preview_generations(root, references=None):
+def preview_generations(root, references=None, stat_cache=None):
     """Return hash-pinned old artifacts; current + last successful stay retained."""
     records = discover_generations(root)
     refs = _reference_map(records, references)
@@ -248,7 +267,8 @@ def preview_generations(root, references=None):
         if not path.is_file() or path.is_symlink():
             warnings.append("代际产物不存在或是 symlink，不按 GC 成功处理：%s" % path)
             continue
-        if _sha256(path) != item["sha256"] or path.stat().st_size != item["size"]:
+        st = path.lstat()
+        if st.st_size != item["size"] or _cached_sha256(path, stat_cache, st=st) != item["sha256"]:
             warnings.append("代际产物 hash/size 已变化，保留：%s" % path)
             continue
         filtered.append(item)
@@ -259,6 +279,25 @@ def preview_generations(root, references=None):
             "references": (copy.deepcopy(references) if isinstance(references, dict)
                            else [str(item) for item in references] if isinstance(references, (list, tuple)) else None),
             "files": len(filtered), "bytes": sum(item["size"] for item in filtered)}
+
+
+def _count_lines_stream(path):
+    """Count lines in fixed 64 KiB chunks without loading whole or binary files into memory."""
+    total = 0
+    last_byte = b""
+    try:
+        with open(path, "rb") as stream:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                total += chunk.count(b"\n")
+                last_byte = chunk[-1:]
+    except OSError:
+        return 0
+    if last_byte and last_byte != b"\n":
+        total += 1
+    return total
 
 
 def measure_budget(paths, limits=None):
@@ -279,14 +318,16 @@ def measure_budget(paths, limits=None):
             by_kind[item.suffix or "<none>"] = by_kind.get(item.suffix or "<none>", 0) + size
     limits = limits or {}
     over = {}
+    cached_lines = None
     for key, value in limits.items():
         if value is None:
             continue
         if key.endswith("-mb"):
             over[key] = total > int(value) * 1024 * 1024
         elif key.endswith("-lines"):
-            lines = sum(len(Path(item["path"]).read_text(encoding="utf-8", errors="replace").splitlines()) for item in files)
-            over[key] = lines > int(value)
+            if cached_lines is None:
+                cached_lines = sum(_count_lines_stream(item["path"]) for item in files)
+            over[key] = cached_lines > int(value)
     return {"files": len(files), "bytes": total, "by_kind": by_kind,
             "limits": dict(limits), "over_budget": over, "ok": not any(over.values())}
 
@@ -306,7 +347,7 @@ def budget_stats(root, config=None):
     return result
 
 
-def _tree_snapshot(root):
+def _tree_snapshot(root, stat_cache=None):
     result = []
     for directory, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames[:] = sorted(dirnames)
@@ -319,8 +360,9 @@ def _tree_snapshot(root):
             if path.is_symlink():
                 result.append({"path": str(path.relative_to(root)), "kind": "symlink", "target": os.readlink(path)})
             elif path.is_file():
+                st = path.lstat()
                 result.append({"path": str(path.relative_to(root)), "kind": "file",
-                               "size": path.stat().st_size, "sha256": _sha256(path)})
+                               "size": st.st_size, "sha256": _cached_sha256(path, stat_cache, st=st)})
     return sorted(result, key=lambda item: item["path"])
 
 
@@ -358,7 +400,7 @@ def _active_operations(repo):
     return active
 
 
-def preview_salvage(repo, retention_days=30, active_operation_ids=None, now=None, active_references=None):
+def preview_salvage(repo, retention_days=30, active_operation_ids=None, now=None, active_references=None, stat_cache=None):
     repo = Path(repo).resolve()
     root = repo / "dev" / ".salvage"
     now = now if now is not None else datetime.now(timezone.utc).timestamp()
@@ -412,7 +454,7 @@ def preview_salvage(repo, retention_days=30, active_operation_ids=None, now=None
         if operation_id in active or referenced or unique or now - created < int(retention_days) * 86400:
             protected.append(str(path))
             continue
-        snapshot = _tree_snapshot(path)
+        snapshot = _tree_snapshot(path, stat_cache=stat_cache)
         candidates.append({"path": str(path), "operation_id": operation_id,
                            "created_at": manifest.get("created_at") or manifest.get("created"),
                            "snapshot": snapshot, "bytes": sum(item.get("size", 0) for item in snapshot),
@@ -465,13 +507,15 @@ def authorize_gc(plan, operation_id=None):
     return dict(plan, operation_id=operation_id, confirm=confirm, journal=str(path))
 
 
-def _current_gc_plan(material, references=None):
+def _current_gc_plan(material, references=None, stat_cache=None):
     if material["kind"] == "artifact-generation":
         return preview_generations(material["root"],
-                                   material.get("references") if references is None else references)
+                                   material.get("references") if references is None else references,
+                                   stat_cache=stat_cache)
     return preview_salvage(material["repo"], material.get("retention_days", 30),
                            active_operation_ids=material.get("active_operation_ids"),
-                           active_references=material.get("active_references"))
+                           active_references=material.get("active_references"),
+                           stat_cache=stat_cache)
 
 
 def _gc_result(journal, material, observed=None):
@@ -522,8 +566,9 @@ def apply_gc(plan_or_root, operation_id=None, confirm=None, references=None):
             return _gc_result(journal, material, observed)
         step = next(item for item in journal.steps if item["id"] == "collected")
         running = step["status"] == "running"
+        stat_cache = {}
         if not running:
-            current = _current_gc_plan(material, references)
+            current = _current_gc_plan(material, references, stat_cache=stat_cache)
             if _digest(_plan_material(current)) != confirm:
                 raise ArtifactGCError("GC 目标已变化，请重新 preview", "stale")
         journal.advance("collected", expected={"confirm": confirm})
@@ -538,7 +583,7 @@ def apply_gc(plan_or_root, operation_id=None, confirm=None, references=None):
                     if not running:
                         raise ArtifactGCError("删除前产物已消失：%s" % target, "stale")
                 else:
-                    if not target.is_file() or target.is_symlink() or _sha256(target) != item["sha256"]:
+                    if not target.is_file() or target.is_symlink() or _cached_sha256(target, stat_cache) != item["sha256"]:
                         raise ArtifactGCError("删除前产物已变化：%s" % target, "stale")
                     target.unlink()
                 removed += 1
@@ -554,7 +599,7 @@ def apply_gc(plan_or_root, operation_id=None, confirm=None, references=None):
                 manifest = load_manifest(manifest_path)
                 manifest["artifacts"] = [item for item in manifest["artifacts"]
                                          if item["path"] not in removed_paths]
-                atomic_json_write(manifest_path, manifest)
+                atomic_json_write(manifest_path, manifest, mode=0o644)
         else:
             for item in material["candidates"]:
                 target = Path(item["path"])
@@ -562,7 +607,7 @@ def apply_gc(plan_or_root, operation_id=None, confirm=None, references=None):
                     if not running:
                         raise ArtifactGCError("删除前 salvage 已消失：%s" % target, "stale")
                 else:
-                    if _tree_snapshot(target) != item["snapshot"]:
+                    if _tree_snapshot(target, stat_cache=stat_cache) != item["snapshot"]:
                         raise ArtifactGCError("删除前 salvage 已变化：%s" % target, "stale")
                     shutil.rmtree(target)
                 removed += item["files"]

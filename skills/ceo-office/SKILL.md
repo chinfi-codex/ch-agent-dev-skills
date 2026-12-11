@@ -27,25 +27,23 @@ allowed-tools:
 
 ## 文档模式（DOC_MODE）
 
-- 本阶段默认只产出文档（`./docs/**`、`./dev/features/**/tech-spec*`、`acceptance-plan.yaml`、`issues/**`），不修改源码、测试或运行配置；只有用户明确说出 `批准写代码` / `go implement` / `开始实现` 才进入实现阶段。
-- 允许运行本阶段规定的只读查证或文档校验脚本（如 `agents_config.py validate`、`spec_tree.py`、`ticket_context.py check-plan`、`feature_closeout.py validate-plan`、`arch_check.py validate/check`）。
+- 本阶段默认只产出产品文档（`./docs/**`），不修改源码、测试或运行配置，也不执行脚本；只有用户明确说出 `批准写代码` / `go implement` / `开始实现` 才进入实现阶段。
 - 产出文档后给出简洁结论与下一步建议，等待用户确认后再推进。
 
 ## Artifact 路径约定
 
-统一文档根（`./docs/` 相对项目根目录）：
+统一文档根（`./docs/`）：
 
 ```text
 ./docs/
-  GLOSSARY.md / PROJECT-INTENT.md / ARCHITECTURE.md / ARCH-CHECK.json / EXPERIENCE.md
+  GLOSSARY.md / PROJECT-INTENT.md / ARCHITECTURE.md / EXPERIENCE.md
   project-memos/project-memo-YYYY-MM-DD.md
-  decisions/decision-card-YYYY-MM-DD.md        # 仅写 Markdown 源，HTML 按需由脚本渲染
+  decisions/decision-card-YYYY-MM-DD.md
   features/<feature-module>/<feature-slug>/campaigns/<campaign-id>/
     <feature-summary>-{feature-brief|prd|change-request|pd-review-report|retro}-YYYY-MM-DD.md
 ```
 
-- `GLOSSARY.md`、`PROJECT-INTENT.md`、`EXPERIENCE.md`、`ARCHITECTURE.md` 原地更新不加日期后缀。
-- 阶段文档优先通过显式 `upstream` 引用消费；修订允许局部精准更新，重要版本迭代再新落日期文件。命名清晰可搜索，不用 `final-v2-latest`。
+- `GLOSSARY.md`、`PROJECT-INTENT.md`、`EXPERIENCE.md`、`ARCHITECTURE.md` 原地更新不加日期后缀；阶段文档优先按 `upstream` 引用消费，命名清晰不用 `final-v2-latest`。
 
 ## 术语与数据口径（GLOSSARY）
 
@@ -96,12 +94,8 @@ allowed-tools:
 
 ## 完成状态与对人表达
 
-内部落盘状态：`已完成`（可进下阶段）、`已完成但有风险`（显式列出风险）、`阻塞`（指出卡点与解锁条件）、`需补充上下文`（先单点补充）。研发态 `needs-human` 表示存在未关闭的 `human-decision` 阻塞包。
-
-对人表达（不直接甩状态名、内部协议词和一屏路径）：
-1. **先结论后细节**：先用大白话说清「发生了什么、结果如何、接下来怎样」，路径与证据放末尾「想细看：」。
-2. **需要人决策/接手时**讲清四件事：发生了什么、为何不能自定、要定什么、各选项代价与推荐理由。
-3. **汇报改动时**讲清改什么、为什么改、影响面和怎么验证，不用 commit hash 或文件清单代替说明。
+- 内部落盘状态：`已完成`（可进下阶段）、`已完成但有风险`（显式列出风险）、`阻塞`（指出卡点与解锁条件）、`需补充上下文`（先单点补充）。
+- 对人汇报先说大白话结论与下一步，路径与细节点放末尾「想细看：」，不直接甩内部状态名或一屏路径。
 
 ## 文档写作规则
 

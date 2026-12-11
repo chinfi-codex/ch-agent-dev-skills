@@ -62,7 +62,7 @@ def _digest(value) -> str:
 
 
 def _sha(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return _module("shared_common").sha256_file(path)
 
 
 def _now() -> str:
@@ -215,12 +215,32 @@ def _worktrees(root: Path):
     return result
 
 
-def _worktree_for_branch(root: Path, branch: str) -> Path:
+def _worktree_for_branch(root: Path, branch: str, *, allow_rebasing: bool = False) -> Path:
     full = "refs/heads/" + branch
-    matches = [entry["path"] for entry in _worktrees(root) if entry["branch"] == full]
-    if len(matches) != 1:
-        raise DeliveryError("target/source branch %s must have exactly one registered worktree; found %d" % (branch, len(matches)))
-    return matches[0]
+    worktrees = _worktrees(root)
+    matches = [entry["path"] for entry in worktrees if entry["branch"] == full]
+    if len(matches) == 1:
+        return matches[0]
+    if allow_rebasing and not matches:
+        rebasing = []
+        for entry in worktrees:
+            if entry["branch"] is not None:
+                continue
+            wt = entry["path"]
+            try:
+                git_dir = Path(_git(wt, "rev-parse", "--git-dir").stdout.strip())
+                if not git_dir.is_absolute():
+                    git_dir = wt / git_dir
+                for state_dir in ("rebase-merge", "rebase-apply"):
+                    head_name = git_dir / state_dir / "head-name"
+                    if head_name.is_file() and head_name.read_text(encoding="utf-8").strip() == full:
+                        rebasing.append(wt)
+                        break
+            except (DeliveryError, OSError):
+                continue
+        if len(rebasing) == 1:
+            return rebasing[0]
+    raise DeliveryError("target/source branch %s must have exactly one registered worktree; found %d" % (branch, len(matches)))
 
 
 def _legacy_local_human(fc: dict, fm: dict) -> bool:
@@ -325,8 +345,14 @@ def start(issue_path, repo) -> dict:
         raise DeliveryError("--repo must be the main worktree containing the issue")
     tc = _module("ticket_context")
     ac = _module("agents_config")
-    config = ac.load(root / "dev" / "agents-config.md")
-    fm = ac.read_frontmatter(issue)
+    config_file = root / "dev" / "agents-config.md"
+    config = ac.load(config_file)
+    config_bytes = config_file.read_bytes()
+    try:
+        issue_text = issue.read_text(encoding="utf-8")
+        fm, body_offset = tc._parse_frontmatter_text(issue, issue_text)
+    except (ValueError, OSError) as exc:
+        raise DeliveryError("start prevalidation failed; no worktree/branch was created: %s" % exc) from exc
     issue_id = str(fm.get("issue-id") or "")
     if not re.fullmatch(r"issue-[0-9]+[a-z]?", issue_id):
         raise DeliveryError("invalid/missing issue-id")
@@ -393,9 +419,35 @@ def start(issue_path, repo) -> dict:
     if not stack_base and _integration_mode(fc) and target != str(config.get("main-branch") or "").strip():
         _require_fresh_integration_branch(root, config, feature_dir, fm, issue, target)
     # Validate DoD/spec/config/scope and all primary-repo inputs before any Git
-    # mutation.  The provisional main-HEAD context is discarded, never reused.
+    # mutation, reusing the already-parsed issue/config objects so we don't
+    # re-read/re-parse the same files 3x.
+    preloaded = None
     try:
-        tc.create_context(issue, root, primary_repo=root)
+        parsed_issue = {
+            "frontmatter": fm,
+            "dod": tc.parse_dod(issue_text),
+            "text": issue_text,
+            "body_offset": body_offset,
+        }
+        issue_resolved, issue_relative = tc._inside(root, issue, "issue")
+        issue_hash = tc._sha256_bytes(tc._canonical(tc._immutable_issue_material_from_parts(
+            issue_resolved, issue_text, fm, body_offset=body_offset)))
+        spec = tc._find_spec(fm, issue_text, root, feature_dir)
+        spec_relative = spec.relative_to(root).as_posix()
+        spec_bytes = spec.read_bytes()
+        scope = tc._scope(fm, "declared-scope")
+        if not scope:
+            raise tc.ContextError("declared-scope must be non-empty when freezing a ticket")
+        tc._verify_issue_slice(issue_text, spec, spec_relative, scope)
+        preloaded = {
+            "issue": issue_resolved, "issue_relative": issue_relative,
+            "parsed": parsed_issue, "issue_hash": issue_hash,
+            "config_data": config, "config_bytes": config_bytes,
+            "config_relative": config_file.resolve().relative_to(root).as_posix(),
+            "spec": spec, "spec_relative": spec_relative, "spec_bytes": spec_bytes,
+            "target": target, "scope": scope, "slice_verified": True,
+            "stack_base": stack_base,
+        }
     except (ValueError, OSError) as exc:
         raise DeliveryError("start prevalidation failed; no worktree/branch was created: %s" % exc) from exc
     if worktree.exists() and not (worktree / ".git").exists():
@@ -425,12 +477,16 @@ def start(issue_path, repo) -> dict:
             raise DeliveryError("cannot create required dev symlink to main dev: %s" % exc) from exc
     if dev.resolve() != (root / "dev").resolve():
         raise DeliveryError("dev symlink does not resolve to the main worktree dev directory")
+    parameters = inspect.signature(tc.create_context).parameters
+    create_kwargs = {}
+    if "primary_repo" in parameters:
+        create_kwargs["primary_repo"] = root
+    if "preloaded" in parameters and preloaded is not None:
+        create_kwargs["preloaded"] = preloaded
     if output.is_file():
         context, _, _, _ = _load_context(output)
         try:
-            parameters = inspect.signature(tc.create_context).parameters
-            kwargs = {"primary_repo": root} if "primary_repo" in parameters else {}
-            fresh = tc.create_context(issue, worktree, **kwargs)
+            fresh = tc.create_context(issue, worktree, **create_kwargs)
         except (ValueError, OSError) as exc:
             raise DeliveryError("ticket_context revalidation failed: %s" % exc) from exc
         if fresh["gate2_context_digest"] != context["gate2_context_digest"]:
@@ -440,9 +496,7 @@ def start(issue_path, repo) -> dict:
             _module("state_store").atomic_json_write(output, context)
     else:
         try:
-            parameters = inspect.signature(tc.create_context).parameters
-            kwargs = {"primary_repo": root} if "primary_repo" in parameters else {}
-            context = tc.create_context(issue, worktree, **kwargs)
+            context = tc.create_context(issue, worktree, **create_kwargs)
         except (ValueError, OSError) as exc:
             raise DeliveryError(
                 "ticket_context.create_context failed; worktree and dev symlink were preserved for idempotent resume: %s" % exc) from exc
@@ -526,7 +580,40 @@ def _rebase_in_progress(repo: Path) -> bool:
     return (git_dir / "rebase-merge").exists() or (git_dir / "rebase-apply").exists()
 
 
+def _archive_stale_rebase_journal(context_path: Path, journal, operation_path: Path, *,
+                                  reason: str, superseded_by: str | None = None) -> Path:
+    store = _module("state_store")
+    history = context_path.parent / "superseded"
+    stamp = _datetime.datetime.now(_datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    stem = "%s-r%d-%s" % (operation_path.stem, journal.revision, stamp)
+    archived = history / (stem + ".json")
+    marker = history / (stem + ".superseded.json")
+    store.atomic_json_write(archived, journal.data)
+    store.atomic_json_write(marker, {
+        "schema": "agent-dev.rebase-superseded/v2",
+        "operation_id": journal.operation_id,
+        "state": "superseded",
+        "superseded_by": superseded_by,
+        "reason": reason,
+        "journal": archived.name,
+    })
+    with store.FileLock(journal.lock_path):
+        try:
+            operation_path.unlink()
+        except FileNotFoundError:
+            pass
+    for marker_name in ("rebase-started.json", "rebase-conflict.json"):
+        mp = context_path.parent / marker_name
+        if mp.exists():
+            try:
+                mp.unlink()
+            except OSError:
+                pass
+    return archived
+
+
 def _rebase_recovery(context_path, current_context, target_now):
+    stale = []
     for path in sorted(context_path.parent.glob("rebase-operation-*.json")):
         try:
             journal = _module("state_store").OperationJournal.load(path)
@@ -536,12 +623,13 @@ def _rebase_recovery(context_path, current_context, target_now):
             record = steps["record"].get("expected") or {}
             updated = record.get("context") or {}
             identities = {old.get("gate2_context_digest"), updated.get("gate2_context_digest")}
-            if (journal.state != "completed" and expected.get("new_target") == target_now
-                    and current_context.get("gate2_context_digest") in identities):
-                return journal, old, path
+            if journal.state != "completed" and current_context.get("gate2_context_digest") in identities:
+                if expected.get("new_target") == target_now:
+                    return journal, old, path, stale
+                stale.append((journal, old, path, expected.get("new_target")))
         except (ValueError, OSError) as exc:
             raise DeliveryError("corrupt rebase operation journal: %s" % path) from exc
-    return None
+    return None, None, None, stale
 
 
 def _resume_rebase(journal, context, root, source_path, issue, source, operation_path):
@@ -552,14 +640,14 @@ def _resume_rebase(journal, context, root, source_path, issue, source, operation
     conflict_marker = source_path.parent / "rebase-conflict.json"
     started_marker = source_path.parent / "rebase-started.json"
     if steps["rebase"]["status"] != "done":
+        started = started_marker.is_file()
+        if _rebase_in_progress(source):
+            raise DeliveryError("rebase conflict is still active; resolve/continue before delivery.rebase registration")
         if not _clean(source):
             raise DeliveryError("source worktree must be clean before rebase/continue registration")
         current_head = _oid(source, "HEAD")
         target_contained = _git(source, "merge-base", "--is-ancestor", target_now, current_head,
                                 check=False).returncode == 0
-        started = started_marker.is_file()
-        if started and _rebase_in_progress(source):
-            raise DeliveryError("rebase conflict is still active; resolve/continue before delivery.rebase registration")
         if not target_contained or not started:
             journal.advance("rebase", expected=expected)
             _module("state_store").atomic_json_write(started_marker, {
@@ -636,12 +724,39 @@ def rebase(context_path) -> dict:
     else:
         def with_tip(result):
             return result
-    source = _worktree_for_branch(root, _source_branch(current, issue))
+    source = _worktree_for_branch(root, _source_branch(current, issue), allow_rebasing=True)
     target_now = _oid(root, current["target_branch"])
-    recovery = _rebase_recovery(source_path, current, target_now)
-    if recovery is not None:
-        journal, old, operation_path = recovery
+    if _rebase_in_progress(source):
+        raise DeliveryError("rebase conflict is still active; resolve/continue before delivery.rebase registration")
+    journal, old, operation_path, stale_rebases = _rebase_recovery(source_path, current, target_now)
+    if journal is not None:
         return with_tip(_resume_rebase(journal, old, root, source_path, issue, source, operation_path))
+    if stale_rebases:
+        # Target advanced while an earlier rebase journal (to an older target T1)
+        # was still unfinished.  If the worktree already rebased onto T1, finish
+        # registering T1 first so the next rebase uses T1 as its clean base;
+        # otherwise archive the superseded T1 journal without leaving an orphan.
+        if not _clean(source):
+            raise DeliveryError("source worktree must be clean before rebase")
+        current_head = _oid(source, "HEAD")
+        for stale_journal, stale_old, stale_path, stale_target in stale_rebases:
+            stale_steps = {step["id"]: step for step in stale_journal.steps}
+            already_onto_stale = (
+                stale_steps["rebase"]["status"] == "done"
+                or (
+                    bool(stale_target)
+                    and stale_target != stale_old.get("target_commit")
+                    and _git(source, "merge-base", "--is-ancestor", stale_target, current_head, check=False).returncode == 0
+                )
+            )
+            if already_onto_stale:
+                mid = _resume_rebase(stale_journal, stale_old, root, source_path, issue, source, stale_path)
+                current = mid["context"]
+            else:
+                _archive_stale_rebase_journal(
+                    source_path, stale_journal, stale_path,
+                    reason="target advanced before prior rebase completed",
+                )
     old_head = current["source_head"]
     if target_now == current["target_commit"] and _oid(source, "HEAD") == old_head:
         return with_tip({"schema": SCHEMA, "operation": "rebase", "changed": False, "context": current})
@@ -678,14 +793,15 @@ def _load_json_strict(path: Path):
     return value
 
 
-def _cached_ticket_gate_ok(context, root, source, issue=None):
+def _cached_ticket_gate_ok(context, root, source, issue=None, *, config=None, source_clean=None):
     """Reuse fresh process-check-ticket.json when bound to the exact current commit/verification."""
     impl_dir = root / context["feature_dir"] / "impl" / context["issue_id"]
     cached_path = impl_dir / "process-check-ticket.json"
     verif_path = impl_dir / "verification-implementer.json"
+    is_clean = _clean(source) if source_clean is None else bool(source_clean)
     if (not cached_path.is_file() or cached_path.is_symlink()
             or not verif_path.is_file() or verif_path.is_symlink()
-            or not _clean(source)):
+            or not is_clean):
         return None
     try:
         cached_stat = cached_path.stat()
@@ -739,7 +855,8 @@ def _cached_ticket_gate_ok(context, root, source, issue=None):
             target_path = Path(raw_val) if Path(raw_val).is_absolute() else root / raw_val
             if not target_path.is_file() or _sha(target_path) != hashes.get(key):
                 return None
-        config = _config(root, context)
+        if config is None:
+            config = _config(root, context)
         parsed = tc.parse_issue(issue_path)
     except (DeliveryError, OSError, ValueError, KeyError, TypeError):
         return None
@@ -977,9 +1094,9 @@ def _cached_ticket_gate_ok(context, root, source, issue=None):
     return meta
 
 
-def _run_ticket_gate(context, root, issue, source):
+def _run_ticket_gate(context, root, issue, source, *, config=None, source_clean=None):
     """Ticket-level inner loop only; supervisor/receipt/conformance stay at feature gate."""
-    cached = _cached_ticket_gate_ok(context, root, source, issue=issue)
+    cached = _cached_ticket_gate_ok(context, root, source, issue=issue, config=config, source_clean=source_clean)
     if cached is not None:
         return cached
     pc = _module("process_check")
@@ -1008,8 +1125,10 @@ def _run_decisions(context, root):
         raise DeliveryError("active human decision blocks merge: " + ", ".join(str(x.get("id")) for x in active))
 
 
-def _preflight(context, root, issue):
+def _preflight(context, root, issue, *, config=None):
     _assert_target_allowed(context, root, issue)
+    if config is None:
+        config = _config(root, context)
     source_branch = _source_branch(context, issue)
     source = _worktree_for_branch(root, source_branch)
     target = _worktree_for_branch(root, context["target_branch"])
@@ -1023,9 +1142,11 @@ def _preflight(context, root, issue):
     target_before = _oid(target, "HEAD")
     expected_merge_tree = actual_tree
     if target_before != context["target_commit"]:
-        # Parallel disjoint ticket merge: allow conflict-free 3-way merge on the
-        # integration branch when changed file sets are disjoint and merge-tree is clean.
-        tracker = _config(root, context).get("tracker")
+        # Parallel disjoint ticket merge: target must still fast-forward from
+        # frozen target_commit, changed file sets must be disjoint, and merge-tree clean.
+        if _git(target, "merge-base", "--is-ancestor", context["target_commit"], target_before, check=False).returncode != 0:
+            raise DeliveryError("target did not fast-forward from frozen target; delivery.rebase is required before merge")
+        tracker = config.get("tracker")
         target_changed = {
             p for p in _git(target, "diff", "--name-only", context["target_commit"], target_before).stdout.splitlines()
             if p.strip()
@@ -1044,7 +1165,7 @@ def _preflight(context, root, issue):
         raise DeliveryError("target is not an ancestor of source; rebase is required")
     # Ticket merge requires only the ticket-level inner loop.  Supervisor
     # verification, review receipts and conformance are deferred to feature finalize.
-    _run_ticket_gate(effective, root, issue, source)
+    _run_ticket_gate(effective, root, issue, source, config=config, source_clean=True)
     _run_decisions(effective, root)
     # Fail closed before the merge side effect if the journal is corrupt; the
     # merged event append would otherwise fail only after code landed.
@@ -1052,7 +1173,7 @@ def _preflight(context, root, issue):
     return {
         "source": source, "target": target, "source_branch": source_branch,
         "target_before": target_before, "effective": effective,
-        "expected_merge_tree": expected_merge_tree,
+        "expected_merge_tree": expected_merge_tree, "config": config,
     }
 
 
@@ -1181,9 +1302,11 @@ def _verify_commit_identity(repo, merge_commit, target_before, source_head, expe
     return {"merge_commit": merge_commit, "tree": tree, "parents": parents}
 
 
-def _verify_ticket_merge(context, target, target_before, merge_commit, *, expected_tree=None):
-    if _oid(target, "HEAD") != merge_commit:
-        raise DeliveryError("target HEAD is not the exact merge transaction")
+def _verify_ticket_merge(context, target, target_before, merge_commit, *, expected_tree=None, allow_descendant=False):
+    target_head = _oid(target, "HEAD")
+    if target_head != merge_commit:
+        if not (allow_descendant and _git(target, "merge-base", "--is-ancestor", merge_commit, target_head, check=False).returncode == 0):
+            raise DeliveryError("target HEAD is not the exact merge transaction")
     return _verify_commit_identity(target, merge_commit, target_before,
                                    context["source_head"], expected_tree or context["source_tree"])
 
@@ -1256,20 +1379,31 @@ def _release_ticket_worktree(root: Path, context, issue) -> dict:
         return {"status": "failed", "reason": str(exc)}
 
 
-def _record_ticket(context, root, issue, merge_commit, *, verified=False, expected_tree=None):
+def _replace_frontmatter_status(text: str, new_status: str) -> str:
+    match = re.match(r"\A(---[ \t]*\r?\n)(.*?)(\r?\n---[ \t]*(?:\r?\n|$))", text, re.S)
+    if not match:
+        raise DeliveryError("issue lacks valid YAML frontmatter; cannot mark %s" % new_status)
+    fm_body = match.group(2)
+    updated_fm, count = re.subn(r"^status:[ \t]*.*$", "status: " + new_status, fm_body, count=1, flags=re.M)
+    if count != 1:
+        raise DeliveryError("issue frontmatter lacks status; cannot mark %s" % new_status)
+    return match.group(1) + updated_fm + match.group(3) + text[match.end():]
+
+
+def _record_ticket(context, root, issue, merge_commit, *, verified=False, expected_tree=None, config=None):
     if not verified:
         _verify_ticket_merge(context, _worktree_for_branch(root, context["target_branch"]),
-                             context["target_commit"], merge_commit, expected_tree=expected_tree)
+                             context["target_commit"], merge_commit, expected_tree=expected_tree,
+                             allow_descendant=True)
     text = issue.read_text(encoding="utf-8")
-    if not re.search(r"^status:\s*.*$", text, re.M):
-        raise DeliveryError("issue frontmatter lacks status; cannot mark merged")
     # merged is not acceptance: branch, dev process artifacts and the merged
     # event stay until feature finalize emits accepted and moves the ticket to
     # done; only the worktree is released right after (see _release_ticket_worktree).
-    updated = re.sub(r"^status:\s*.*$", "status: merged", text, count=1, flags=re.M)
+    updated = _replace_frontmatter_status(text, "merged")
     _module("state_store").atomic_write(issue, updated, mode=0o644)
     timestamp = _git(root, "show", "-s", "--format=%cd", "--date=format-local:%Y-%m-%d %H:%M", merge_commit).stdout.strip()
-    config = _config(root, context)
+    if config is None:
+        config = _config(root, context)
     hosts = ((config.get("dispatch") or {}).get("hosts") or {})
     host = os.environ.get("AGENT_HOST") or (next(iter(hosts)) if len(hosts) == 1 else "main-session")
     event = {
@@ -1338,7 +1472,7 @@ def _remote_merge(context, root, preflight):
 
 
 def _resume_ticket(context, root, context_path, issue, journal, expected, preflight=None,
-                   *, release_worktree: bool = True):
+                   *, release_worktree: bool = True, config=None):
     if journal.state == "failed":
         raise DeliveryError("failed journal requires manual inspection; reconcile will not adopt arbitrary Git state")
     if journal.state == "completed":
@@ -1356,6 +1490,8 @@ def _resume_ticket(context, root, context_path, issue, journal, expected, prefli
         if merge_commit:
             result["merge_commit"] = merge_commit
         return result
+    if config is None:
+        config = (preflight or {}).get("config") or _config(root, context)
     steps = {step["id"]: step for step in journal.steps}
     effective_context = dict(
         context,
@@ -1370,7 +1506,7 @@ def _resume_ticket(context, root, context_path, issue, journal, expected, prefli
         target_head = _oid(target, "HEAD")
         if target_head == effective_context["target_commit"]:
             if preflight is None:
-                preflight = _preflight(context, root, issue)
+                preflight = _preflight(context, root, issue, config=config)
                 target = preflight["target"]
                 effective_context = preflight["effective"]
                 expected_merge_tree = preflight["expected_merge_tree"]
@@ -1380,7 +1516,7 @@ def _resume_ticket(context, root, context_path, issue, journal, expected, prefli
                                 target_before=effective_context["target_commit"],
                                 expected_merge_tree=expected_merge_tree)
             journal.advance("merge", expected=expected)
-            tracker = _config(root, effective_context).get("tracker")
+            tracker = config.get("tracker")
             if tracker == "local":
                 try:
                     target_head = _local_ticket_merge(
@@ -1410,12 +1546,13 @@ def _resume_ticket(context, root, context_path, issue, journal, expected, prefli
                     context_path, journal,
                     reason="target advanced without landing this ticket's merge",
                 )
-                preflight = _preflight(context, root, issue)
+                preflight = _preflight(context, root, issue, config=config)
                 effective = preflight["effective"]
                 fresh_journal, fresh_expected = _journal(
                     effective, context_path, expected_merge_tree=preflight["expected_merge_tree"])
                 return _resume_ticket(effective, root, context_path, issue, fresh_journal,
-                                      fresh_expected, preflight, release_worktree=release_worktree)
+                                      fresh_expected, preflight, release_worktree=release_worktree,
+                                      config=config)
             _restore_unmaterialized_cas(target, target_head, effective_context["target_commit"])
         observed = _verify_ticket_merge(effective_context, target, effective_context["target_commit"],
                                         target_head, expected_tree=expected_merge_tree)
@@ -1430,14 +1567,15 @@ def _resume_ticket(context, root, context_path, issue, journal, expected, prefli
         journal.advance("verify", expected=verify_expected)
         observed = freshly_verified or _verify_ticket_merge(
             effective_context, _worktree_for_branch(root, effective_context["target_branch"]),
-            effective_context["target_commit"], merge_commit, expected_tree=expected_merge_tree)
+            effective_context["target_commit"], merge_commit, expected_tree=expected_merge_tree,
+            allow_descendant=True)
         freshly_verified = observed
         journal.advance("verify", expected=verify_expected, observed=observed)
     if steps["record"]["status"] != "done":
         journal.advance("record", expected=verify_expected)
         observed = _record_ticket(effective_context, root, issue, merge_commit,
                                   verified=freshly_verified is not None,
-                                  expected_tree=expected_merge_tree)
+                                  expected_tree=expected_merge_tree, config=config)
         journal.advance("record", expected=verify_expected, observed=observed)
     # Legacy journals may still have a cleanup step.  It stays a retention
     # observation; the actual worktree release runs after the journal completes.
@@ -1457,8 +1595,8 @@ def _resume_ticket(context, root, context_path, issue, journal, expected, prefli
               "retained": {"branch": _source_branch(context, issue)}}
     if release_worktree:
         result["release"] = _release_ticket_worktree(root, context, issue)
-    if _config(root, context).get("tracker") == "gitlab":
-        mode = (_config(root, context).get("feature-closeout") or {}).get("mode")
+    if config.get("tracker") == "gitlab":
+        mode = (config.get("feature-closeout") or {}).get("mode")
         result["target_cas_merge"] = "not-supported-by-official-provider-api"
         if mode == "cooperative-ci":
             result["server_enforcement"] = "not-server-enforced"
@@ -1466,7 +1604,7 @@ def _resume_ticket(context, root, context_path, issue, journal, expected, prefli
     return result
 
 
-def _reconcile_ticket_locked(context, root, source_path, issue, journal, *, release_worktree: bool = False):
+def _reconcile_ticket_locked(context, root, source_path, issue, journal, *, release_worktree: bool = False, config=None):
     _validate_operation_journal(journal.data)
     if journal.operation_id != _operation_id(context):
         if _is_unlanded_ticket_journal(root, context, journal):
@@ -1475,43 +1613,45 @@ def _reconcile_ticket_locked(context, root, source_path, issue, journal, *, rele
                 reason="superseded stale unlanded ticket journal after context refresh",
                 superseded_by=_operation_id(context),
             )
-            preflight = _preflight(context, root, issue)
+            preflight = _preflight(context, root, issue, config=config)
             effective = preflight["effective"]
             fresh_journal, fresh_expected = _journal(
                 effective, source_path, expected_merge_tree=preflight["expected_merge_tree"])
             return _resume_ticket(effective, root, source_path, issue, fresh_journal,
-                                  fresh_expected, preflight, release_worktree=release_worktree)
+                                  fresh_expected, preflight, release_worktree=release_worktree,
+                                  config=preflight["config"])
         raise DeliveryError("journal operation does not match frozen context")
     _, expected = _journal(context, source_path)
     saved_merge_expected = {step["id"]: step for step in journal.steps}.get("merge", {}).get("expected")
     if isinstance(saved_merge_expected, dict) and saved_merge_expected.get("source_head"):
         expected = dict(expected, **saved_merge_expected)
     return _resume_ticket(context, root, source_path, issue, journal, expected,
-                          release_worktree=release_worktree)
+                          release_worktree=release_worktree, config=config)
 
 
-def _merge_ticket_locked(context, root, source_path, issue):
+def _merge_ticket_locked(context, root, source_path, issue, *, config=None):
     path = _operation_path(source_path)
     if path.exists():
         existing = _module("state_store").OperationJournal.load(path)
         return _reconcile_ticket_locked(context, root, source_path, issue, existing,
-                                        release_worktree=False)
-    preflight = _preflight(context, root, issue)
+                                        release_worktree=False, config=config)
+    preflight = _preflight(context, root, issue, config=config)
     effective = preflight["effective"]
     journal, expected = _journal(effective, source_path,
                                  expected_merge_tree=preflight["expected_merge_tree"])
     return _resume_ticket(effective, root, source_path, issue, journal, expected, preflight,
-                          release_worktree=False)
+                          release_worktree=False, config=preflight["config"])
 
 
 def merge(context_path) -> dict:
     context, root, source_path, issue = _load_context(context_path)
-    tracker = _config(root, context).get("tracker")
+    config = _config(root, context)
+    tracker = config.get("tracker")
     if tracker == "local":
         with _target_merge_lock(root, context["target_branch"]):
-            result = _merge_ticket_locked(context, root, source_path, issue)
+            result = _merge_ticket_locked(context, root, source_path, issue, config=config)
     else:
-        result = _merge_ticket_locked(context, root, source_path, issue)
+        result = _merge_ticket_locked(context, root, source_path, issue, config=config)
     result["release"] = _release_ticket_worktree(root, context, issue)
     return result
 
@@ -1650,13 +1790,14 @@ def _supersede_pending_feature_journal(integ, existing, new_operation_id, *, new
     if existing.state not in ("running", "completed"):
         raise DeliveryError("only an unmerged pending feature operation can be superseded")
     steps = {step["id"]: step for step in existing.steps}
-    if existing.state == "completed" or steps["merge"]["status"] == "done" or "merge_commit" in (steps["merge"].get("observed") or {}):
+    merge_step = steps.get("merge") or {}
+    if existing.state == "completed" or merge_step.get("status") == "done" or "merge_commit" in (merge_step.get("observed") or {}):
         raise DeliveryError("already merged feature operation cannot be superseded")
     if new_operation_id == existing.operation_id:
         raise DeliveryError("identical operation ID does not require supersede")
     history = integ / "superseded"
     old_id = existing.operation_id
-    old_cand_sha = (steps["authorize"].get("expected") or {}).get("candidate_sha256")
+    old_cand_sha = ((steps.get("authorize") or {}).get("expected") or {}).get("candidate_sha256")
     if old_cand_sha is None:
         reason = "pending operation replaced before merge"
     elif new_candidate_sha256 is not None and old_cand_sha != new_candidate_sha256:
@@ -1708,9 +1849,11 @@ def _feature_journal(integ, operation_id, candidate, strategy, evidence):
     return journal, expected
 
 
-def _verify_feature_result(main_repo, candidate, merge_commit, strategy):
-    if _oid(main_repo, "HEAD") != merge_commit:
-        raise DeliveryError("main HEAD is not the exact feature merge transaction")
+def _verify_feature_result(main_repo, candidate, merge_commit, strategy, *, allow_descendant=False):
+    main_head = _oid(main_repo, "HEAD")
+    if main_head != merge_commit:
+        if not (allow_descendant and _git(main_repo, "merge-base", "--is-ancestor", merge_commit, main_head, check=False).returncode == 0):
+            raise DeliveryError("main HEAD is not the exact feature merge transaction")
     parents = _git(main_repo, "rev-list", "--parents", "-n", "1", merge_commit).stdout.split()[1:]
     expected = [candidate["main_head"], candidate["candidate"]] if strategy == "no-ff" else [candidate["main_head"]]
     if parents != expected:
@@ -1767,7 +1910,8 @@ def _validate_feature_resume_identity(candidate, candidate_repo, main_repo, jour
         raise DeliveryError("candidate merge_operation does not belong to this journal")
     main_head = _oid(main_repo, "HEAD")
     if main_head not in (expected["main_before"], merge_commit):
-        raise DeliveryError("main HEAD is neither frozen main_before nor this exact merge; refusing cross-operation resume")
+        if not (merge_commit and _git(main_repo, "merge-base", "--is-ancestor", merge_commit, main_head, check=False).returncode == 0):
+            raise DeliveryError("main HEAD is neither frozen main_before nor this exact merge; refusing cross-operation resume")
     if steps["authorize"]["status"] == "done":
         payload = steps["authorize"]["observed"]["authorization"]
         recomputed = _feature_operation_id(_candidate_without_merge_record(candidate), payload.get("online_proof"),
@@ -1836,7 +1980,8 @@ def _resume_feature(candidate, fdir, integ, candidate_repo, main_repo, strategy,
     verify_expected = dict(expected, merge_commit=merge_commit)
     if steps["verify"]["status"] != "done":
         journal.advance("verify", expected=verify_expected)
-        observed = fresh_feature_observed or _verify_feature_result(main_repo, candidate, merge_commit, strategy)
+        observed = fresh_feature_observed or _verify_feature_result(
+            main_repo, candidate, merge_commit, strategy, allow_descendant=True)
         journal.advance("verify", expected=verify_expected, observed=observed)
         steps = {step["id"]: step for step in journal.steps}
     if steps["record"]["status"] != "done":
@@ -2044,13 +2189,20 @@ class MergeRequestAdapter:
 
 class GiteaMRAdapter(MergeRequestAdapter):
     def find(self, source_branch, target_branch, source_sha=None):
-        values = self.api.get_json(self.api.repo_path + "/pulls", query={"state": "all", "limit": 50})
-        if not isinstance(values, list):
-            raise DeliveryError("Gitea MR discovery response is not an array")
-        matches = [item for item in values if isinstance(item, dict)
-                   and (item.get("head") or {}).get("ref") == source_branch
-                   and (item.get("base") or {}).get("ref") == target_branch
-                   and (source_sha is None or (item.get("head") or {}).get("sha") == source_sha)]
+        matches = []
+        for page in range(1, 21):
+            values = self.api.get_json(self.api.repo_path + "/pulls",
+                                       query={"state": "all", "limit": 50, "page": page})
+            if not isinstance(values, list):
+                raise DeliveryError("Gitea MR discovery response is not an array")
+            matches.extend(
+                item for item in values if isinstance(item, dict)
+                and (item.get("head") or {}).get("ref") == source_branch
+                and (item.get("base") or {}).get("ref") == target_branch
+                and (source_sha is None or (item.get("head") or {}).get("sha") == source_sha)
+            )
+            if len(values) < 50:
+                break
         if len(matches) != 1:
             raise DeliveryError("expected exactly one Gitea MR for frozen source/target/SHA; found %d" % len(matches))
         return str(matches[0].get("number", matches[0].get("id")))
@@ -2160,6 +2312,7 @@ def discover_operations(repo, operation_id=None) -> dict:
     paths.update(artifact_scope.scoped_glob(root, "integration/**/delivery-promote.json"))
     paths.update(artifact_scope.scoped_glob(root, "integration/**/delivery-promote-*.json"))
     operations = []
+    cached_worktrees = None
     for path in sorted(paths):
         try:
             if ".superseded." in path.name:
@@ -2191,7 +2344,9 @@ def discover_operations(repo, operation_id=None) -> dict:
                 recovery = {"candidate_path": str(candidate), "main_repo": str(root)}
                 try:
                     value = _load_json_strict(candidate)
-                    matches = [entry["path"] for entry in _worktrees(root)
+                    if cached_worktrees is None:
+                        cached_worktrees = _worktrees(root)
+                    matches = [entry["path"] for entry in cached_worktrees
                                if entry["branch"] == "refs/heads/" + value["integration_branch"]]
                     if len(matches) == 1:
                         recovery["candidate_repo"] = str(matches[0])

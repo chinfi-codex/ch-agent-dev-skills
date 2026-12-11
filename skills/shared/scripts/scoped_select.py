@@ -134,6 +134,11 @@ class Graph:
         self.parse_errors = {}
         for rel in files:
             self._scan(rel)
+        self.reverse = {}
+        for src, dsts in self.edges.items():
+            for dst in dsts:
+                if src != dst:
+                    self.reverse.setdefault(dst, set()).add(src)
 
     def _targets(self, dotted):
         found = set()
@@ -164,11 +169,17 @@ class Graph:
             self.parse_errors[rel] = type(exc).__name__
             return
         deps = self.edges[rel]
+        Import = ast.Import
+        ImportFrom = ast.ImportFrom
+        Call = ast.Call
+        Constant = ast.Constant
+        index = self.index
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
+            ntype = type(node)
+            if ntype is Import:
                 for alias in node.names:
                     deps |= self._targets(alias.name)
-            elif isinstance(node, ast.ImportFrom):
+            elif ntype is ImportFrom:
                 if node.level:
                     deps |= self._relative(rel, node.level, node.module or '')
                     for alias in node.names:
@@ -176,12 +187,17 @@ class Graph:
                                                '.'.join(filter(None, [node.module, alias.name])))
                 elif node.module:
                     deps |= self._targets(node.module)
+                    mod = node.module
                     for alias in node.names:
-                        deps |= self.index.get(f'{node.module}.{alias.name}', set())
-            elif isinstance(node, ast.Call):
+                        hits = index.get(f'{mod}.{alias.name}')
+                        if hits:
+                            deps |= hits
+            elif ntype is Call:
                 self._call(rel, node, deps)
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                deps |= self._script_ref(node.value)
+            elif ntype is Constant:
+                val = node.value
+                if type(val) is str and len(val) <= 300 and (val.endswith('.py') or val.endswith('.sh')):
+                    deps |= self._script_ref(val)
         deps.discard(rel)
 
     def _call(self, rel, node, deps):
@@ -208,11 +224,8 @@ class Graph:
         return set(hits)
 
     def reverse_closure(self, seeds):
-        reverse = {}
-        for src, dsts in self.edges.items():
-            for dst in dsts:
-                reverse.setdefault(dst, set()).add(src)
         seen, stack = set(seeds), list(seeds)
+        reverse = self.reverse
         while stack:
             for parent in reverse.get(stack.pop(), ()):
                 if parent not in seen:
@@ -221,18 +234,24 @@ class Graph:
         return seen
 
     def incoming(self, rel):
-        return any(rel in dsts for src, dsts in self.edges.items() if src != rel)
+        return bool(self.reverse.get(rel))
 
 
-def text_matches(repo, test_dir, tests, changed_rel):
+def text_matches(repo, test_dir, tests, changed_rel, text_cache=None):
     needles = [Path(changed_rel).name]
     parent = Path(changed_rel).parent.name
     if parent not in GENERIC_DIRS:
         needles.append(parent)
+    patterns = [re.compile(r'(?<![\w.-])' + re.escape(n) + r'(?![\w-])') for n in needles]
     hit = []
     for name in tests:
-        text = (repo / test_dir / name).read_text(encoding='utf-8', errors='replace')
-        if any(re.search(r'(?<![\w.-])' + re.escape(n) + r'(?![\w-])', text) for n in needles):
+        if text_cache is not None and name in text_cache:
+            text = text_cache[name]
+        else:
+            text = (repo / test_dir / name).read_text(encoding='utf-8', errors='replace')
+            if text_cache is not None:
+                text_cache[name] = text
+        if any(pat.search(text) for pat in patterns):
             hit.append(name)
     return hit
 
@@ -467,21 +486,26 @@ def select(repo, changed, scan_roots=('tools', 'skills'), test_dir='tools/tests'
     """返回选择结果字典（不执行）。"""
     repo = Path(repo).resolve()
     test_dir_norm = str(test_dir).strip('/').replace('\\', '/') or 'tools/tests'
-    files = scan_files(repo, scan_roots)
-    graph = Graph(repo, files)
     raw_helpers = load_helper_tests(categories_path or (repo / 'tools' / 'test_categories.yaml'))
     helpers = {_normalize_test_name(h, test_dir_norm) for h in raw_helpers if h}
     tests = [t for t in test_files(repo, test_dir_norm) if t not in helpers]
     test_set = set(tests)
     test_rels = {f'{test_dir_norm}/{t}' if test_dir_norm != '.' else t for t in tests}
     dir_map = load_dir_map(map_path or (repo / 'dev' / 'scoped-map.yaml'))
+    # Defer/skip full-repo AST graph construction when no existing .py file changed.
+    graph = None
+    if any(rel.endswith('.py') and (repo / rel).is_file() for rel in changed):
+        files = scan_files(repo, scan_roots)
+        if any(rel in files for rel in changed if rel.endswith('.py')):
+            graph = Graph(repo, files)
     direct, seeds, text, mapped, reasons = set(), set(), {}, {}, []
     uncertain = []
+    test_text_cache = {}
     for rel in changed:
         path = repo / rel
         if rel in test_rels:
             direct.add(Path(rel).name)
-        if rel in graph.edges:
+        if graph is not None and rel in graph.edges:
             seeds.add(rel)
         elif rel not in test_rels:
             hits = dir_map_matches(dir_map, rel)
@@ -504,34 +528,40 @@ def select(repo, changed, scan_roots=('tools', 'skills'), test_dir='tools/tests'
             elif rel in IGNORE_EXACT or rel.startswith(IGNORE_PREFIX):
                 pass
             else:
-                for name in text_matches(repo, test_dir_norm, tests, rel):
+                for name in text_matches(repo, test_dir_norm, tests, rel, text_cache=test_text_cache):
                     text.setdefault(name, []).append(rel)
                 # Text matching is a hint, never proof of complete coverage.
                 uncertain.append(f'{rel}: 静态图外且未命中 dir-map' + ('（已删除）' if not path.exists() else ''))
         if rel.endswith('.py') and not path.is_file():
             uncertain.append(f'{rel}: 已删除代码')
-    closure = graph.reverse_closure(seeds)
+    closure = graph.reverse_closure(seeds) if (graph is not None and seeds) else set()
     by_import = {Path(r).name for r in closure if r in test_rels}
     selected = sorted(direct | by_import | set(mapped) | set(text))
-    unreferenced = sorted(s for s in seeds if s not in test_rels and not graph.incoming(s))
-    enumerable = not uncertain and not graph.parse_errors
+    unreferenced = sorted(s for s in seeds if s not in test_rels and not graph.incoming(s)) if graph is not None else []
+    parse_errors = graph.parse_errors if graph is not None else {}
+    dynamic_sites = graph.dynamic if graph is not None else {}
+    enumerable = not uncertain and not parse_errors
     reasons.extend(uncertain)
-    if graph.parse_errors:
-        reasons.append('源码解析失败：' + '、'.join(sorted(graph.parse_errors)))
-    covered = set(test_rels)
-    stack = list(test_rels)
-    while stack:
-        for dependency in graph.edges.get(stack.pop(), ()):
-            if dependency not in covered:
-                covered.add(dependency)
-                stack.append(dependency)
-    uncovered = sorted(seeds - covered)
+    if parse_errors:
+        reasons.append('源码解析失败：' + '、'.join(sorted(parse_errors)))
+    if graph is not None and seeds:
+        covered = set(test_rels)
+        stack = list(test_rels)
+        edges = graph.edges
+        while stack:
+            for dependency in edges.get(stack.pop(), ()):
+                if dependency not in covered:
+                    covered.add(dependency)
+                    stack.append(dependency)
+        uncovered = sorted(seeds - covered)
+    else:
+        uncovered = []
     if uncovered:
         enumerable = False
         reasons.append('代码变更没有可证明的测试覆盖：' + '、'.join(uncovered))
-    if unreferenced and graph.dynamic:
+    if unreferenced and dynamic_sites:
         enumerable = False
-        sites = sorted(graph.dynamic)
+        sites = sorted(dynamic_sites)
         reasons.append('变更模块无静态入边，且仓库存在无法静态确定目标的动态加载点：'
                        + '、'.join(unreferenced) + ' ← 动态点位于 ' + '、'.join(sites[:8]))
     if not selected:
@@ -547,7 +577,7 @@ def select(repo, changed, scan_roots=('tools', 'skills'), test_dir='tools/tests'
                         if k not in by_import and k not in direct},
             'text_match': {k: sorted(v) for k, v in sorted(text.items())
                            if k not in by_import and k not in direct and k not in mapped},
-            'dynamic_sites': {k: v for k, v in sorted(graph.dynamic.items())}}
+            'dynamic_sites': {k: v for k, v in sorted(dynamic_sites.items())}}
 
 
 def run_tests(repo, test_dir, names, jobs, timeout):

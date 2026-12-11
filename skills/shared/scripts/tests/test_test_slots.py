@@ -43,27 +43,30 @@ class SlotsTest(unittest.TestCase):
             encoding="utf-8")
 
     def cli(self, *args):
-        return subprocess.run([sys.executable, str(SCRIPT), *args], env=self.env,
+        return subprocess.run([sys.executable, "-IB", str(SCRIPT), *args], env=self.env,
                               capture_output=True, text=True, timeout=120)
 
     def spawn(self, label, want, sleep_s, extra=()):
         child = CHILD % (label, label)
         env = dict(self.env, MARKER=str(self.marker))
         return subprocess.Popen(
-            [sys.executable, str(SCRIPT), "run", "--want", str(want), "--label", label,
-             *extra, "--", sys.executable, "-c", child, str(sleep_s)],
+            [sys.executable, "-IB", str(SCRIPT), "run", "--want", str(want), "--label", label,
+             *extra, "--", sys.executable, "-IB", "-c", child, str(sleep_s)],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     def wait_holder(self, label, timeout=15):
-        """轮询 status 直到 label 出现在持有者里（确保其已占槽后再继续）。"""
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            r = self.cli("status", "--json")
-            self.assertEqual(r.returncode, 0, r.stderr)
-            holders = json.loads(r.stdout)["holders"]
-            if any(h["label"] == label for h in holders):
+        """轮询锁目录直到 label 出现在持有者里（确保其已占槽后再继续）。"""
+        if str(SCRIPT.parent) not in sys.path:
+            sys.path.insert(0, str(SCRIPT.parent))
+        import test_slots
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with test_slots.AllocLock(self.dir):
+                holders, _ = test_slots._gc_and_list(self.dir)
+            if any(h.get("label") == label for h in holders):
                 return holders
-            time.sleep(0.2)
+            time.sleep(0.02)
         self.fail(f"{label} 未在 {timeout}s 内成为持有者")
 
     def sweep_events(self):
@@ -82,7 +85,7 @@ class SlotsTest(unittest.TestCase):
 
     def test_concurrency_limits(self):
         """5 个 run --want 6（total=8, max-runs=2）：任意时刻套数 ≤ 2 且 worker 总和 ≤ 8，全部最终成功。"""
-        procs = [self.spawn(f"t{i}", 6, 1.5) for i in range(5)]
+        procs = [self.spawn(f"t{i}", 6, 0.15) for i in range(5)]
         for p in procs:
             _, err = p.communicate(timeout=120)
             self.assertEqual(p.returncode, 0, err)
@@ -94,9 +97,9 @@ class SlotsTest(unittest.TestCase):
 
     def test_partial_grant_floor_one(self):
         """A 拿走 6/8 后，B --want 6 只能拿 2（少拿但不少于 1）。"""
-        a = self.spawn("big", 6, 4)
+        a = self.spawn("big", 6, 0.4)
         self.wait_holder("big")
-        b = self.spawn("small", 6, 0.1)
+        b = self.spawn("small", 6, 0.05)
         _, berr = b.communicate(timeout=60)
         self.assertEqual(b.returncode, 0, berr)
         a.communicate(timeout=60)
@@ -115,21 +118,21 @@ class SlotsTest(unittest.TestCase):
         a.stderr.close()
         r = self.cli("status", "--json")  # status 顺带回收
         self.assertEqual(json.loads(r.stdout)["holders"], [])
-        b = self.spawn("next", 8, 0.1, extra=("--queue-timeout", "10"))
+        b = self.spawn("next", 8, 0.05, extra=("--queue-timeout", "10"))
         _, berr = b.communicate(timeout=60)
         self.assertEqual(b.returncode, 0, berr)
 
     def test_queue_timeout(self):
-        """total=4 max-runs=1 被占满时，--queue-timeout 2 的排队者以 75 退出并给出说明。"""
+        """total=4 max-runs=1 被占满时，--queue-timeout 0.4 的排队者以 75 退出并给出说明。"""
         self.write_budget(total=4, max_runs=1, queue_timeout=60)
-        a = self.spawn("holder", 4, 5)
+        a = self.spawn("holder", 4, 0.55)
         self.wait_holder("holder")
-        t0 = time.time()
-        b = self.spawn("late", 4, 0.1, extra=("--queue-timeout", "2"))
+        t0 = time.monotonic()
+        b = self.spawn("late", 4, 0.05, extra=("--queue-timeout", "0.25"))
         _, berr = b.communicate(timeout=60)
         self.assertEqual(b.returncode, 75, berr)
         self.assertIn("queue-timeout", berr)  # 给出排队超时说明而非静默等待
-        self.assertGreaterEqual(time.time() - t0, 1.5)
+        self.assertGreaterEqual(time.monotonic() - t0, 0.2)
         a.communicate(timeout=60)
 
     def test_budget_roundtrip_and_default_want(self):
@@ -139,8 +142,8 @@ class SlotsTest(unittest.TestCase):
         st = json.loads(self.cli("status", "--json").stdout)
         self.assertEqual(st["budget"], {"total": 6, "max-runs": 3, "queue-timeout": 30})
         p = subprocess.Popen(
-            [sys.executable, str(SCRIPT), "run", "--label", "dw", "--",
-             sys.executable, "-c", CHILD % ("dw", "dw"), "0.2"],
+            [sys.executable, "-IB", str(SCRIPT), "run", "--label", "dw", "--",
+             sys.executable, "-IB", "-c", CHILD % ("dw", "dw"), "0.05"],
             env=dict(self.env, MARKER=str(self.marker)),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         _, err = p.communicate(timeout=60)
@@ -244,6 +247,58 @@ class SlotsTest(unittest.TestCase):
             os.close(holder_fd)
             if holder_path.exists():
                 holder_path.unlink()
+
+    def test_signal_exit_posix_initial_load_sample_popen_oserror_and_fifo(self):
+        """负信号码转 128+sig；短运行采样 load-peak；Popen OSError 释放槽位；FIFO 排队不插队。"""
+        sys.path.insert(0, str(SCRIPT.parent))
+        import argparse
+        import fcntl
+        from unittest import mock
+        import test_slots
+
+        # 1. Child killed by SIGTERM -> POSIX exit code 128 + 15 = 143, and initial load sampled (>0 on POSIX or mocked).
+        sig_res = self.cli(
+            "run", "--want", "2", "--label", "sig", "--",
+            sys.executable, "-IB", "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)",
+        )
+        self.assertEqual(sig_res.returncode, 128 + signal.SIGTERM, sig_res.stderr)
+        self.assertIn(f"exit={128 + signal.SIGTERM}", sig_res.stderr)
+
+        # 2. Popen PermissionError releases held lock instead of leaking slot.
+        with mock.patch.dict(os.environ, {"AGENT_DEV_SLOTS_DIR": str(self.dir)}):
+            with mock.patch("subprocess.Popen", side_effect=PermissionError("not executable")):
+                rc = test_slots.cmd_run(argparse.Namespace(want=2, label="perm", queue_timeout=5, cmd=["/nonexec"]))
+        self.assertEqual(rc, 126)
+        self.assertEqual(json.loads(self.cli("status", "--json").stdout)["holders"], [])
+
+        # 3. Initial load sample records non-zero load even for an instant command (<5s).
+        with mock.patch.dict(os.environ, {"AGENT_DEV_SLOTS_DIR": str(self.dir)}):
+            with mock.patch("os.getloadavg", return_value=(3.4, 2.0, 1.0)):
+                stderr_buf = []
+                with mock.patch("builtins.print", side_effect=lambda *a, **kw: stderr_buf.append(" ".join(map(str, a)))):
+                    rc2 = test_slots.cmd_run(argparse.Namespace(
+                        want=1, label="fast", queue_timeout=5,
+                        cmd=[sys.executable, "-IB", "-c", "pass"],
+                    ))
+        self.assertEqual(rc2, 0)
+        self.assertTrue(any("load-peak=3.4" in line for line in stderr_buf), stderr_buf)
+
+        # 4. FIFO: an earlier live waiter prevents a later caller from jumping the queue.
+        earlier_path = self.dir / "wait-000000000001.lock"
+        earlier_fd = os.open(earlier_path, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(earlier_fd, fcntl.LOCK_EX)
+            test_slots._write_meta(earlier_fd, {"pid": os.getpid(), "label": "first", "want": 1, "since": time.time() - 10.0})
+            held, grant, _ = test_slots.acquire(
+                self.dir, {"total": 4, "max-runs": 1, "queue-timeout": 5},
+                want=1, label="latecomer", cmd_str="true", timeout=0.08,
+            )
+            self.assertIsNone(held)
+            self.assertEqual(grant, 0)
+        finally:
+            os.close(earlier_fd)
+            if earlier_path.exists():
+                earlier_path.unlink()
 
 
 if __name__ == "__main__":

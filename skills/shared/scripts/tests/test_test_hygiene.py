@@ -636,6 +636,41 @@ class TestHygieneEngineTest(unittest.TestCase):
         payload_bad = json.loads(cli_bad.stdout)
         self.assertTrue(any("forbidden name pattern" in i["msg"] for i in payload_bad["items"]), payload_bad["items"])
 
+    def test_candidate_hygiene_batches_blobs_parses_quarantine_once_and_checks_untracked_dev_dest_on_head(self):
+        from unittest import mock
+
+        # Untracked/gitignored local dev/ ticket referenced by quarantine destination.
+        (self.repo / ".gitignore").write_text("dev/\n", encoding="utf-8")
+        dev_issue = self.repo / "dev" / "features" / "m" / "f" / "issues" / "issue-003.md"
+        dev_issue.parent.mkdir(parents=True)
+        dev_issue.write_text("---\nissue-id: issue-003\nstatus: done\n---\n# Done\n", encoding="utf-8")
+        qpath = self.repo / "tests" / "test_quarantine.yaml"
+        qpath.write_text(
+            "failures:\n"
+            "  - name: tests/unit/test_order.py\n"
+            "    signature: AssertionError: local-dev\n"
+            "    owner: alice\n"
+            "    destination: dev/features/m/f/issues/issue-003.md\n"
+            "    registered-at: 2026-12-09\n",
+            encoding="utf-8",
+        )
+        head_q = self._commit("add quarantine pointing to gitignored dev ticket")
+        today = _dt.date(2026, 12, 10)
+        policy = make_policy(**{"quarantine-file": "tests/test_quarantine.yaml"})
+
+        # 1. When candidate == HEAD, untracked dev/ destination with status: done is detected,
+        #    and parse_quarantine_entries is called only once for candidate (not twice for file+diff).
+        with mock.patch.object(th, "parse_quarantine_entries", wraps=th.parse_quarantine_entries) as spy_parse:
+            res = th.check_candidate_hygiene(self.repo, self.base, head_q, [], policy, today=today)
+        self.assertEqual(spy_parse.call_count, 1)
+        self.assertTrue(any(i["level"] == "FAIL" and "already done" in i["msg"] for i in res["items"]), res["items"])
+
+        # 2. When inspecting an older non-HEAD commit, local working-tree untracked dev/ file is NOT consulted.
+        (self.repo / "README.md").write_text("advance head\n", encoding="utf-8")
+        self._commit("move HEAD past head_q")
+        older_items = th.check_quarantine_file(self.repo, head_q, "tests/test_quarantine.yaml", 14, today=today)
+        self.assertEqual([i for i in older_items if i["level"] == "FAIL"], [], older_items)
+
     def test_parse_quarantine_supports_zero_indent_sequences_and_wrapped_scalars(self):
         yaml_text = (
             "generated: 2026-12-01\n"
@@ -670,6 +705,32 @@ class TestHygieneEngineTest(unittest.TestCase):
         self.assertEqual(entries[0]["signature"], "AssertionError long message wrapped onto second line")
         self.assertEqual(entries[0]["labels"], ["flaky", "env"])
         self.assertEqual(entries[1]["name"], "another_test.py")
+
+    def test_git_read_blobs_handles_missing_paths_with_blob_keyword_spaces_unicode_and_newline(self):
+        (self.repo / "tests" / "unit" / "space file.py").write_text("SPACE = 1\n", encoding="utf-8")
+        (self.repo / "tests" / "unit" / "中文测试.py").write_text("CN = '你好'\n", encoding="utf-8")
+        (self.repo / "tests" / "unit" / "ok.py").write_text("OK = True\n", encoding="utf-8")
+        head = self._commit("add space and unicode test files")
+
+        specs = [
+            (head, "dir/my blob 100.py"),
+            (head, "dir/my blob 5"),
+            (head, "tests/unit/ok.py"),
+            (head, "tests/unit/space file.py"),
+            (head, "tests/unit/中文测试.py"),
+            (head, "tests/unit"),  # tree object -> None without desynchronizing stream
+            (head, "missing\nline.py"),  # newline falls back safely to _git_blob -> None
+            (head, "tests/unit/test_legacy.py"),
+        ]
+        blobs = th._git_read_blobs(self.repo, specs)
+        self.assertIsNone(blobs[(head, "dir/my blob 100.py")])
+        self.assertIsNone(blobs[(head, "dir/my blob 5")])
+        self.assertEqual(blobs[(head, "tests/unit/ok.py")], "OK = True\n")
+        self.assertEqual(blobs[(head, "tests/unit/space file.py")], "SPACE = 1\n")
+        self.assertEqual(blobs[(head, "tests/unit/中文测试.py")], "CN = '你好'\n")
+        self.assertIsNone(blobs[(head, "tests/unit")])
+        self.assertIsNone(blobs[(head, "missing\nline.py")])
+        self.assertEqual(blobs[(head, "tests/unit/test_legacy.py")], "assert True\n")
 
 
 if __name__ == "__main__":

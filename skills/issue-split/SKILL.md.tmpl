@@ -94,7 +94,7 @@ allowed-tools:
 python3 ../shared/scripts/feature_closeout.py validate-plan --feature-dir <campaign 目录>
 python3 ../shared/scripts/ticket_context.py check-plan --issue <任一票> --repo <项目根>
 ```
-（若 spec 3.2 含规则变更，另跑只读 `arch_check.py validate`。）
+（若 spec 3.2 含规则变更，另跑只读 `arch_check.py validate --repo <项目根> --worktree --rules docs/ARCH-CHECK.json`。）
 
 用大白话一次呈现全部票清单、依赖顺序、「需求点 → 票 / DoD」覆盖表、测试资产净变化摘要（取 `check-plan` 的 `test_plan_summary`：常驻新增/修改/删除/临时及净增文件数）与功能验收分工摘要（AI 自动 / AI 执行人复核 / 纯人工各几条），按「提问格式」请用户确认。未获确认不发布。
 

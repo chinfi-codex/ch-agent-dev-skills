@@ -52,4 +52,4 @@ allowed-tools:
 - 覆盖信息列实际读取的关键文件、调查范围与限制，不逐文件记录无关阅读过程。
 - 默认只返回对话结果；供 `/tech-spec` 使用时可直接提供现状事实、约束和未知，纳入 spec 2.1。仅提供 feature-module/slug 不自动触发独立报告。
 - 调用方明确要求归档（包括 tech-spec 为复杂或可复用调查选择归档）时，按 `shared/templates/how-report.md` 写入 `dev/features/<feature-module>/<feature-slug>/campaigns/<campaign-id>/research/<topic>-how-YYYY-MM-DD.md`，章节按需保留。
-- 归档记录 source HEAD、相关文件/符号及工作区未提交差异。复用按同一问题与范围、相关实现/依赖/契约是否变化判断；HEAD 不同不自动失效，HEAD 相同也须检查未提交变化。只补查受变化影响的链路，保留复核依据。
+- 归档记录 source HEAD、相关文件/符号及工作区未提交差异（本 skill 默认不含 Bash 权限：优先由调用方透传 HEAD 与工作区差异，或只读解析 `.git/HEAD` 及对应 ref 文件；无法执行 `git diff` 时显式标注「未验证工作区未提交变更」，不得编造 commit hash）。复用按同一问题与范围、相关实现/依赖/契约是否变化判断；HEAD 不同不自动失效，HEAD 相同也须检查未提交变化。只补查受变化影响的链路，保留复核依据。

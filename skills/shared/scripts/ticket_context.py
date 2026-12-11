@@ -66,7 +66,7 @@ import agents_config
 from globmatch import is_concrete_path, match_any
 import json_schema
 import shared_common
-from state_store import atomic_json_write
+from state_store import FileLock, atomic_json_write, atomic_write
 from process_check import InputError as PlanInputError
 
 
@@ -143,6 +143,28 @@ _MUTABLE_ISSUE_FIELDS = {
 }
 
 
+def _parse_frontmatter_text(source: Path, text: str) -> Tuple[Dict[str, Any], int]:
+    match = re.match(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", text, re.S)
+    if not match:
+        raise ContextError("%s lacks valid frontmatter" % source)
+    try:
+        return agents_config.parse_yaml_subset(match.group(1)), match.end()
+    except agents_config.ConfigError as exc:
+        raise ContextError(str(exc))
+
+
+def _immutable_issue_material_from_parts(source: Path, text: str, frontmatter: Dict[str, Any],
+                                         body_offset: Optional[int] = None) -> Dict[str, Any]:
+    if body_offset is None:
+        match = re.match(r"\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|$)", text, re.S)
+        if not match:
+            raise ContextError("%s lacks valid frontmatter" % source)
+        body_offset = match.end()
+    immutable = {key: value for key, value in frontmatter.items() if key not in _MUTABLE_ISSUE_FIELDS}
+    return {"schema": "agent-dev.ticket-requirement/v1",
+            "frontmatter": immutable, "body": text[body_offset:]}
+
+
 def immutable_issue_material(issue_path: Any) -> Dict[str, Any]:
     """Return requirement semantics, excluding only delivery/publication state.
 
@@ -153,15 +175,10 @@ def immutable_issue_material(issue_path: Any) -> Dict[str, Any]:
     source = Path(issue_path)
     try:
         text = source.read_text(encoding="utf-8")
-        frontmatter = agents_config.read_frontmatter(source)
-    except (OSError, UnicodeError, agents_config.ConfigError) as exc:
+    except (OSError, UnicodeError) as exc:
         raise ContextError("cannot read immutable issue content %s: %s" % (source, exc))
-    match = re.match(r"\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|$)", text, re.S)
-    if not match:
-        raise ContextError("%s lacks valid frontmatter" % source)
-    immutable = {key: value for key, value in frontmatter.items() if key not in _MUTABLE_ISSUE_FIELDS}
-    return {"schema": "agent-dev.ticket-requirement/v1",
-            "frontmatter": immutable, "body": text[match.end():]}
+    frontmatter, body_offset = _parse_frontmatter_text(source, text)
+    return _immutable_issue_material_from_parts(source, text, frontmatter, body_offset=body_offset)
 
 
 def issue_content_hash(issue_path: Any) -> str:
@@ -287,11 +304,8 @@ def _parse_issue_with_text(path: Any) -> Dict[str, Any]:
         text = source.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         raise ContextError("cannot read ticket %s: %s" % (source, exc))
-    try:
-        frontmatter = agents_config.read_frontmatter(source)
-    except agents_config.ConfigError as exc:
-        raise ContextError(str(exc))
-    return {"frontmatter": frontmatter, "dod": parse_dod(text), "text": text}
+    frontmatter, body_offset = _parse_frontmatter_text(source, text)
+    return {"frontmatter": frontmatter, "dod": parse_dod(text), "text": text, "body_offset": body_offset}
 
 
 def parse_issue(path: Any) -> Dict[str, Any]:
@@ -419,48 +433,61 @@ def _verify_issue_slice(issue_text: str, spec: Path, spec_relative: str, scope: 
         raise ContextError("cannot read spec for slice verification: %s" % exc)
 
 
-def create_context(issue_path: Any, repo: Any, output_path: Any = None, *, primary_repo: Any = None) -> Dict[str, Any]:
+def create_context(issue_path: Any, repo: Any, output_path: Any = None, *,
+                   primary_repo: Any = None, preloaded: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Freeze a ticket from a worktree while keeping all dev artifacts in the primary checkout.
 
     ``repo`` supplies source/target Git OIDs. ``primary_repo`` supplies the issue,
     spec, config and output boundary; it defaults to ``repo`` for ordinary callers.
     This distinction is required when <worktree>/dev is a symlink to <primary>/dev.
     """
+    pre = preloaded or {}
     root = _repo_root(repo)
     primary = _repo_root(primary_repo) if primary_repo is not None else root
-    issue, issue_relative = _inside(primary, issue_path, "issue")
-    try:
-        issue_text = issue.read_text(encoding="utf-8")
-        issue_hash = issue_content_hash(issue)
-    except (OSError, UnicodeError) as exc:
-        raise ContextError("cannot read issue: %s" % exc)
-    parsed = parse_issue(issue)
+    if "issue" in pre and "issue_relative" in pre:
+        issue, issue_relative = pre["issue"], pre["issue_relative"]
+    else:
+        issue, issue_relative = _inside(primary, issue_path, "issue")
+    parsed = pre["parsed"] if "parsed" in pre else _parse_issue_with_text(issue)
+    issue_text = parsed["text"]
     frontmatter = parsed["frontmatter"]
+    issue_hash = pre["issue_hash"] if "issue_hash" in pre else _sha256_bytes(_canonical(_immutable_issue_material_from_parts(
+        issue, issue_text, frontmatter, body_offset=parsed["body_offset"])))
     issue_id = frontmatter.get("issue-id")
     if not isinstance(issue_id, str) or not re.fullmatch(r"issue-[0-9]+[a-z]?", issue_id):
         raise ContextError("ticket frontmatter has invalid/missing issue-id")
-    config, config_relative = _inside(primary, "dev/agents-config.md", "agents-config")
-    try:
-        config_data = agents_config.load(config)
-        config_bytes = config.read_bytes()
-    except (agents_config.ConfigError, OSError) as exc:
-        raise ContextError("invalid agents config: %s" % exc)
+    if "config_data" in pre and "config_bytes" in pre and "config_relative" in pre:
+        config_data = pre["config_data"]
+        config_bytes = pre["config_bytes"]
+        config_relative = pre["config_relative"]
+    else:
+        config, config_relative = _inside(primary, "dev/agents-config.md", "agents-config")
+        try:
+            config_data = agents_config.load(config)
+            config_bytes = config.read_bytes()
+        except (agents_config.ConfigError, OSError) as exc:
+            raise ContextError("invalid agents config: %s" % exc)
     feature_dir = issue.parent.parent
     _validate_scope(feature_dir, frontmatter)
     feature_relative = feature_dir.resolve().relative_to(primary).as_posix()
-    spec = _find_spec(frontmatter, issue_text, primary, feature_dir)
-    spec_relative = spec.relative_to(primary).as_posix()
-    target = target_branch(config_data, frontmatter, feature_dir)
+    if "spec" in pre and "spec_relative" in pre and "spec_bytes" in pre:
+        spec, spec_relative, spec_bytes = pre["spec"], pre["spec_relative"], pre["spec_bytes"]
+    else:
+        spec = _find_spec(frontmatter, issue_text, primary, feature_dir)
+        spec_relative = spec.relative_to(primary).as_posix()
+        spec_bytes = spec.read_bytes()
+    target = pre["target"] if "target" in pre else target_branch(config_data, frontmatter, feature_dir)
     source_head = _oid(root, "HEAD")
     target_commit = _oid(root, "refs/heads/" + target)
     base = _git(root, "merge-base", target_commit, source_head)
     if not _OID.fullmatch(base):
         raise ContextError("merge-base did not return a full Git OID")
     source_tree = _oid(root, source_head, tree=True)
-    scope = _scope(frontmatter, "declared-scope")
+    scope = pre["scope"] if "scope" in pre else _scope(frontmatter, "declared-scope")
     if not scope:
         raise ContextError("declared-scope must be non-empty when freezing a ticket")
-    _verify_issue_slice(issue_text, spec, spec_relative, scope)
+    if not pre.get("slice_verified"):
+        _verify_issue_slice(issue_text, spec, spec_relative, scope)
     dod = parsed["dod"]
     context: Dict[str, Any] = {
         "schema": CONTEXT_SCHEMA,
@@ -478,14 +505,17 @@ def create_context(issue_path: Any, repo: Any, output_path: Any = None, *, prima
         "hashes": {
             "issue": issue_hash,
             "dod": _sha256_bytes(_canonical(dod)),
-            "spec": _sha256_bytes(spec.read_bytes()),
+            "spec": _sha256_bytes(spec_bytes),
             "config": _sha256_bytes(config_bytes),
         },
         "dod": dod,
     }
-    stack_base, _ = artifact_scope.checked_stack_base(
-        primary, feature_dir, target=target, main_branch=config_data["main-branch"],
-    )
+    if "stack_base" in pre:
+        stack_base = pre["stack_base"]
+    else:
+        stack_base, _ = artifact_scope.checked_stack_base(
+            primary, feature_dir, target=target, main_branch=config_data["main-branch"],
+        )
     if stack_base is not None:
         context["stack_base"] = stack_base
     context["gate2_context_digest"] = context_digest(context)
@@ -506,11 +536,17 @@ def _reject_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     return result
 
 
+def _reject_constant(value: str) -> None:
+    raise ContextError("non-finite JSON constant: %s" % value)
+
+
 def _load_context(path: Any, candidate: bool = False) -> Dict[str, Any]:
     """Load a context without trusting handwritten or partially valid JSON."""
     source = Path(path)
     try:
-        context = json.loads(source.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys)
+        context = json.loads(source.read_text(encoding="utf-8"),
+                             object_pairs_hook=_reject_duplicate_keys,
+                             parse_constant=_reject_constant)
     except ContextError:
         raise
     except (OSError, UnicodeError, ValueError) as exc:
@@ -554,8 +590,10 @@ def load_archived_config(feature_dir: Any, sha: str) -> Tuple[Path, Dict[str, An
     if _sha256_bytes(data) != sha:
         raise ContextError("config snapshot digest mismatch")
     try:
-        receipt = json.loads(receipt_path.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys)
-    except (ValueError, UnicodeError) as exc:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"),
+                             object_pairs_hook=_reject_duplicate_keys,
+                             parse_constant=_reject_constant)
+    except (ValueError, UnicodeError, ContextError) as exc:
         raise ContextError("invalid config snapshot receipt: %s" % exc)
     if (not isinstance(receipt, dict) or receipt.get("sha256") != sha
             or receipt.get("size") != len(data) or not isinstance(receipt.get("source_path"), str)):
@@ -576,20 +614,21 @@ def archive_config(feature_dir: Any, source: Any, expected_sha: str) -> Dict[str
     agents_config.load(source)
     if source.read_bytes() != data:
         raise ContextError("source config changed during validation")
-    if snapshot.exists() and snapshot.read_bytes() != data:
-        raise ContextError("config snapshot conflicts with existing bytes")
     receipt = {"source_path": str(source), "sha256": expected_sha, "size": len(data)}
-    if receipt_path.exists():
-        load_archived_config(feature_dir, expected_sha)
-        return json.loads(receipt_path.read_text(encoding="utf-8"))
     snapshot.parent.mkdir(exist_ok=True)
-    if not snapshot.exists():
-        with snapshot.open("xb") as stream:
-            stream.write(data)
-    with receipt_path.open("x", encoding="utf-8") as stream:
-        json.dump(receipt, stream, ensure_ascii=False, indent=2, sort_keys=True)
-        stream.write("\n")
-    load_archived_config(feature_dir, expected_sha)
+    lock_path = snapshot.parent.parent / ".config-snapshots.lock"
+    with FileLock(lock_path):
+        if snapshot.exists() and snapshot.read_bytes() != data:
+            raise ContextError("config snapshot conflicts with existing bytes")
+        if receipt_path.exists():
+            load_archived_config(feature_dir, expected_sha)
+            return json.loads(receipt_path.read_text(encoding="utf-8"),
+                              object_pairs_hook=_reject_duplicate_keys,
+                              parse_constant=_reject_constant)
+        if not snapshot.exists():
+            atomic_write(snapshot, data, mode=0o644)
+        atomic_json_write(receipt_path, receipt, mode=0o644)
+        load_archived_config(feature_dir, expected_sha)
     return receipt
 
 
@@ -738,19 +777,22 @@ def check_plan(issue_path: Any, repo: Any, *, primary_repo: Any = None) -> Dict[
         visited.add(ident)
     for ident in sorted(group):
         visit(ident)
-    def reaches(start, target, seen=None):
-        if start == target:
-            return True
-        seen = set() if seen is None else seen
-        if start in seen or start not in group:
-            return False
-        seen.add(start)
-        return any(reaches(dep, target, seen) for dep in dependencies.get(start, []))
+    reachable: Dict[str, set] = {}
+    for start in group:
+        seen = {start}
+        stack = [dep for dep in dependencies.get(start, []) if dep in group]
+        while stack:
+            node = stack.pop()
+            if node not in seen:
+                seen.add(node)
+                stack.extend(dep for dep in dependencies.get(node, []) if dep in group and dep not in seen)
+        reachable[start] = seen
     identifiers = sorted(group)
     for index, left in enumerate(identifiers):
+        left_reach = reachable[left]
         for right in identifiers[index + 1:]:
             overlap = any(_scopes_overlap(a, b) for a in scopes.get(left, []) for b in scopes.get(right, []))
-            if overlap and not reaches(left, right) and not reaches(right, left):
+            if overlap and right not in left_reach and left not in reachable[right]:
                 errors.append("%s and %s have overlapping scope but no serial blocked-by path" % (left, right))
     try:
         import feature_closeout

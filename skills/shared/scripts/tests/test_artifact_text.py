@@ -54,5 +54,27 @@ class ArtifactTextTests(unittest.TestCase):
                                    'output': 'new.md', 'replacements': edits})
             self.assertFalse((self.root / 'new.md').exists())
 
+    def test_bundle_caches_per_file_reads_and_validates_mismatched_second_hash(self):
+        from unittest import mock
+        import artifact_text as at
+        with mock.patch.object(at, 'source', wraps=at.source) as spy:
+            result = bundle(self.root, {
+                'sources': [
+                    dict(self.item, start=1, end=1),
+                    dict(self.item, start=3, end=3),
+                ]
+            })
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(len(result['sources']), 2)
+        self.assertEqual(result['sources'][0]['text'], '约束\r\n')
+        self.assertEqual(result['sources'][1]['text'], '边界\r\n')
+        with self.assertRaisesRegex(ValueError, 'hash mismatch'):
+            bundle(self.root, {
+                'sources': [
+                    dict(self.item, start=1, end=1),
+                    dict(self.item, start=2, end=2, sha256='0' * 64),
+                ]
+            })
+
 if __name__ == '__main__':
     unittest.main()

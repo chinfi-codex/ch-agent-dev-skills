@@ -1184,6 +1184,89 @@ class CandidateVerificationTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("no commands re-executed", out)
 
+    def test_medium_assertion_re_env_skip_placeholder_fast_cache_and_internal_symlink(self):
+        # #31: ASSERTION_RE must reject SyntaxError/TypeError/ImportError while accepting real assertion failures.
+        for non_assertion in (
+            "SyntaxError: expected ':'",
+            "TypeError: expected str, bytes or os.PathLike object, not int",
+            "ImportError: failed to load module foo",
+            "ModuleNotFoundError: No module named 'foo'",
+        ):
+            with self.subTest(reject=non_assertion):
+                self.assertIsNone(vi.ASSERTION_RE.search(non_assertion))
+        for real_assertion in (
+            "AssertionError: mismatch",
+            "FAILED tests/test_a.py::test_x",
+            "FAIL: test_x (__main__.T)",
+            "E       assert 1 == 2",
+            "Expected: 2\nReceived: 1",
+            "expect(result).toBe(2)",
+            "assertion failed: left == right",
+        ):
+            with self.subTest(accept=real_assertion):
+                self.assertIsNotNone(vi.ASSERTION_RE.search(real_assertion))
+
+        # #32: env-skip must reject items=[] and disallow when gate-scope.env-skip is False.
+        empty_env_rec = {
+            "id": "DoD-1", "kind": "dod", "command": "pytest", "cwd": str(self.root),
+            "expected_exit": 0, "expected_output": "", "started": False, "pass": False,
+            "status": "env-skip", "gating": False, "skip_proof": {"kind": "env-skip", "items": []},
+        }
+        self.assertTrue(vi.record_semantic_errors(empty_env_rec, b"ENV_SKIP missing=\n"))
+        task_disallowed = {
+            "id": "DoD-1", "kind": "dod", "command": "pytest", "cwd": ".",
+            "expected_exit": 0, "expected_output": "", "environment": ["API_KEY"],
+            "non_gating": False, "env_skip_allowed": False,
+        }
+        valid_env_rec = dict(empty_env_rec, skip_proof={"kind": "env-skip", "items": ["API_KEY"]})
+        shape_errs = vi._task_shape_errors(valid_env_rec, task_disallowed, self.root)
+        self.assertTrue(any("disallowed" in e for e in shape_errs), shape_errs)
+        task_allowed = dict(task_disallowed, env_skip_allowed=True)
+        empty_shape_errs = vi._task_shape_errors(empty_env_rec, task_allowed, self.root)
+        self.assertTrue(any("env-skip basis" in e for e in empty_shape_errs), empty_shape_errs)
+
+        # #33: shell redirection '< in > out' is not a placeholder; 'pytest -m "not full"' is allowed;
+        #      cache key differentiates env-skip; _clone_cached_record resets test_paths and selector.
+        self.assertEqual(
+            vi._fast_command({"quality-gate": {"fast": "python3 run.py < in.txt > out.txt"}}),
+            "python3 run.py < in.txt > out.txt",
+        )
+        with self.assertRaisesRegex(vi.VerificationError, "placeholder"):
+            vi._fast_command({"quality-gate": {"fast": "pytest -q <相关测试文件>"}})
+        vi._reject_out_of_ticket_scope({"id": "fast", "kind": "fast", "command": 'pytest -m "not full"'})
+        vi._reject_out_of_ticket_scope({"id": "fast", "kind": "fast", "command": 'pytest -m "not full and not slow"'})
+        with self.assertRaises(vi.VerificationError):
+            vi._reject_out_of_ticket_scope({"id": "fast", "kind": "fast", "command": "pytest full"})
+
+        before = {"head": "a" * 40, "tree": "b" * 40}
+        t_true = dict(task_allowed, id="DoD-1", test_paths=["tests/a.py"], selector="TestA::test_1")
+        t_false = dict(task_disallowed, id="DoD-2", test_paths=["tests/b.py"])
+        self.assertNotEqual(
+            vi._task_cache_key(before, self.root, t_true),
+            vi._task_cache_key(before, self.root, t_false),
+        )
+        with tempfile.TemporaryDirectory() as tmp_impl:
+            impl = Path(tmp_impl)
+            cached = {"id": "DoD-1", "runner": "supervisor", "attempt": 1,
+                      "test_paths": ["tests/a.py"], "selector": "TestA::test_1"}
+            cloned = vi._clone_cached_record(cached, b"ok\n", task=t_false,
+                                             runner="supervisor", impl_dir=impl, generation="g1")
+            self.assertEqual(cloned["test_paths"], ["tests/b.py"])
+            self.assertNotIn("selector", cloned)
+
+            # #35: internal symlink inside impl_dir is rejected BEFORE .resolve().
+            target = impl / "raw" / "g1" / "real.log"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"real\n")
+            link = impl / "raw" / "g1" / "link.log"
+            link.symlink_to(target)
+            with self.assertRaisesRegex(vi.VerificationError, "symlink"):
+                vi._resolve_raw(impl / "verification-implementer.json", "raw/g1/link.log")
+            dir_link = impl / "raw" / "alias_dir"
+            dir_link.symlink_to(impl / "raw" / "g1")
+            with self.assertRaisesRegex(vi.VerificationError, "symlink"):
+                vi._artifact_path(impl, "raw/alias_dir/real.log")
+
 
 if __name__ == "__main__":
     unittest.main()

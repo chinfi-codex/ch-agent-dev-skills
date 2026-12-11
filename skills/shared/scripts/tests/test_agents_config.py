@@ -426,6 +426,57 @@ quoted: 'it''s # fine'  # comment outside quotes
         with self.assertRaisesRegex(ac.ConfigError, "repository-relative"):
             ac.validate_config(bad_path)
 
+    def test_scope_production_exclude_not_shadowed_and_conflict_even_with_default(self):
+        # scope.production-exclude alone must NOT be shadowed by default top-level production-exclude
+        # and must stay idempotent under repeated validate_config calls.
+        cfg = fixture()
+        cfg["verify-policy"]["scope"] = {"mode": "strict", "production-exclude": ["custom/**"]}
+        validated = ac.validate_config(cfg)
+        self.assertNotIn("production-exclude", validated["verify-policy"])
+        self.assertEqual(validated["verify-policy"]["scope"]["production-exclude"], ["custom/**"])
+        self.assertEqual(ac.validate_config(validated)["verify-policy"]["scope"]["production-exclude"], ["custom/**"])
+
+        # Setting BOTH top-level production-exclude (even equal to default!) and scope.production-exclude must fail.
+        both = fixture()
+        both["verify-policy"]["production-exclude"] = list(ac._VERIFY_DEFAULTS["production-exclude"])
+        both["verify-policy"]["scope"] = {"mode": "strict", "production-exclude": ["custom/**"]}
+        with self.assertRaisesRegex(ac.ConfigError, "cannot both be set"):
+            ac.validate_config(both)
+
+    def test_valid_glob_trailing_slash_charclass_and_repository_validation(self):
+        # Trailing '/' directory glob allowed; inverted ']a[' and empty '[]'/'[!]' rejected.
+        ok = fixture()
+        ok["verify-policy"]["deny"] = ["secrets/", "a[0-9]*.key", "b[!0-9].env"]
+        self.assertEqual(ac.validate_config(ok)["verify-policy"]["deny"][0], "secrets/")
+
+        for bad_glob in ("]a[", "a[]", "a[!]", "secrets//", "/", "a]b[c"):
+            candidate = fixture()
+            candidate["verify-policy"]["deny"] = [bad_glob]
+            with self.subTest(bad_glob=bad_glob), self.assertRaises(ac.ConfigError):
+                ac.validate_config(candidate)
+
+        # ci.repository and pr.repository must be owner/repo (or group/sub/repo), no '..' or missing '/'.
+        for bad_repo in ("single-repo", "owner/../repo", "owner/repo/", "/owner/repo",
+                         "owner//repo", "owner/./repo", "owner/repo?x=1", "owner/repo#frag"):
+            with self.subTest(ci_repo=bad_repo):
+                c_ci = fixture()
+                c_ci["feature-closeout"]["ci"]["repository"] = bad_repo
+                with self.assertRaisesRegex(ac.ConfigError, "owner/repository"):
+                    ac.validate_config(c_ci)
+            with self.subTest(pr_repo=bad_repo):
+                c_pr = fixture()
+                c_pr["feature-closeout"] = {
+                    "mode": "pr", "ci": None,
+                    "pr": {"provider": "gitea", "base-url": "https://git.example.com", "repository": bad_repo},
+                }
+                with self.assertRaisesRegex(ac.ConfigError, "owner/repository"):
+                    ac.validate_config(c_pr)
+
+        # Nested GitLab group/subgroup/project remains valid.
+        ok_nested = fixture()
+        ok_nested["feature-closeout"]["ci"]["repository"] = "org/sub-group/project"
+        self.assertEqual(ac.validate_config(ok_nested)["feature-closeout"]["ci"]["repository"], "org/sub-group/project")
+
 
 if __name__ == "__main__":
     unittest.main()

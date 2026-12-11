@@ -117,6 +117,32 @@ class HumanDecisionV2Test(unittest.TestCase):
         )
         self.assertEqual(chk2.returncode, 0)
 
+    def test_close_legacy_v1_rejects_none_answer_and_locks_mutations(self):
+        # 1. close() can close a legacy v1 active decision packet so it no longer blocks.
+        d = self.repo / "dev" / "features" / "mod" / "demo" / "campaigns" / "2026-12-02-r1" / "decisions"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "legacy-v1.json").write_text(json.dumps({
+            "schema": "ch-agent.human-decision/v1",
+            "id": "legacy-v1",
+            "status": "waiting",
+            "scope": {"feature": "mod/demo", "campaign": "2026-12-02-r1", "issue": "issue-001"},
+        }), encoding="utf-8")
+        self.assertEqual(len(hd.active_for_issue(self.repo, self.feature, "issue-001")), 1)
+        closed = hd.close(self.repo, "legacy-v1", outcome="cancelled", note="retired legacy", feature=self.feature)
+        self.assertEqual(closed["status"], "closed")
+        self.assertEqual(len(hd.active_for_issue(self.repo, self.feature, "issue-001")), 0)
+
+        # 2. answer(selected=None) or blank string must raise ValidationError instead of writing "None".
+        pkt = hd.ask(
+            self.repo, self.feature, issue="issue-001", kind="scope",
+            question="Pick one?", options=[{"id": "a", "label": "A"}, {"id": "b", "label": "B"}],
+            reason="Need human choice.",
+        )
+        with self.assertRaises(hd.ValidationError):
+            hd.answer(self.repo, pkt["id"], selected=None, feature=self.feature)
+        with self.assertRaises(hd.ValidationError):
+            hd.answer(self.repo, pkt["id"], selected="   ", feature=self.feature)
+
 
 if __name__ == "__main__":
     unittest.main()

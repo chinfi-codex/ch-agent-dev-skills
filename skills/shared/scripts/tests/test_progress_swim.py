@@ -429,6 +429,56 @@ class SwimFixture(unittest.TestCase):
             self.assertEqual(p["stats"]["developing_features"], 1)
             self.assertEqual(p["stats"]["issues"], 1)
 
+    def test_build_tree_payload_nested_branch_ancestry_and_find_ticket_fast_path(self):
+        import subprocess
+        from unittest import mock
+
+        def git(*args):
+            return subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True, text=True)
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@t")
+        git("config", "user.name", "t")
+        (self.repo / "base.txt").write_text("base\n", encoding="utf-8")
+        git("add", "base.txt")
+        git("commit", "-q", "-m", "init")
+
+        # Integration branch -> issue-001 -> issue-002 ancestry chain
+        git("checkout", "-q", "-b", "feat/需求甲")
+        (self.repo / "integ.txt").write_text("integ\n", encoding="utf-8")
+        git("add", "integ.txt")
+        git("commit", "-q", "-m", "integ")
+        wt_integ = self.repo / ".worktrees" / "integ"
+        git("checkout", "-q", "-b", "feat/需求甲-issue-001")
+        (self.repo / "i1.txt").write_text("i1\n", encoding="utf-8")
+        git("add", "i1.txt")
+        git("commit", "-q", "-m", "i1")
+        git("checkout", "-q", "-b", "feat/需求甲-issue-002")
+        (self.repo / "i2.txt").write_text("i2\n", encoding="utf-8")
+        git("add", "i2.txt")
+        git("commit", "-q", "-m", "i2")
+        git("checkout", "-q", "main")
+        git("worktree", "add", "-q", str(wt_integ), "feat/需求甲")
+
+        write_issue(self.repo, "模块A", "需求甲", "issue-001", "一", "merged")
+        write_issue(self.repo, "模块A", "需求甲", "issue-002", "二", "in-progress")
+
+        payload = progress.build_tree_payload(self.repo, 30)
+        tree = payload["tree"]
+        integ_idx = next(i for i, n in enumerate(tree) if n.get("kind") == "branch" and n.get("name") == "feat/需求甲")
+        t2_idx = next(i for i, n in enumerate(tree) if n.get("kind") == "ticket" and n.get("id") == "issue-002")
+        self.assertGreater(t2_idx, integ_idx)
+        self.assertGreater(len(tree[t2_idx]["prefix"]), len(tree[integ_idx]["prefix"]))
+
+        # find_ticket fast path loads ONLY the target feature dir when given exact .md path
+        issue_md = self.repo / "dev" / "features" / "模块A" / "需求甲" / "issues" / "issue-002-二.md"
+        with mock.patch.object(progress, "load_issues", wraps=progress.load_issues) as spy_load:
+            found = progress.find_ticket(self.repo, str(issue_md))
+        self.assertIsNotNone(found)
+        self.assertEqual(found["id"], "issue-002")
+        self.assertEqual(spy_load.call_count, 1)
+        self.assertEqual(spy_load.call_args.kwargs.get("with_probe"), False)
+
 
 if __name__ == "__main__":
     unittest.main()

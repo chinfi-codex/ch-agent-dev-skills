@@ -681,6 +681,38 @@ cases:
         good_dir_sibling = tc.check_plan(self.issue, self.root)
         self.assertTrue(good_dir_sibling["ok"], good_dir_sibling["errors"])
 
+    def test_load_context_rejects_nan_archive_config_concurrent_atomic_and_single_issue_read(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+
+        # 1. _load_context rejects NaN / Infinity.
+        nan_path = self.feature / "impl/issue-001/nan-context.json"
+        nan_path.parent.mkdir(parents=True, exist_ok=True)
+        nan_path.write_text('{"schema": "agent-dev.ticket-context/v4", "bad": NaN}\n', encoding="utf-8")
+        with self.assertRaisesRegex(tc.ContextError, "non-finite JSON"):
+            tc.load_context(nan_path)
+
+        # 2. Concurrent archive_config calls succeed atomically without FileExistsError.
+        cfg_path = self.root / "dev/agents-config.md"
+        cfg_sha = hashlib.sha256(cfg_path.read_bytes()).hexdigest()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            receipts = list(pool.map(lambda _: tc.archive_config(self.feature, cfg_path, cfg_sha), range(4)))
+        self.assertEqual(len(receipts), 4)
+        self.assertTrue(all(r["sha256"] == cfg_sha for r in receipts))
+
+        # 3. create_context reads issue.md only once (no redundant frontmatter/hash re-reads).
+        issue_resolved = self.issue.resolve()
+        reads = []
+        real_read_text = Path.read_text
+        def counting_read_text(p, *args, **kwargs):
+            if p.resolve() == issue_resolved:
+                reads.append(p)
+            return real_read_text(p, *args, **kwargs)
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=counting_read_text):
+            ctx = tc.create_context(self.issue, self.root)
+        self.assertEqual(ctx["issue_id"], "issue-001")
+        self.assertEqual(len(reads), 1, f"expected 1 read of issue.md, got {len(reads)}")
+
 
 class RepoRootCacheTest(unittest.TestCase):
     def setUp(self):

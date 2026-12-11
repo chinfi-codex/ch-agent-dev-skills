@@ -13,9 +13,12 @@ const fragmentMap: Record<string, string> = {
   TOKEN_DISCIPLINE: "token-discipline.md",
   PREAMBLE: "preamble.md",
   CAMPAIGN_CONTEXT: "campaign-context.md",
+  CAMPAIGN_CONTEXT_DOC: "campaign-context-doc.md",
   MODE_GUARD: "mode-guard.md",
+  MODE_GUARD_DOC: "mode-guard-doc.md",
   ASK_FORMAT: "ask-format.md",
   COMPLETION_STATUS: "completion-status.md",
+  COMPLETION_STATUS_DOC: "completion-status-doc.md",
   ARTIFACT_PATHS: "artifact-paths.md",
   DOC_WRITING_RULES: "doc-writing-rules.md",
   REVIEW_METHOD: "review-method.md",
@@ -33,6 +36,7 @@ const fragmentMap: Record<string, string> = {
 };
 
 const templatesDir = join(rootDir, "shared", "templates");
+const referencesDir = join(rootDir, "shared", "references");
 
 const generatedNotice = [
   "<!-- AUTO-GENERATED from SKILL.md.tmpl -->",
@@ -90,13 +94,18 @@ function findSkillDirs(): string[] {
     });
 }
 
-function validateTemplateRefs(rendered: string, skillName: string): void {
+function validateTemplateRefs(rendered: string, skillDir: string, skillName: string): void {
   const fragmentRefs = rendered.match(/shared\/fragments\/[\w.-]+\.md/g) ?? [];
   for (const ref of new Set(fragmentRefs)) {
-    statSync(join(fragmentsDir, ref.split("/").pop()!));
+    const filename = ref.split("/").pop() ?? "";
+    try {
+      statSync(join(fragmentsDir, filename));
+    } catch {
+      throw new Error(`${skillName}: referenced fragment not found: ${ref}`);
+    }
   }
-  const refs = rendered.match(/shared\/templates\/[\w.-]+\.(?:md|html)/g) ?? [];
-  for (const ref of new Set(refs)) {
+  const templateRefs = rendered.match(/shared\/templates\/[\w.-]+\.(?:md|html|ya?ml)/g) ?? [];
+  for (const ref of new Set(templateRefs)) {
     const filename = ref.split("/").pop() ?? "";
     try {
       statSync(join(templatesDir, filename));
@@ -104,7 +113,26 @@ function validateTemplateRefs(rendered: string, skillName: string): void {
       throw new Error(`${skillName}: referenced template not found: ${ref}`);
     }
   }
+  const sharedRefMatches = rendered.match(/shared\/references\/[\w./-]+\.(?:md|json|ya?ml)/g) ?? [];
+  for (const ref of new Set(sharedRefMatches)) {
+    const rel = ref.slice("shared/references/".length);
+    try {
+      statSync(join(referencesDir, rel));
+    } catch {
+      throw new Error(`${skillName}: referenced shared reference not found: ${ref}`);
+    }
+  }
+  const localRefMatches = rendered.match(/(?<![/\w.-])references\/[\w./-]+\.(?:md|json|ya?ml)/g) ?? [];
+  for (const ref of new Set(localRefMatches)) {
+    try {
+      statSync(join(skillDir, ref));
+    } catch {
+      throw new Error(`${skillName}: referenced local reference not found: ${ref}`);
+    }
+  }
 }
+
+const docOnlyProductSkills = new Set(["pd-plan", "prd", "pd-review", "ceo-office", "issue"]);
 
 function validateSkillContract(template: string, skillName: string): void {
   if (skillName === "issue-split") {
@@ -123,6 +151,14 @@ function validateSkillContract(template: string, skillName: string): void {
   }
   if (skillName === "implement" && template.includes("{{SUPERVISION_LOOP}}")) {
     throw new Error(`${skillName}: implement must use focused execution contracts, not the supervisor loop`);
+  }
+  if (docOnlyProductSkills.has(skillName)) {
+    if (!template.includes("{{MODE_GUARD_DOC}}")) {
+      throw new Error(`${skillName}: Bash-less product skill must use {{MODE_GUARD_DOC}}`);
+    }
+    if (template.includes("{{MODE_GUARD}}") || template.includes("{{CAMPAIGN_CONTEXT}}")) {
+      throw new Error(`${skillName}: Bash-less product skill must not inject dev-stage {{MODE_GUARD}} or {{CAMPAIGN_CONTEXT}}`);
+    }
   }
 }
 
@@ -143,7 +179,7 @@ function main(): void {
     const skillName = skillDir.split(/[\\/]/).pop() ?? skillDir;
     validateSkillContract(template, skillName);
     const rendered = prependNotice(renderTemplate(template, fragments));
-    validateTemplateRefs(rendered, templatePath);
+    validateTemplateRefs(rendered, skillDir, templatePath);
     if (checkOnly) {
       let current = "";
       try {

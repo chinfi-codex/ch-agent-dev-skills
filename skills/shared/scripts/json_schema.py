@@ -20,10 +20,12 @@ implementation; consumers must not add keywords without extending this module.
 from __future__ import annotations
 
 import datetime as _datetime
+import functools
 import json
+import math
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 
 class SchemaError(ValueError):
@@ -46,7 +48,64 @@ def _is_int(value: Any) -> bool:
 
 
 def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _is_raw_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _primitive_unique_key(value: Any) -> Optional[Tuple[str, Any]]:
+    """Hashable bucket key preserving JSON equality (bool != int, 1 == 1.0)."""
+    if value is None:
+        return ("none", None)
+    if isinstance(value, bool):
+        return ("bool", value)
+    if isinstance(value, str):
+        return ("str", value)
+    if _is_number(value):
+        return ("num", value)
+    return None
+
+
+@functools.lru_cache(maxsize=512)
+def _compile_ecma_pattern(pattern: str) -> "re.Pattern[str]":
+    """Compile a JSON Schema regex pattern so '$' anchors match end-of-string (not before trailing '\\n')."""
+    out: List[str] = []
+    in_class = False
+    escaped = False
+    index = 0
+    length = len(pattern)
+    while index < length:
+        ch = pattern[index]
+        if escaped:
+            out.append(ch)
+            escaped = False
+        elif ch == "\\":
+            out.append(ch)
+            escaped = True
+        elif in_class:
+            out.append(ch)
+            if ch == "]":
+                in_class = False
+        elif ch == "[":
+            out.append(ch)
+            in_class = True
+            # Handle leading '^' and literal ']' as first char inside character class.
+            nxt = index + 1
+            if nxt < length and pattern[nxt] == "^":
+                out.append("^")
+                nxt += 1
+            if nxt < length and pattern[nxt] == "]":
+                out.append("]")
+                nxt += 1
+            index = nxt - 1
+        elif ch == "$":
+            out.append(r"\Z")
+        else:
+            out.append(ch)
+        index += 1
+    return re.compile("".join(out))
 
 
 def _json_equal(left: Any, right: Any) -> bool:
@@ -88,8 +147,8 @@ def _non_negative_int(schema: Dict[str, Any], key: str, where: str) -> None:
         raise SchemaError("%s.%s must be a non-negative integer" % (where, key))
 
 
-def _check_schema(schema: Any, where: str = "$schema") -> None:
-    """Eagerly check the complete schema, including unused definitions/branches."""
+def _check_schema(schema: Any, where: str = "$schema", root_defs: Optional[Set[str]] = None) -> None:
+    """Eagerly check the complete schema, including unused definitions/branches and $ref targets."""
     if isinstance(schema, bool):
         return
     if not isinstance(schema, dict):
@@ -98,12 +157,22 @@ def _check_schema(schema: Any, where: str = "$schema") -> None:
     if unknown:
         raise SchemaError("%s uses unsupported keyword(s): %s" % (where, ", ".join(unknown)))
 
+    definitions = schema.get("definitions", {})
+    if not isinstance(definitions, dict):
+        raise SchemaError("%s.definitions must be an object" % where)
+    if root_defs is None:
+        root_defs = set(definitions)
+
     if "$ref" in schema:
         ref = schema["$ref"]
         if not isinstance(ref, str) or not ref.startswith("#"):
             raise SchemaError("%s.$ref must be a local reference" % where)
-        if ref != "#" and not re.match(r"^#/definitions/[^/]+$", ref):
+        if ref != "#" and not re.match(r"^#/definitions/[^/]+\Z", ref):
             raise SchemaError("%s.$ref only supports # or #/definitions/<name>" % where)
+        if ref != "#":
+            target = ref[len("#/definitions/"):]
+            if target not in root_defs:
+                raise SchemaError("unresolved local $ref: %s" % ref)
 
     if "type" in schema:
         kind = schema["type"]
@@ -119,7 +188,7 @@ def _check_schema(schema: Any, where: str = "$schema") -> None:
     for name, child in properties.items():
         if not isinstance(name, str):
             raise SchemaError("%s.properties keys must be strings" % where)
-        _check_schema(child, "%s.properties.%s" % (where, name))
+        _check_schema(child, "%s.properties.%s" % (where, name), root_defs)
 
     if "required" in schema:
         required = schema["required"]
@@ -133,24 +202,33 @@ def _check_schema(schema: Any, where: str = "$schema") -> None:
     if additional is not _MISSING and not isinstance(additional, (bool, dict)):
         raise SchemaError("%s.additionalProperties must be boolean or a schema" % where)
     if isinstance(additional, dict):
-        _check_schema(additional, "%s.additionalProperties" % where)
+        _check_schema(additional, "%s.additionalProperties" % where, root_defs)
 
     if "items" in schema:
-        _check_schema(schema["items"], "%s.items" % where)
+        _check_schema(schema["items"], "%s.items" % where, root_defs)
 
     if "enum" in schema:
         enum = schema["enum"]
         if not isinstance(enum, list) or not enum:
             raise SchemaError("%s.enum must be a non-empty array" % where)
-        for index, value in enumerate(enum):
-            if any(_json_equal(value, other) for other in enum[:index]):
-                raise SchemaError("%s.enum contains duplicate values" % where)
+        seen_enum_prims: Set[Tuple[str, Any]] = set()
+        seen_enum_complex: List[Any] = []
+        for value in enum:
+            pkey = _primitive_unique_key(value)
+            if pkey is not None:
+                if pkey in seen_enum_prims:
+                    raise SchemaError("%s.enum contains duplicate values" % where)
+                seen_enum_prims.add(pkey)
+            else:
+                if any(_json_equal(value, other) for other in seen_enum_complex):
+                    raise SchemaError("%s.enum contains duplicate values" % where)
+                seen_enum_complex.append(value)
 
     if "pattern" in schema:
         if not isinstance(schema["pattern"], str):
             raise SchemaError("%s.pattern must be a string" % where)
         try:
-            re.compile(schema["pattern"])
+            _compile_ecma_pattern(schema["pattern"])
         except re.error as exc:
             raise SchemaError("%s.pattern is invalid: %s" % (where, exc))
 
@@ -158,7 +236,7 @@ def _check_schema(schema: Any, where: str = "$schema") -> None:
         _non_negative_int(schema, key, where)
     for key in ("minimum", "maximum"):
         if key in schema and not _is_number(schema[key]):
-            raise SchemaError("%s.%s must be a number" % (where, key))
+            raise SchemaError("%s.%s must be a finite number" % (where, key))
     for lower, upper in (("minLength", "maxLength"), ("minItems", "maxItems"),
                          ("minimum", "maximum")):
         if lower in schema and upper in schema and schema[lower] > schema[upper]:
@@ -173,20 +251,17 @@ def _check_schema(schema: Any, where: str = "$schema") -> None:
         if not isinstance(children, list) or not children:
             raise SchemaError("%s.%s must be a non-empty array of schemas" % (where, keyword))
         for index, child in enumerate(children):
-            _check_schema(child, "%s.%s[%d]" % (where, keyword, index))
+            _check_schema(child, "%s.%s[%d]" % (where, keyword, index), root_defs)
 
     if "format" in schema:
         value = schema["format"]
         if not isinstance(value, str) or value not in _FORMATS:
             raise SchemaError("%s.format is unsupported: %r" % (where, value))
 
-    definitions = schema.get("definitions", {})
-    if not isinstance(definitions, dict):
-        raise SchemaError("%s.definitions must be an object" % where)
     for name, child in definitions.items():
         if not isinstance(name, str) or not name:
             raise SchemaError("%s.definitions keys must be non-empty strings" % where)
-        _check_schema(child, "%s.definitions.%s" % (where, name))
+        _check_schema(child, "%s.definitions.%s" % (where, name), root_defs)
 
 
 def _resolve(root: Dict[str, Any], ref: str) -> Any:
@@ -283,16 +358,20 @@ def _validate(schema: Any, instance: Any, path: str, root: Dict[str, Any],
             errors.append("%s: string is shorter than %d" % (path, schema["minLength"]))
         if "maxLength" in schema and len(instance) > schema["maxLength"]:
             errors.append("%s: string is longer than %d" % (path, schema["maxLength"]))
-        if "pattern" in schema and re.search(schema["pattern"], instance) is None:
+        if "pattern" in schema and _compile_ecma_pattern(schema["pattern"]).search(instance) is None:
             errors.append("%s: string does not match pattern %s" % (path, schema["pattern"]))
         if "format" in schema and not _format_valid(instance, schema["format"]):
             errors.append("%s: invalid %s" % (path, schema["format"]))
 
-    if _is_number(instance):
-        if "minimum" in schema and instance < schema["minimum"]:
-            errors.append("%s: number is below minimum %s" % (path, schema["minimum"]))
-        if "maximum" in schema and instance > schema["maximum"]:
-            errors.append("%s: number is above maximum %s" % (path, schema["maximum"]))
+    if _is_raw_number(instance):
+        if not math.isfinite(instance):
+            if "minimum" in schema or "maximum" in schema:
+                errors.append("%s: non-finite number %r fails range validation" % (path, instance))
+        else:
+            if "minimum" in schema and instance < schema["minimum"]:
+                errors.append("%s: number is below minimum %s" % (path, schema["minimum"]))
+            if "maximum" in schema and instance > schema["maximum"]:
+                errors.append("%s: number is above maximum %s" % (path, schema["maximum"]))
 
     if isinstance(instance, list):
         if "minItems" in schema and len(instance) < schema["minItems"]:
@@ -300,9 +379,20 @@ def _validate(schema: Any, instance: Any, path: str, root: Dict[str, Any],
         if "maxItems" in schema and len(instance) > schema["maxItems"]:
             errors.append("%s: array has more than %d items" % (path, schema["maxItems"]))
         if schema.get("uniqueItems"):
+            seen_prims: Set[Tuple[str, Any]] = set()
+            seen_complex: List[Any] = []
             for index, value in enumerate(instance):
-                if any(_json_equal(value, other) for other in instance[:index]):
-                    errors.append("%s[%d]: duplicate array item" % (path, index))
+                pkey = _primitive_unique_key(value)
+                if pkey is not None:
+                    if pkey in seen_prims:
+                        errors.append("%s[%d]: duplicate array item" % (path, index))
+                    else:
+                        seen_prims.add(pkey)
+                else:
+                    if any(_json_equal(value, other) for other in seen_complex):
+                        errors.append("%s[%d]: duplicate array item" % (path, index))
+                    else:
+                        seen_complex.append(value)
         if "items" in schema:
             for index, value in enumerate(instance):
                 errors.extend(_validate(schema["items"], value, "%s[%d]" % (path, index), root, active_refs))

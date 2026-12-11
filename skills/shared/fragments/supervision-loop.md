@@ -12,7 +12,7 @@
 4. **失败与阻塞**：同一票实现验证连续失败 2 次或命中红线/需业务拍板，走 `human-decision.md` 建决策包问人；无人值守（`unattended.md` 存在）只落盘 `open` 决策包并推进其余无依赖票。
 
 ### 2. Feature 候选收口（全票 `merged` 后执行一次）
-详细分模式步骤按仓库 `feature-closeout.mode` 仅读 `../shared/references/closeout-modes.md` 对应一节：
+详细分模式步骤按仓库 `feature-closeout.mode` 仅读 `../shared/references/closeout-modes.md` 对应一节；收口产物结构与字段规则见 `../shared/templates/feature-closeout.md`（需要远端 MR/PR 描述时见 `../shared/templates/mr-description.md`）：
 1. 在集成 worktree 同步 `main`，执行 `feature_closeout.py freeze --feature-dir <campaign> --repo <集成worktree>`（验证全票 `merged`、无活跃决策、`arch_check.py check` 依赖边界通过，生成 `candidate.json` / `acceptance-plan.json` / `review-handoff.json`）。
 2. **先执行去重候选复跑（先于评审，避免在红候选上浪费评审 token，并产出真实 `verification-supervisor.json`）**：`verify_issue.py run-candidate --candidate <candidate.json> --repo <集成worktree>`（全候选 `quality-gate.fast` 自动去重只跑 1 次；跨会话支持 `--resume` 复用已通过票；全票通过产出 `integration/[round/]candidate-verification.json` 与每票 `verification-supervisor.json`）。若任一票失败，直接建修复票合入并重跑 `freeze → run-candidate`，不启动评审。
 3. **再发起整需求独立评审（含反向需求覆盖核对）**：确认 `candidate-verification.json` 存在且 `all-passed == true` 后，派发独立 `supervisor-review` 会话执行 `/ai-review`，产出含 `## 需求覆盖核对` 的 `integration/[round/]feature-review.md` 与 `feature-review-receipt.json`（与原 `conformance-feature.md` 合二为一，不再重复独立跑第二轮反向枚举）。

@@ -116,6 +116,34 @@ class JsonSchemaTest(unittest.TestCase):
             self.assertEqual(js.load_validate(path, [1, 1]), [])
             self.assertTrue(js.load_validate(path, [1, 2]))
 
+    def test_eager_dangling_ref_trailing_newline_anchor_nan_and_fast_unique(self):
+        # 1. Eager dangling $ref fails even inside unused definitions or unvisited branches.
+        with self.assertRaisesRegex(js.SchemaError, "unresolved local \\$ref"):
+            js.validate({"definitions": {"dead": {"$ref": "#/definitions/missing"}}, "type": "object"}, {})
+        with self.assertRaisesRegex(js.SchemaError, "unresolved local \\$ref"):
+            js.validate({"anyOf": [{"type": "string"}, {"$ref": "#/definitions/nope"}]}, "ok")
+
+        # 2. '$' anchor must NOT match trailing newline; escaped \$ and [$] inside classes still work.
+        self.assertValid({"type": "string", "pattern": "^[a-z]+$"}, "abc")
+        self.assertInvalid({"type": "string", "pattern": "^[a-z]+$"}, "abc\n")
+        self.assertValid({"type": "string", "pattern": r"^\$100$"}, "$100")
+        self.assertInvalid({"type": "string", "pattern": r"^\$100$"}, "$100\n")
+        self.assertValid({"type": "string", "pattern": "^[a$]+$"}, "a$")
+
+        # 3. NaN / Infinity must be rejected by type=number AND by minimum/maximum without type.
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(bad=bad):
+                self.assertInvalid({"type": "number"}, bad)
+                self.assertInvalid({"minimum": 0, "maximum": 10}, bad)
+                with self.assertRaises(js.SchemaError):
+                    js.validate({"minimum": bad}, 1)
+
+        # 4. Fast uniqueItems preserves JSON equality: True != 1, 1 == 1.0, and handles dicts/lists & large lists.
+        self.assertValid({"type": "array", "uniqueItems": True}, [1, True, False, 0, "1", None])
+        self.assertInvalid({"type": "array", "uniqueItems": True}, [1, 1.0], "duplicate")
+        self.assertInvalid({"type": "array", "uniqueItems": True}, [{"a": 1}, {"a": 1.0}], "duplicate")
+        self.assertValid({"type": "array", "uniqueItems": True}, list(range(2000)))
+
 
 if __name__ == "__main__":
     unittest.main()

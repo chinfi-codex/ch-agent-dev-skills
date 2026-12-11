@@ -837,6 +837,68 @@ class ValidateProofInventoryTest(unittest.TestCase):
         errors = cp.validate_proof(inflated_quarantine)
         self.assertTrue(any("quarantined_n" in err for err in errors), errors)
 
+    def test_strict_json_zip_bomb_recheck_missing_event_and_gitlab_direct_artifact(self):
+        # 1. Duplicate keys & NaN rejected in verdict artifact JSON.
+        with self.assertRaisesRegex(cp.CIProofError, "duplicate JSON key"):
+            cp._verdict_from_artifact(b'{"a": 1, "a": 2}', "verdict.json")
+        with self.assertRaisesRegex(cp.CIProofError, "non-finite JSON"):
+            cp._verdict_from_artifact(b'{"a": NaN}', "verdict.json")
+
+        # 2. Streaming decompressed size cap blocks oversized ZIP entries (even under patched cap).
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("verdict.json", b'{"pad":"' + b"x" * 2048 + b'"}')
+        with mock.patch.object(cp, "MAX_JSON_BYTES", 512):
+            with self.assertRaisesRegex(cp.CIProofError, "too large"):
+                cp._verdict_from_artifact(buf.getvalue(), "verdict.json", require_zip=True)
+
+        # 3. recheck_proof raises CIProofError (not raw KeyError) when "event" is missing.
+        incomplete = self._proof()
+        del incomplete["event"]
+        with self.assertRaisesRegex(cp.CIProofError, "incomplete proof"):
+            cp.recheck_proof(incomplete)
+
+        # 4. GitLabAdapter: filters non-success jobs, tries direct single-file endpoint before artifacts.zip,
+        #    and caches protected_branches response in capabilities().
+        adapter = cp.GitLabAdapter("g/p", base_url="https://gitlab.example", token="secret")
+        calls = []
+        verdict_bytes = json.dumps(self._proof()["verdict"]).encode("utf-8")
+
+        def fake_get_json(path, *, query=None):
+            calls.append(("GET_JSON", path, query))
+            if path.endswith("/jobs"):
+                return [
+                    {"id": 1, "status": "failed", "artifacts_file": {"filename": "artifacts.zip"}},
+                    {"id": 2, "status": "success", "artifacts_file": {"filename": "artifacts.zip"}},
+                ]
+            if path == adapter.repo_path:
+                return {"permissions": {"project_access": {"access_level": 40}}, "only_allow_merge_if_pipeline_succeeds": True}
+            if path == "/api/v4/user":
+                return {"id": 1}
+            if path.endswith("/merge_requests"):
+                return []
+            if "/repository/files/" in path:
+                return {"content": "eA=="}
+            if "/protected_branches/" in path:
+                return {"name": "main", "required_status_checks": ["full"]}
+            raise AssertionError("unexpected get_json: " + path)
+
+        def fake_request(path, *, limit=cp.MAX_JSON_BYTES, **kwargs):
+            calls.append(("REQ", path, limit))
+            if path.endswith("/jobs/2/artifacts/reports/verdict.json"):
+                return verdict_bytes, "https://gitlab.example" + path
+            raise AssertionError("should not download full artifacts.zip when direct artifact succeeds: " + path)
+
+        with mock.patch.object(adapter, "get_json", side_effect=fake_get_json), \
+             mock.patch.object(adapter, "request", side_effect=fake_request):
+            verdict, meta = adapter.download_verdict("42", "reports/verdict.json")
+            self.assertEqual(meta["id"], "2")
+            self.assertEqual(verdict["ran_n"], 2)
+            cap = adapter.capabilities(workflow=".gitlab-ci.yml", branch="main", mode="server-enforced")
+            self.assertTrue(cap["ok"])
+        prot_calls = [c for c in calls if c[0] == "GET_JSON" and "/protected_branches/" in c[1]]
+        self.assertEqual(len(prot_calls), 1, calls)
+
 
 if __name__ == "__main__":
     unittest.main()
