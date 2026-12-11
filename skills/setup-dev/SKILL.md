@@ -107,7 +107,7 @@ allowed-tools:
 
 1. **Git / Tracker / OCR**：`git remote -v`、主分支名、`.gitlab-ci.yml`、`glab auth status`、`ocr --version`、`<repo>/.opencodereview/rule.json`。
 2. **项目与架构事实**：README / AGENTS.md / CLAUDE.md / 测试框架命令、`.gitignore` 是否含 `.worktrees/` 与 `dev/`、`git ls-files dev`、`docs/ARCH-CHECK.json` 与 `docs/ARCHITECTURE.md` 是否存在。
-3. **宿主与模型目录**：探测本机实际使用的宿主（`claude-code / codex / dsh`），核实精确 `model + effort` 写入 `./dev/dispatch-model-catalog.json`；检查 Claude `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` 等环境变量冲突；用 `host_adapters.py` 只读探测宿主独立会话与 worktree 能力（Orca 环境支持 `host-verified`；非 Orca 独立会话默认推荐 `session-isolated`）。
+3. **宿主与模型目录**：探测本机实际使用的宿主（`codex / claude-code / zcode / dsh / antigravity / orca`），核实精确 `model + effort` 写入 `./dev/dispatch-model-catalog.json`；检查 Claude `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` 等环境变量冲突；用 `host_adapters.py` 只读探测宿主独立会话与 worktree 能力（Orca 环境支持 `host-verified`；非 Orca 独立会话默认推荐 `session-isolated`）。
 4. **整机预算与 CI 能力**：读 `~/.cache/agent-dev/slots/budget.json`（已存在则直接镜像）；若考虑 `server-enforced`，运行 `ci_proof.py capabilities` 在线证明保护分支与 expected-SHA 能力。
 
 用大白话向用户汇报探查摘要与推荐配置草案。
@@ -130,7 +130,7 @@ allowed-tools:
    python3 ../shared/scripts/agents_config.py validate --config ./dev/agents-config.md
    python3 ../shared/scripts/dispatch_config.py validate --host <当前宿主> --config ./dev/agents-config.md --catalog ./dev/dispatch-model-catalog.json
    ```
-2. 渲染宿主原生角色：`python3 ../shared/scripts/dispatch_config.py render --config ./dev/agents-config.md --host <宿主> --output <.claude|.codex>`（拒绝覆盖不同文件时先展示差异请人确认；DSH 按目标 profile 合并）。
+2. 静态渲染宿主（`codex / claude-code / zcode / dsh`）渲染原生角色：`python3 ../shared/scripts/dispatch_config.py render --config ./dev/agents-config.md --host <宿主> --output <.claude|.codex|...>`（拒绝覆盖不同文件时先展示差异请人确认；DSH 按目标 profile 合并）。原生派发宿主（`orca / antigravity`）使用原生会话/worker 派发，不调用 `render`，仅执行 `validate` / `resolve`。
 3. 补 `.gitignore`（`.worktrees/`、`dev/`；若 `dev/` 已入库提示 `git rm -r --cached dev/`）；若 `.opencodereview/rule.json` 不存在则落种子。
 4. 仅当 `ocr.mode: ci` 时复制 `../shared/templates/gitlab-ci-ocr.yml` 至 `ci/ocr-review.gitlab-ci.yml` 并列出需人在 GitLab 后台设置的 CI 变量。
 5. 架构边界初始化：若 `docs/ARCH-CHECK.json` 不存在，运行 `python3 ../shared/scripts/arch_check.py init --repo <仓库根>`（保留已有手写 `docs/ARCHITECTURE.md` 不覆盖），并运行 `install-hook` 安装 pre-push 预警。
@@ -138,7 +138,7 @@ allowed-tools:
 
 ### Step 3：校验与收尾
 
-- 运行 `dispatch_config.py render --check` 与 `arch_check.py validate --repo <仓库根> --worktree --rules docs/ARCH-CHECK.json`。
+- 静态渲染宿主（`codex / claude-code / zcode / dsh`）运行 `python3 ../shared/scripts/dispatch_config.py render --check --config ./dev/agents-config.md --host <宿主> --output <.claude|.codex|...>`（`orca / antigravity` 跳过 `render`，改为运行 `dispatch_config.py resolve --config ./dev/agents-config.md --host <宿主> --role review`）；并运行 `python3 ../shared/scripts/arch_check.py validate --repo <仓库根> --worktree --rules docs/ARCH-CHECK.json`。
 - 用大白话向用户复述关键生效项（tracker、repo-level、fast 门、closeout 模式、模型路由与 review-trust），提示下一步运行 `/tech-spec`。`repo-level: A` 显式警示禁止 `/implement`。
 
 ## 硬约束

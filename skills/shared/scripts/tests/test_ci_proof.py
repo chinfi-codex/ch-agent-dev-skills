@@ -299,7 +299,11 @@ class CIProofFixture:
             self.fetch()
 
     def test_quarantine_requires_config_and_structured_evidence(self):
-        self.state.verdict_overrides = {"quarantined_n": 1, "quarantine_config_sha256": "a" * 64}
+        self.state.verdict_overrides = {
+            "quarantined_n": 1,
+            "quarantine_config_sha256": "a" * 64,
+            "executed": [{"id": "unit", "status": "pass"}, {"id": "known_flake", "status": "quarantined"}],
+        }
         with self.assertRaisesRegex(cp.CIProofError, "quarantine evidence"):
             self.fetch()
         self.state.verdict_overrides["quarantine"] = {"config_sha256": "a" * 64}
@@ -629,6 +633,209 @@ enforcement: %s
         with self.assertRaises(cp.CIProofError):
             self.promote()
         self.assertEqual(sh(self.repo, "rev-parse", "HEAD"), self.base_commit)
+
+
+class GiteaWorkflowMatchingTest(unittest.TestCase):
+    """Offline/sandbox-safe unit tests for GiteaAdapter._workflow_visible & _normalize_run."""
+
+    def _adapter(self, workflows, run_payload=None):
+        calls = []
+
+        class MockGiteaAdapter(cp.GiteaAdapter):
+            def get_json(self, path, *, query=None):
+                calls.append(path)
+                if path.endswith("/actions/workflows"):
+                    return {"workflows": workflows}
+                if run_payload is not None and "/actions/runs/" in path:
+                    return run_payload
+                raise AssertionError("unexpected path: " + path)
+
+        adapter = MockGiteaAdapter("o/r", base_url="https://gitea.example", token="tok")
+        return adapter, calls
+
+    def test_unrelated_workflow_run_cannot_spoof_required_workflow(self):
+        workflows = [
+            {"id": 1, "name": "ci-full.yml", "path": ".gitea/workflows/ci-full.yml"},
+            {"id": 2, "name": "docs-check.yml", "path": ".gitea/workflows/docs-check.yml"},
+        ]
+        wrong_run = {
+            "id": 99, "run_attempt": 1, "event": "push",
+            "head_branch": "feat/demo", "head_sha": "a" * 40,
+            "status": "completed", "conclusion": "success",
+            "workflow_id": "docs-check.yml", "name": "Docs Check",
+            "path": ".gitea/workflows/docs-check.yml",
+        }
+        adapter, calls = self._adapter(workflows, wrong_run)
+        self.assertIs(adapter._workflow_visible("ci-full.yml", wrong_run), False)
+        self.assertEqual(calls, [], "non-numeric mismatch must reject without listing repo workflows")
+        with self.assertRaisesRegex(cp.CIProofError, "workflow is not proven"):
+            cp._normalize_run(adapter, wrong_run, "ci-full.yml", "99")
+
+    def test_numeric_workflow_id_cross_checked_against_workflows_list(self):
+        workflows = [
+            {"id": 7, "name": "ci-full.yml", "path": ".gitea/workflows/ci-full.yml"},
+            {"id": 8, "name": "docs-check.yml", "path": ".gitea/workflows/docs-check.yml"},
+        ]
+        adapter, _ = self._adapter(workflows)
+        good_run = {
+            "id": 100, "run_attempt": 1, "event": "push",
+            "head_branch": "feat/demo", "head_sha": "a" * 40,
+            "status": "completed", "conclusion": "success",
+            "workflow_id": 7, "name": "Run #100",
+        }
+        wrong_numeric_run = dict(good_run, id=101, workflow_id=8)
+        unknown_numeric_run = dict(good_run, id=102, workflow_id=999)
+        contradictory_run = dict(good_run, id=103, path=".gitea/workflows/docs-check.yml")
+
+        self.assertIs(adapter._workflow_visible("ci-full.yml", good_run), True)
+        self.assertIs(adapter._workflow_visible(".gitea/workflows/ci-full.yml", good_run), True)
+        self.assertIs(adapter._workflow_visible("ci-full.yml", wrong_numeric_run), False)
+        self.assertIs(adapter._workflow_visible("ci-full.yml", unknown_numeric_run), False)
+        self.assertIs(adapter._workflow_visible("ci-full.yml", contradictory_run), False)
+
+        normalized = cp._normalize_run(adapter, good_run, "ci-full.yml", "100")
+        self.assertEqual(normalized["run_id"], "100")
+        with self.assertRaisesRegex(cp.CIProofError, "workflow is not proven"):
+            cp._normalize_run(adapter, wrong_numeric_run, "ci-full.yml", "101")
+
+    def test_missing_run_workflow_identity_fails_closed_while_capabilities_probe_works(self):
+        workflows = [{"id": 1, "name": "ci-full.yml", "path": ".gitea/workflows/ci-full.yml"}]
+        adapter, _ = self._adapter(workflows)
+        stripped_run = {
+            "id": 104, "run_attempt": 1, "event": "push",
+            "head_branch": "feat/demo", "head_sha": "a" * 40,
+            "status": "completed", "conclusion": "success",
+        }
+        self.assertEqual(adapter._workflow_visible("ci-full.yml", stripped_run), "unknown")
+        with self.assertRaisesRegex(cp.CIProofError, "workflow is not proven"):
+            cp._normalize_run(adapter, stripped_run, "ci-full.yml", "104")
+        # Capabilities probe (run=None) still checks repo workflow inventory.
+        self.assertIs(adapter._workflow_visible("ci-full.yml"), True)
+        self.assertIs(adapter._workflow_visible("missing.yml"), False)
+
+
+class ValidateProofInventoryTest(unittest.TestCase):
+    """Offline validation tests for executed inventory vs ran_n / quarantined_n / pass count."""
+
+    @staticmethod
+    def _proof(**verdict_overrides):
+        commit = "a" * 40
+        tree = "b" * 40
+        verdict = {
+            "schema": "pandu.test-verdict/v1",
+            "status": "completed",
+            "pass": True,
+            "commit": commit,
+            "tree": tree,
+            "ref": "refs/heads/feat/demo",
+            "run_id": "42",
+            "ran_n": 2,
+            "skipped_env_n": 0,
+            "new_failures": [],
+            "unattributed_failures": [],
+            "attribution_status": "not-needed",
+            "quarantine_overdue_n": 0,
+            "quarantined_n": 0,
+            "executed": [
+                {"id": "unit", "status": "pass"},
+                {"id": "integration", "status": "pass"},
+            ],
+            "environment": {"name": "ci-runner", "image": "ci-image-digest"},
+            "failure_attribution": None,
+            "quarantine": None,
+        }
+        verdict.update(verdict_overrides)
+        return {
+            "schema": "agent-dev.ci-proof/v2",
+            "provider": "gitea",
+            "repository": "o/r",
+            "base_url": "https://ci.example",
+            "workflow": "full",
+            "run_id": "42",
+            "attempt": 1,
+            "attempt_status": "verified",
+            "event": "push",
+            "ref": "refs/heads/feat/demo",
+            "commit": commit,
+            "tree": tree,
+            "status": "completed",
+            "conclusion": "success",
+            "run_url": "https://ci.example/runs/42",
+            "artifact": {
+                "id": "1",
+                "name": "verdict.json",
+                "url": "https://ci.example/artifacts/1",
+                "bytes": 128,
+                "sha256": "c" * 64,
+                "fetched_at": "2026-01-01T00:00:00Z",
+            },
+            "verdict": verdict,
+        }
+
+    def test_valid_pass_and_mixed_quarantined_inventories_pass(self):
+        self.assertEqual(cp.validate_proof(self._proof()), [])
+        mixed = self._proof(
+            ran_n=2,
+            quarantined_n=1,
+            quarantine_config_sha256="d" * 64,
+            quarantine={"config_sha256": "d" * 64},
+            executed=[
+                {"id": "unit", "status": "pass"},
+                {"id": "known_flake", "status": "quarantined"},
+            ],
+        )
+        self.assertEqual(cp.validate_proof(mixed), [])
+
+    def test_all_quarantined_zero_pass_inventory_rejected(self):
+        # Spoofed quarantined_n=0 with 1 quarantined item fails both count and pass_count checks.
+        spoofed = self._proof(
+            ran_n=1,
+            quarantined_n=0,
+            executed=[{"id": "test_critical", "status": "quarantined"}],
+        )
+        errors = cp.validate_proof(spoofed)
+        self.assertTrue(any("quarantined_n" in err for err in errors), errors)
+        self.assertTrue(any("at least one passing test" in err for err in errors), errors)
+
+        # Even with matching quarantined_n=1 and valid quarantine config, 0 passing tests must fail.
+        all_quarantined = self._proof(
+            ran_n=1,
+            quarantined_n=1,
+            quarantine_config_sha256="d" * 64,
+            quarantine={"config_sha256": "d" * 64},
+            executed=[{"id": "test_critical", "status": "quarantined"}],
+        )
+        errors = cp.validate_proof(all_quarantined)
+        self.assertTrue(any("at least one passing test" in err for err in errors), errors)
+
+    def test_ran_n_and_quarantined_n_inventory_mismatch_rejected(self):
+        ran_mismatch = self._proof(ran_n=3)
+        errors = cp.validate_proof(ran_mismatch)
+        self.assertTrue(any("ran_n" in err for err in errors), errors)
+
+        hidden_quarantine = self._proof(
+            ran_n=2,
+            quarantined_n=0,
+            executed=[
+                {"id": "unit", "status": "pass"},
+                {"id": "known_flake", "status": "quarantined"},
+            ],
+        )
+        errors = cp.validate_proof(hidden_quarantine)
+        self.assertTrue(any("quarantined_n" in err for err in errors), errors)
+
+        inflated_quarantine = self._proof(
+            ran_n=2,
+            quarantined_n=1,
+            quarantine_config_sha256="d" * 64,
+            quarantine={"config_sha256": "d" * 64},
+            executed=[
+                {"id": "unit", "status": "pass"},
+                {"id": "integration", "status": "pass"},
+            ],
+        )
+        errors = cp.validate_proof(inflated_quarantine)
+        self.assertTrue(any("quarantined_n" in err for err in errors), errors)
 
 
 if __name__ == "__main__":

@@ -65,6 +65,7 @@ import artifact_scope
 import agents_config
 from globmatch import is_concrete_path, match_any
 import json_schema
+import shared_common
 from state_store import atomic_json_write
 from process_check import InputError as PlanInputError
 
@@ -100,7 +101,7 @@ def _repo_root(repo: Any) -> Path:
     path = Path(repo).resolve()
     if not path.is_dir():
         raise ContextError("repo is not a directory: %s" % path)
-    root = Path(_git(path, "rev-parse", "--show-toplevel")).resolve()
+    root = shared_common.repo_root(path, error_cls=ContextError)
     try:
         path.relative_to(root)
     except ValueError:
@@ -280,8 +281,7 @@ def parse_dod(text: str) -> List[Dict[str, Any]]:
     return result
 
 
-def parse_issue(path: Any) -> Dict[str, Any]:
-    """Return the parsed ticket frontmatter and non-empty, unique DoD list."""
+def _parse_issue_with_text(path: Any) -> Dict[str, Any]:
     source = Path(path)
     try:
         text = source.read_text(encoding="utf-8")
@@ -291,7 +291,13 @@ def parse_issue(path: Any) -> Dict[str, Any]:
         frontmatter = agents_config.read_frontmatter(source)
     except agents_config.ConfigError as exc:
         raise ContextError(str(exc))
-    return {"frontmatter": frontmatter, "dod": parse_dod(text)}
+    return {"frontmatter": frontmatter, "dod": parse_dod(text), "text": text}
+
+
+def parse_issue(path: Any) -> Dict[str, Any]:
+    """Return the parsed ticket frontmatter and non-empty, unique DoD list."""
+    parsed = _parse_issue_with_text(path)
+    return {"frontmatter": parsed["frontmatter"], "dod": parsed["dod"]}
 
 
 def _find_spec(frontmatter: Dict[str, Any], text: str, root: Path,
@@ -616,23 +622,32 @@ def select_conformance(context: Dict[str, Any], rate: Any) -> bool:
 
 
 def _scope_root(pattern: str) -> str:
+    pattern = pattern.strip()
     match = re.search(r"[*?\[]", pattern)
     if not match:
-        return str(Path(pattern).parent).replace(".", "", 1).strip("/")
-    return pattern[:match.start()].rstrip("/")
+        if pattern.endswith("/"):
+            return pattern.strip("/")
+        normalized = pattern.strip("/")
+        if "/" not in normalized:
+            return ""
+        return normalized.rsplit("/", 1)[0]
+    prefix = pattern[:match.start()]
+    if "/" not in prefix:
+        return ""
+    return prefix.rsplit("/", 1)[0].strip("/")
 
 
 def _scopes_overlap(left: str, right: str) -> bool:
-    import fnmatch
+    left, right = left.strip(), right.strip()
     if left == right:
         return True
-    left_glob, right_glob = bool(re.search(r"[*?\[]", left)), bool(re.search(r"[*?\[]", right))
-    if not left_glob and not right_glob:
+    left_concrete, right_concrete = is_concrete_path(left), is_concrete_path(right)
+    if left_concrete and right_concrete:
         return False
-    if not left_glob:
-        return fnmatch.fnmatchcase(left, right)
-    if not right_glob:
-        return fnmatch.fnmatchcase(right, left)
+    if left_concrete:
+        return bool(match_any(left, [right]))
+    if right_concrete:
+        return bool(match_any(right, [left]))
     first, second = _scope_root(left), _scope_root(right)
     if not first or not second:
         return True
@@ -654,7 +669,7 @@ def check_plan(issue_path: Any, repo: Any, *, primary_repo: Any = None) -> Dict[
     all_statuses: Dict[str, str] = {}
     for candidate in sorted((feature / "issues").glob("issue-*.md")):
         try:
-            parsed = parse_issue(candidate)
+            parsed = _parse_issue_with_text(candidate)
             fm = parsed["frontmatter"]
             _validate_scope(feature, fm)
             ident = str(fm.get("issue-id") or "")
@@ -664,9 +679,9 @@ def check_plan(issue_path: Any, repo: Any, *, primary_repo: Any = None) -> Dict[
                 raise ContextError("duplicate issue-id in feature: %s" % ident)
             status = str(fm.get("status") or "")
             all_statuses[ident] = status
-            candidate_spec = find_spec(candidate, root)
+            candidate_spec = _find_spec(fm, parsed["text"], root, feature)
             records[ident] = {"path": candidate, "frontmatter": fm, "dod": parsed["dod"],
-                              "spec": candidate_spec}
+                              "spec": candidate_spec, "text": parsed["text"]}
         except (ContextError, agents_config.ConfigError, OSError, ValueError) as exc:
             errors.append("%s: %s" % (candidate.name, exc))
     group = {ident: item for ident, item in records.items() if item["spec"] == spec}
@@ -679,7 +694,7 @@ def check_plan(issue_path: Any, repo: Any, *, primary_repo: Any = None) -> Dict[
         fm = item["frontmatter"]
         if not 1 <= len(item["dod"]) <= 3:
             errors.append("%s: DoD must contain 1-3 commands" % ident)
-        text = item["path"].read_text(encoding="utf-8")
+        text = item["text"]
         what = re.search(r"(?ms)^##\s+要做什么[^\n]*\n(.*?)(?=^##\s+|\Z)", text)
         if not what or not what.group(1).strip():
             errors.append("%s: 要做什么 must describe a demonstrable result" % ident)
@@ -826,7 +841,9 @@ def _check_spec_tree_closure(root: Path, spec: Path, group: Dict[str, Dict[str, 
             elif not any(match_any(entry["path"], [pattern]) for entry in entries):
                 findings.append("%s declared-scope glob %s matches no tree file; fix the pattern or list the files in the tree"
                                 % (ident, pattern))
-        text = group[ident]["path"].read_text(encoding="utf-8")
+        text = group[ident].get("text")
+        if text is None:
+            text = group[ident]["path"].read_text(encoding="utf-8")
         expected = spec_tree.projection(entries, active[ident])
         try:
             if version is None and not spec_tree.has_slice_section(text):

@@ -74,23 +74,40 @@ def _validate_budget(b: dict, src: str) -> dict:
     return out
 
 
-def load_budget(d: Path) -> tuple[dict, str]:
-    """读机器级预算；缺失时按默认值自建（首次使用即固化，保证同机各进程口径一致）。"""
-    f = d / "budget.json"
-    if not f.is_file():
-        b = default_budget()
-        with AllocLock(d):
-            if not f.exists():
-                atomic_json_write(f, b, mode=0o644)
-            else:
-                return load_budget(d)
-        return b, f"{f}（按内置默认值新建）"
+def _parse_budget_file(f: Path) -> dict:
     try:
         raw = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as e:
         raise InputError(f"预算文件损坏：{f}：{e}")
+    if not isinstance(raw, dict):
+        raise InputError(f"预算文件损坏：{f}：根元素须为 JSON 对象")
     merged = {**default_budget(), **{k: v for k, v in raw.items() if k in ("total", "max-runs", "queue-timeout")}}
-    return _validate_budget(merged, str(f)), str(f)
+    return _validate_budget(merged, str(f))
+
+
+def _load_budget_unlocked(d: Path) -> tuple[dict, str]:
+    """须在 AllocLock 临界区内调用；缺失时按默认值自建，绝不重入 AllocLock。"""
+    f = d / "budget.json"
+    if not f.is_file():
+        b = default_budget()
+        atomic_json_write(f, b, mode=0o644)
+        return b, f"{f}（按内置默认值新建）"
+    return _parse_budget_file(f), str(f)
+
+
+def load_budget(d: Path) -> tuple[dict, str]:
+    """读机器级预算；缺失时按默认值自建（首次使用即固化，保证同机各进程口径一致）。"""
+    f = d / "budget.json"
+    if not f.is_file():
+        with AllocLock(d):
+            return _load_budget_unlocked(d)
+    try:
+        return _parse_budget_file(f), str(f)
+    except InputError:
+        if not f.exists():
+            with AllocLock(d):
+                return _load_budget_unlocked(d)
+        raise
 
 
 class HeldLock:
@@ -130,23 +147,32 @@ def _gc_and_list(d: Path) -> tuple[list[dict], list[dict]]:
     holders, waiters = [], []
     for pat, sink in (("run-*.lock", holders), ("wait-*.lock", waiters)):
         for f in sorted(d.glob(pat)):
-            fd = os.open(f, os.O_RDWR)
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                alive = False
-            except OSError:
-                alive = True
-            if alive:
+                fd = os.open(f, os.O_RDWR)
+            except FileNotFoundError:
+                continue
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    alive = False
+                except OSError:
+                    alive = True
+                if not alive:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
                 os.close(fd)
+            if alive:
                 try:
                     meta = json.loads(f.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    continue
                 except (OSError, json.JSONDecodeError):
+                    meta = {}
+                if not isinstance(meta, dict):
                     meta = {}
                 meta["_file"] = f.name
                 sink.append(meta)
             else:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                os.close(fd)
                 try:
                     f.unlink()
                 except OSError:
@@ -166,10 +192,8 @@ def acquire(d: Path, budget: dict, want: int, label: str, cmd_str: str,
     """阻塞到拿槽或超时。返回 (持有锁, 分得槽数, 排队秒数)；超时持有锁为 None。"""
     t0 = time.time()
     wait_path = d / f"wait-{uuid.uuid4().hex[:12]}.lock"
-    wait_fd = os.open(wait_path, os.O_CREAT | os.O_RDWR, 0o644)
+    wait_fd: int | None = None
     try:
-        fcntl.flock(wait_fd, fcntl.LOCK_EX)  # 排队期持有，供 status 判活
-        _write_meta(wait_fd, {"pid": os.getpid(), "label": label, "want": want, "since": t0})
         while True:
             with AllocLock(d):
                 holders, _ = _gc_and_list(d)
@@ -178,22 +202,45 @@ def acquire(d: Path, budget: dict, want: int, label: str, cmd_str: str,
                     grant = max(1, min(want, budget["total"] - used))
                     run_path = d / f"run-{uuid.uuid4().hex[:12]}.lock"
                     run_fd = os.open(run_path, os.O_CREAT | os.O_RDWR, 0o644)
-                    fcntl.flock(run_fd, fcntl.LOCK_EX)
-                    _write_meta(run_fd, {"pid": os.getpid(), "label": label, "workers": grant,
-                                         "started": time.time(), "cmd": cmd_str})
+                    try:
+                        fcntl.flock(run_fd, fcntl.LOCK_EX)
+                        _write_meta(run_fd, {"pid": os.getpid(), "label": label, "workers": grant,
+                                             "started": time.time(), "cmd": cmd_str})
+                    except BaseException:
+                        os.close(run_fd)
+                        try:
+                            run_path.unlink()
+                        except OSError:
+                            pass
+                        raise
                     return HeldLock(run_path, run_fd), grant, time.time() - t0
+                if wait_fd is None:
+                    # 在 AllocLock 临界区内建锁并持 flock，防止并发 _gc_and_list 误删刚创建未加锁的排队文件。
+                    fd = os.open(wait_path, os.O_CREAT | os.O_RDWR, 0o644)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX)
+                        _write_meta(fd, {"pid": os.getpid(), "label": label, "want": want, "since": t0})
+                    except BaseException:
+                        os.close(fd)
+                        try:
+                            wait_path.unlink()
+                        except OSError:
+                            pass
+                        raise
+                    wait_fd = fd
             remaining = timeout - (time.time() - t0)
             if remaining <= 0:
                 return None, 0, time.time() - t0
             time.sleep(min(POLL_SECONDS, remaining))
     finally:
-        try:
-            os.close(wait_fd)
-        finally:
+        if wait_fd is not None:
             try:
-                wait_path.unlink()
-            except OSError:
-                pass
+                os.close(wait_fd)
+            finally:
+                try:
+                    wait_path.unlink()
+                except OSError:
+                    pass
 
 
 def cmd_run(args) -> int:
@@ -312,9 +359,8 @@ def cmd_budget(args) -> int:
         print(json.dumps(budget, ensure_ascii=False, indent=2))
         print(f"来源：{src}")
         return 0
-    current, _ = load_budget(d)  # initialize before taking the nested allocation lock
     with AllocLock(d):
-        current, _ = load_budget(d)
+        current, _ = _load_budget_unlocked(d)
         new = {"total": args.total if args.total is not None else current["total"],
                "max-runs": args.max_runs if args.max_runs is not None else current["max-runs"],
                "queue-timeout": args.queue_timeout if args.queue_timeout is not None else current["queue-timeout"]}

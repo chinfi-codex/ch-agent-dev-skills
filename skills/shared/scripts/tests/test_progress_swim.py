@@ -254,6 +254,144 @@ class SwimFixture(unittest.TestCase):
         self.assertIsNone(swim_node["contract_error"])
         self.assertEqual(swim_node["human_note"], "请决定发布范围")
 
+    def test_empty_decisions_dir_and_v2_decision_packets_project_cleanly(self):
+        import subprocess
+        import human_decision as hd
+
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.repo)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.repo), "config", "user.email", "t@t"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "config", "user.name", "t"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "--allow-empty", "-q", "-m", "init"], check=True)
+
+        feat = self.repo / "dev" / "features" / "模块A" / "需求甲"
+        (feat / "decisions").mkdir()
+
+        # 1) Empty decisions/ directory must NOT emit contract_error for normal tickets
+        swim_empty = self.swim()
+        node_empty = next(i for f in swim_empty["features"] if f["id"] == "模块A/需求甲"
+                          for i in f["issues"] if i["id"] == "issue-001")
+        self.assertIsNone(node_empty["decision"])
+        self.assertIsNone(node_empty["contract_error"])
+        self.assertEqual(node_empty["human_note"], "")
+
+        # 2) Empty decisions/ for a needs-human ticket reports missing active packet (not AttributeError)
+        write_issue(self.repo, "模块A", "需求甲", "issue-007", "缺决策", "needs-human")
+        swim_missing = self.swim()
+        node_missing = next(i for f in swim_missing["features"] if f["id"] == "模块A/需求甲"
+                            for i in f["issues"] if i["id"] == "issue-007")
+        self.assertIsNone(node_missing["decision"])
+        self.assertIn("缺少活动 human_decision 包", node_missing["contract_error"])
+
+        # 3) Real v2 human_decision packets on disk (string question) project cleanly into swim & tree
+        feat_pkt = hd.ask(
+            self.repo, "模块A/需求甲",
+            question="整需求级默认策略是什么？",
+            options=[{"id": "a", "label": "策略 A"}, {"id": "b", "label": "策略 B"}],
+            reason="验证 feature 级 v2 决策包投影",
+            decision_id="hd-0001-feature",
+        )
+        issue_pkt = hd.ask(
+            self.repo, "模块A/需求甲",
+            issue="issue-007",
+            question="issue-007 是否保留兼容层？",
+            options=[{"id": "keep", "label": "保留"}, {"id": "drop", "label": "移除"}],
+            reason="验证票级 v2 决策包优先于需求级",
+            decision_id="hd-0002-issue",
+        )
+        swim_v2 = self.swim()
+        tree_v2 = progress.build_tree_payload(self.repo, 30)
+        node_i7 = next(i for f in swim_v2["features"] if f["id"] == "模块A/需求甲"
+                       for i in f["issues"] if i["id"] == "issue-007")
+        tree_i7 = next(n for n in tree_v2["tree"] if n.get("kind") == "ticket" and n["id"] == "issue-007")
+        node_i1 = next(i for f in swim_v2["features"] if f["id"] == "模块A/需求甲"
+                       for i in f["issues"] if i["id"] == "issue-001")
+        self.assertIsNone(node_i7["contract_error"])
+        self.assertEqual(node_i7["decision"]["id"], issue_pkt["id"])
+        self.assertEqual(node_i7["human_note"], "issue-007 是否保留兼容层？")
+        self.assertEqual(tree_i7["decision"]["id"], issue_pkt["id"])
+        self.assertEqual(tree_i7["human_note"], "issue-007 是否保留兼容层？")
+        # issue-001 inherits feature-wide decision cleanly
+        self.assertIsNone(node_i1["contract_error"])
+        self.assertEqual(node_i1["decision"]["id"], feat_pkt["id"])
+        self.assertEqual(node_i1["human_note"], "整需求级默认策略是什么？")
+
+    def test_last_round_text_ignores_binary_screenshots_and_finds_impl_log(self):
+        feat = self.repo / "dev" / "features" / "模块A" / "需求甲"
+        impl = feat / "impl" / "issue-001"
+        impl.mkdir(parents=True)
+        # Only a binary PNG in impl/ must not crash load_issues/swim/resume-pack
+        png = impl / "shot.png"
+        png.write_bytes(b"\x89PNG\r\n\x1a\n\xff\xfe\xfd\x00binary")
+        issues = progress.load_issues(self.repo, feat, [], {})
+        i1 = next(it for it in issues if it["id"] == "issue-001")
+        self.assertIsNone(i1["probe"]["round"])
+
+        # Add impl-log*.md older than shot.png: last_round_text must prefer impl-log*.md
+        log = impl / "impl-log-issue-001.md"
+        log.write_text("# impl\n- 第 1 轮：搭建骨架\n- 第 2 轮：完成单测回归\n", encoding="utf-8")
+        os.utime(log, (1000, 1000))
+        os.utime(png, (2000, 2000))
+        issues2 = progress.load_issues(self.repo, feat, [], {})
+        i1_2 = next(it for it in issues2 if it["id"] == "issue-001")
+        self.assertEqual(i1_2["probe"]["round"], "第 2 轮：完成单测回归")
+
+    def test_frontmatter_multiline_and_quoted_blocked_by_and_resume_pack_contract(self):
+        feat = self.repo / "dev" / "features" / "模块G" / "需求庚"
+        write_issue(self.repo, "模块G", "需求庚", "issue-001", "完成前置", "done")
+        write_issue(self.repo, "模块G", "需求庚", "issue-002", "引号依赖", "confirmed",
+                    extra='blocked-by: ["issue-001"]\n')
+        write_issue(self.repo, "模块G", "需求庚", "issue-003", "在跑前置", "in-progress")
+        write_issue(self.repo, "模块G", "需求庚", "issue-004", "多行依赖", "confirmed",
+                    extra="blocked-by:\n  - issue-003\n")
+        write_issue(self.repo, "模块G", "需求庚", "issue-005", "搁置前置", "deferred")
+        write_issue(self.repo, "模块G", "需求庚", "issue-006", "被搁置阻塞", "confirmed",
+                    extra="blocked-by: [issue-005]\n")
+        write_issue(self.repo, "模块G", "需求庚", "issue-007", "评审中票", "in-review")
+        write_issue(self.repo, "模块G", "需求庚", "issue-008", "待合入票", "mr-submitted")
+
+        # feature-review-receipt.json in integration/ (canonical name)
+        integ = feat / "integration"
+        integ.mkdir(parents=True)
+        (integ / "feature-review-receipt.json").write_text(json.dumps({
+            "findings": [
+                {"id": "F-1", "severity": "high", "status": "open", "location": "a.py:10", "message": "open bug"},
+                {"id": "F-2", "severity": "low", "status": "closed", "location": "b.py:2", "message": "fixed"},
+            ]
+        }), encoding="utf-8")
+
+        issues = {it["id"]: it for it in progress.load_issues(self.repo, feat, [], {})}
+        self.assertEqual(issues["issue-002"]["blocked_by"], ["issue-001"])
+        self.assertTrue(issues["issue-002"]["ready"])
+        self.assertEqual(issues["issue-004"]["blocked_by"], ["issue-003"])
+        self.assertFalse(issues["issue-004"]["ready"])
+
+        pack = progress.build_resume_pack(self.repo, feature_dir=feat)["campaigns"][0]
+        self.assertEqual([x["id"] for x in pack["next_runnable"]], ["issue-002"])
+        in_prog_ids = {x["id"] for x in pack["in_progress"]}
+        self.assertEqual(in_prog_ids, {"issue-003", "issue-007", "issue-008"})
+        self.assertEqual([f["id"] for f in pack["open_findings"]], ["F-1"])
+
+        # Active round dir takes precedence when newer
+        r2 = integ / "r2"
+        r2.mkdir()
+        r2_receipt = r2 / "feature-review-receipt.json"
+        r2_receipt.write_text(json.dumps({
+            "findings": [{"id": "F-R2", "severity": "critical", "status": "open", "location": "c.py:5", "message": "round2"}]
+        }), encoding="utf-8")
+        now_t = (integ / "feature-review-receipt.json").stat().st_mtime + 10
+        os.utime(r2_receipt, (now_t, now_t))
+        pack_r2 = progress.build_resume_pack(self.repo, feature_dir=feat)["campaigns"][0]
+        self.assertEqual([f["id"] for f in pack_r2["open_findings"]], ["F-R2"])
+
+        # Legacy review-receipt.json fallback still works when canonical file is absent
+        r2_receipt.unlink()
+        (integ / "feature-review-receipt.json").unlink()
+        (integ / "review-receipt.json").write_text(json.dumps({
+            "findings": [{"id": "F-LEG", "severity": "medium", "status": "open", "location": "d.py:1", "message": "legacy"}]
+        }), encoding="utf-8")
+        pack_leg = progress.build_resume_pack(self.repo, feature_dir=feat)["campaigns"][0]
+        self.assertEqual([f["id"] for f in pack_leg["open_findings"]], ["F-LEG"])
+
     def test_rfc3339_merged_event_feeds_hosts_and_replay(self):
         timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
         self.assertEqual(progress.parse_ts(timestamp), datetime.fromisoformat(timestamp.replace("Z", "+00:00")).timestamp())

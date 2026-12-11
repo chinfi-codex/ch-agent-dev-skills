@@ -38,6 +38,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import globmatch  # noqa: E402
 import json_schema as js  # noqa: E402
 
 SCHEMA_NAME = "agent-dev.arch-check/v1"
@@ -46,6 +47,7 @@ RULES_REL = "docs/ARCH-CHECK.json"
 GUIDE_REL = "docs/ARCHITECTURE.md"
 LEGACY_GRAPH_REL = "docs/architecture"
 SEVERITIES = ("error", "warn")
+UNIMPLEMENTED_RULE_CATEGORIES = ("methods", "types", "comments", "duplication")
 COMMENT_KINDS = ("commented_code", "placeholder", "restating", "long_line", "long_docstring")
 ID_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 RULE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
@@ -119,34 +121,15 @@ def _safe_glob(value: str, label: str) -> str:
 
 
 def _glob_to_regex(pattern: str) -> "re.Pattern[str]":
-    index, out = 0, []
-    while index < len(pattern):
-        if pattern.startswith("**/", index):
-            out.append("(?:.*/)?")
-            index += 3
-        elif pattern.startswith("**", index):
-            out.append(".*")
-            index += 2
-        elif pattern[index] == "*":
-            out.append("[^/]*")
-            index += 1
-        elif pattern[index] == "?":
-            out.append("[^/]")
-            index += 1
-        else:
-            out.append(re.escape(pattern[index]))
-            index += 1
-    return re.compile("^" + "".join(out) + "$")
+    return globmatch.glob_to_regex(pattern)
 
 
 def _match_path(path: str, pattern: str) -> bool:
-    if _glob_to_regex(pattern).match(path):
-        return True
-    return PurePosixPath(path).match(pattern)
+    return bool(globmatch.match_any(path, (pattern,)))
 
 
 def _matches_any(path: str, patterns: Sequence[str]) -> bool:
-    return any(_match_path(path, pattern) for pattern in patterns)
+    return bool(globmatch.match_any(path, patterns))
 
 
 def _read_worktree(path: Path) -> Optional[bytes]:
@@ -528,11 +511,179 @@ def _edges_for_file(
     return edges
 
 
+def _pattern_specificity(pattern: str) -> Tuple[int, int, int, int, int, int]:
+    """Return a comparison key where larger tuples represent more specific globs."""
+    norm = pattern.strip("/")
+    has_glob = any(ch in norm for ch in "*?[")
+    parts = [p for p in norm.split("/") if p]
+    static_prefix_segments = 0
+    static_prefix_chars = 0
+    for part in parts:
+        if any(ch in part for ch in "*?["):
+            break
+        static_prefix_segments += 1
+        static_prefix_chars += len(part)
+    double_stars = sum(1 for p in parts if p == "**")
+    single_wildcards = norm.replace("**", "").count("*") + norm.count("?") + norm.count("[")
+    literal_chars = len(re.sub(r"\[[^\]]*\]|[*?]", "", norm))
+    return (
+        0 if has_glob else 1,
+        static_prefix_segments,
+        static_prefix_chars,
+        -double_stars,
+        literal_chars,
+        -single_wildcards,
+    )
+
+
 def _group_for_path(path: str, groups: Sequence[Dict[str, Any]]) -> Optional[str]:
+    best_group: Optional[str] = None
+    best_spec: Optional[Tuple[int, int, int, int, int, int]] = None
     for group in sorted(groups, key=lambda item: item["id"]):
-        if _matches_any(path, group["paths"]):
-            return group["id"]
-    return None
+        for pattern in group["paths"]:
+            if _match_path(path, pattern):
+                spec = _pattern_specificity(pattern)
+                if best_spec is None or spec > best_spec:
+                    best_spec = spec
+                    best_group = group["id"]
+    return best_group
+
+
+def _tarjan_sccs(adjacency: Dict[str, Sequence[str]]) -> List[List[str]]:
+    """O(V + E) iterative Tarjan strongly connected components."""
+    nodes = sorted(set(adjacency) | {t for targets in adjacency.values() for t in targets})
+    index_counter = 0
+    indices: Dict[str, int] = {}
+    lowlink: Dict[str, int] = {}
+    on_stack: Set[str] = set()
+    tarjan_stack: List[str] = []
+    sccs: List[List[str]] = []
+
+    for root in nodes:
+        if root in indices:
+            continue
+        call_stack: List[Tuple[str, int]] = [(root, 0)]
+        indices[root] = lowlink[root] = index_counter
+        index_counter += 1
+        tarjan_stack.append(root)
+        on_stack.add(root)
+        while call_stack:
+            node, edge_idx = call_stack[-1]
+            neighbors = adjacency.get(node, ())
+            if edge_idx < len(neighbors):
+                call_stack[-1] = (node, edge_idx + 1)
+                neighbor = neighbors[edge_idx]
+                if neighbor not in indices:
+                    indices[neighbor] = lowlink[neighbor] = index_counter
+                    index_counter += 1
+                    tarjan_stack.append(neighbor)
+                    on_stack.add(neighbor)
+                    call_stack.append((neighbor, 0))
+                elif neighbor in on_stack:
+                    if indices[neighbor] < lowlink[node]:
+                        lowlink[node] = indices[neighbor]
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if lowlink[node] < lowlink[parent]:
+                        lowlink[parent] = lowlink[node]
+                if lowlink[node] == indices[node]:
+                    comp: List[str] = []
+                    while True:
+                        member = tarjan_stack.pop()
+                        on_stack.discard(member)
+                        comp.append(member)
+                        if member == node:
+                            break
+                    sccs.append(sorted(comp))
+    sccs.sort(key=lambda comp: comp[0])
+    return sccs
+
+
+def _enumerate_cycles(adjacency: Dict[str, Set[str]], limit: int = 50) -> List[Tuple[str, ...]]:
+    """Find up to *limit* canonical elementary cycles via Tarjan SCC + Johnson's algorithm."""
+    sorted_adj: Dict[str, List[str]] = {u: sorted(vs) for u, vs in adjacency.items()}
+    cycles: List[Tuple[str, ...]] = []
+    seen_cycles: Set[Tuple[str, ...]] = set()
+
+    for scc in _tarjan_sccs(sorted_adj):
+        if len(cycles) >= limit:
+            break
+        for node in scc:
+            if len(cycles) >= limit:
+                break
+            if node in adjacency.get(node, ()):
+                cyc = (node,)
+                if cyc not in seen_cycles:
+                    seen_cycles.add(cyc)
+                    cycles.append(cyc)
+        if len(scc) < 2 or len(cycles) >= limit:
+            continue
+
+        for idx, start in enumerate(scc):
+            if len(cycles) >= limit:
+                break
+            sub_nodes = set(scc[idx:])
+            raw_sub_adj: Dict[str, List[str]] = {
+                u: [v for v in sorted_adj.get(u, ()) if v in sub_nodes and v != u]
+                for u in scc[idx:]
+            }
+            start_scc: Optional[Set[str]] = None
+            for comp in _tarjan_sccs(raw_sub_adj):
+                if start in comp:
+                    if len(comp) >= 2:
+                        start_scc = set(comp)
+                    break
+            if not start_scc:
+                continue
+            sub_adj: Dict[str, List[str]] = {
+                u: [v for v in raw_sub_adj[u] if v in start_scc]
+                for u in sorted(start_scc)
+            }
+
+            blocked: Set[str] = set()
+            block_map: Dict[str, Set[str]] = {}
+            path_stack: List[str] = []
+
+            def unblock(u: str) -> None:
+                queue = [u]
+                while queue:
+                    curr = queue.pop()
+                    if curr in blocked:
+                        blocked.remove(curr)
+                        queue.extend(block_map.pop(curr, ()))
+
+            def circuit(v: str) -> bool:
+                if len(cycles) >= limit:
+                    return False
+                found = False
+                path_stack.append(v)
+                blocked.add(v)
+                for w in sub_adj.get(v, ()):
+                    if len(cycles) >= limit:
+                        break
+                    if w == start:
+                        cyc = tuple(path_stack)
+                        if cyc not in seen_cycles:
+                            seen_cycles.add(cyc)
+                            cycles.append(cyc)
+                        found = True
+                    elif w not in blocked:
+                        if circuit(w):
+                            found = True
+                if found:
+                    unblock(v)
+                else:
+                    for w in sub_adj.get(v, ()):
+                        block_map.setdefault(w, set()).add(v)
+                path_stack.pop()
+                return found
+
+            circuit(start)
+
+    cycles.sort()
+    return cycles[:limit]
 
 
 def _cycle_findings(
@@ -548,30 +699,7 @@ def _cycle_findings(
             if allowed is not None and (source not in allowed or target not in allowed):
                 continue
             adjacency.setdefault(source, set()).add(target)
-        cycles: Set[Tuple[str, ...]] = set()
-        for start in sorted(adjacency):
-            stack: List[str] = []
-            visiting: Set[str] = set()
-
-            def visit(node: str) -> None:
-                if node in visiting:
-                    index = stack.index(node)
-                    cycle = tuple(stack[index:])
-                    if cycle:
-                        rotations = [cycle[i:] + cycle[:i] for i in range(len(cycle))]
-                        cycles.add(min(rotations))
-                    return
-                if node in stack:
-                    return
-                stack.append(node)
-                visiting.add(node)
-                for target in sorted(adjacency.get(node, ())):
-                    visit(target)
-                visiting.discard(node)
-                stack.pop()
-
-            visit(start)
-        for cycle in sorted(cycles)[:50]:
+        for cycle in _enumerate_cycles(adjacency, limit=50):
             path = list(cycle) + [cycle[0]]
             examples = []
             first = None
@@ -820,6 +948,18 @@ def _analyze(
     for path, tree in parsed.items():
         group = group_by_path.get(path)
         findings.extend(_call_findings(path, tree, group, source_roots, rules["rules"]["banned_calls"]))
+    for category in UNIMPLEMENTED_RULE_CATEGORIES:
+        for rule in rules["rules"].get(category) or ():
+            findings.append(_finding(
+                rule["id"],
+                "warn",
+                RULES_REL,
+                1,
+                "rule category '%s' is not enforced by arch_check.py (legacy/unimplemented rule ignored)" % category,
+                "Step 1: remove unimplemented '%s' rule `%s` from %s or enforce it in a dedicated linter.\n"
+                "Step 2: use supported categories (forbidden, cycles, banned_calls, lifecycle) for blocking gates."
+                % (category, rule["id"], RULES_REL),
+            ))
     findings = _sort_findings(findings)
     return findings, infos
 
@@ -865,7 +1005,8 @@ def check_repo(
     all_files = _worktree_all_files(repo) if worktree else _revision_all_files(repo, head)
     files = [path for path in all_files if path.endswith(PYTHON_SUFFIX)]
     has_lifecycle_groups = any(g.get("lifecycle", "active") in ("removed", "frozen") for g in rules.get("groups") or ())
-    if not files and not has_lifecycle_groups:
+    has_unimplemented_rules = any(rules["rules"].get(cat) for cat in UNIMPLEMENTED_RULE_CATEGORIES)
+    if not files and not has_lifecycle_groups and not has_unimplemented_rules:
         return [], ["no Python files found; arch-check skipped"], rules
     blobs = _revision_blobs(repo, head, files, worktree)
     findings, infos = _analyze(
@@ -899,7 +1040,7 @@ def render_guide(rules: Dict[str, Any]) -> bytes:
     if layers:
         lines.extend(["| 层级 | 说明 |", "|---|---|"])
         for layer in layers:
-            lines.append("| `%s` | %s |" % (layer.get("name", ""), layer.get("summary", "")))
+            lines.append("| `%s` | %s |" % (layer.get("name", ""), layer.get("description") or layer.get("summary", "")))
         lines.append("")
     groups = rules.get("groups") or []
     if groups:

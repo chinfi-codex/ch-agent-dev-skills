@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -28,6 +29,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import session_recall as sr  # noqa: E402
+from state_store import FileLock, LockError  # noqa: E402
 
 STATE_REL = Path(".local") / "intent-distill-state.json"
 PROPOSALS_DIR_REL = Path(".local") / "intent-proposals"
@@ -159,6 +161,9 @@ def cmd_collect(args: argparse.Namespace) -> int:
     overrides = sr.parse_host_overrides(args.host_root)
     _, repo_roots = sr.repo_worktree_roots(str(repo))
 
+    collected_at = _now_utc()
+    collected_at_ts = round(collected_at.timestamp(), 3)
+
     sessions, coverage = sr.scan_hosts(
         hosts=hosts,
         overrides=overrides,
@@ -193,8 +198,15 @@ def cmd_collect(args: argparse.Namespace) -> int:
 
     # Sort high-signal sessions first, then newest first.
     delta.sort(key=lambda item: (1 if item["high_signal"] else 0, item["updated_ts"]), reverse=True)
-    limited = delta[: args.limit]
-    today = _now_utc().astimezone().strftime("%Y-%m-%d")
+    limit = max(0, int(args.limit))
+    limited = delta[:limit]
+    unreturned = delta[limit:]
+    if unreturned:
+        oldest_unreturned_ts = min(item["updated_ts"] for item in unreturned)
+        watermark_ts = round(min(collected_at_ts, oldest_unreturned_ts - 1.0), 3)
+    else:
+        watermark_ts = collected_at_ts
+    today = collected_at.astimezone().strftime("%Y-%m-%d")
     proposal_rel = str(PROPOSALS_DIR_REL / ("proposal-%s.md" % today))
     intent_status = _intent_doc_status(repo)
 
@@ -202,6 +214,10 @@ def cmd_collect(args: argparse.Namespace) -> int:
         "repo": str(repo),
         "state_path": str(state_path),
         "since_source": since_source,
+        "collected_at": _iso_utc(collected_at),
+        "collected_at_ts": collected_at_ts,
+        "watermark_ts": watermark_ts,
+        "has_more": bool(unreturned),
         "needs_distill": len(delta) > 0,
         "total_delta": len(delta),
         "high_signal_count": sum(1 for item in delta if item["high_signal"]),
@@ -243,11 +259,20 @@ def cmd_collect(args: argparse.Namespace) -> int:
 def cmd_commit_state(args: argparse.Namespace) -> int:
     repo = Path(args.repo).expanduser().resolve()
     state_path = _resolve_state_path(repo, args.state)
-    state = load_state(state_path)
     now = _now_utc()
     now_ts = round(now.timestamp(), 3)
 
-    processed = dict(state.get("processed_sessions") or {})
+    explicit_watermark: Optional[float] = None
+    if args.watermark_ts is not None:
+        try:
+            wm = float(args.watermark_ts)
+        except (TypeError, ValueError) as exc:
+            raise DistillError("--watermark-ts 无效：%r" % (args.watermark_ts,)) from exc
+        if not math.isfinite(wm) or wm <= 0:
+            raise DistillError("--watermark-ts 必须是正有限数字：%r" % (args.watermark_ts,))
+        explicit_watermark = round(wm, 3)
+
+    parsed_refs: List[Tuple[str, float, bool]] = []
     for item in args.ref or ():
         text = item.strip()
         if not text:
@@ -258,18 +283,43 @@ def cmd_commit_state(args: argparse.Namespace) -> int:
                 ts_val = float(raw_ts.strip())
             except ValueError as exc:
                 raise DistillError("--ref 时间戳无效：%s" % text) from exc
-            processed[ref.strip()] = ts_val
+            if not math.isfinite(ts_val):
+                raise DistillError("--ref 时间戳无效：%s" % text)
+            parsed_refs.append((ref.strip(), ts_val, True))
         else:
-            processed[text] = now_ts
+            parsed_refs.append((text, now_ts, False))
 
-    state["version"] = 1
-    state["last_run_at"] = _iso_utc(now)
-    state["last_run_ts"] = now_ts
-    state["processed_sessions"] = processed
-    if args.proposal:
-        state["last_proposal"] = args.proposal
+    lock_path = Path(str(state_path) + ".lock")
+    try:
+        with FileLock(lock_path):
+            state = load_state(state_path)
+            processed = dict(state.get("processed_sessions") or {})
+            explicit_ref_ts: List[float] = []
+            for ref, ts_val, has_explicit_ts in parsed_refs:
+                processed[ref] = ts_val
+                if has_explicit_ts:
+                    explicit_ref_ts.append(ts_val)
 
-    _atomic_json_write(state_path, state)
+            if explicit_watermark is not None:
+                target_ts = explicit_watermark
+            elif explicit_ref_ts:
+                # Without an explicit --watermark-ts, cap advancement to the newest
+                # committed ref timestamp rather than commit wall-clock time so
+                # sessions created during a >60s distillation run are not skipped.
+                target_ts = round(min(now_ts, max(explicit_ref_ts)), 3)
+            else:
+                target_ts = now_ts
+
+            state["version"] = 1
+            state["last_run_at"] = _iso_utc(datetime.fromtimestamp(target_ts, tz=timezone.utc))
+            state["last_run_ts"] = target_ts
+            state["processed_sessions"] = processed
+            if args.proposal:
+                state["last_proposal"] = args.proposal
+
+            _atomic_json_write(state_path, state)
+    except LockError as exc:
+        raise DistillError("无法获取蒸馏状态文件锁 %s：%s" % (lock_path, exc)) from exc
 
     if args.json:
         print(json.dumps({"ok": True, "state_path": str(state_path), "state": state}, ensure_ascii=False, indent=2))
@@ -295,6 +345,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_commit.add_argument("--repo", default=".", help="目标仓库路径（默认当前目录）")
     p_commit.add_argument("--state", default=None, help="状态文件路径（默认 .local/intent-distill-state.json）")
     p_commit.add_argument("--ref", action="append", default=[], help="已处理会话 ref 或 ref=<updated_ts>（可多次传）")
+    p_commit.add_argument("--watermark-ts", default=None, help="collect 返回的安全水位线 Unix 时间戳（推荐透传）")
     p_commit.add_argument("--proposal", default=None, help="本次生成的提案路径（可选）")
     p_commit.add_argument("--json", action="store_true", help="输出结构化 JSON")
 

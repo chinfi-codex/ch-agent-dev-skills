@@ -147,6 +147,104 @@ class SlotsTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, err)
         self.assertIn("granted=2", err)  # 6 // 3
 
+    def test_gc_and_list_tolerates_concurrent_unlink(self):
+        """并发持有者释放锁删除 run-*.lock 时，_gc_and_list 捕获 FileNotFoundError 不崩溃。"""
+        sys.path.insert(0, str(SCRIPT.parent))
+        import fcntl
+        from unittest import mock
+        import test_slots
+
+        vanishing = self.dir / "run-vanishing.lock"
+        vanishing.write_text("{}", encoding="utf-8")
+        alive_path = self.dir / "run-alive.lock"
+        alive_fd = os.open(alive_path, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(alive_fd, fcntl.LOCK_EX)
+            test_slots._write_meta(alive_fd, {"pid": os.getpid(), "label": "alive", "workers": 2, "started": time.time(), "cmd": "ok"})
+            real_open = os.open
+
+            def flaky_open(path, *args, **kwargs):
+                if Path(path) == vanishing:
+                    raise FileNotFoundError(path)
+                return real_open(path, *args, **kwargs)
+
+            with mock.patch("os.open", side_effect=flaky_open):
+                with test_slots.AllocLock(self.dir):
+                    holders, waiters = test_slots._gc_and_list(self.dir)
+            self.assertEqual(len(holders), 1)
+            self.assertEqual(holders[0]["label"], "alive")
+            self.assertEqual(waiters, [])
+        finally:
+            os.close(alive_fd)
+            for p in (vanishing, alive_path):
+                if p.exists():
+                    p.unlink()
+
+    def test_cmd_budget_missing_file_no_self_deadlock_and_non_dict_fails_cleanly(self):
+        """budget.json 缺失时 cmd_budget 不自死锁；非对象 JSON 报 InputError 而非 AttributeError。"""
+        sys.path.insert(0, str(SCRIPT.parent))
+        import argparse
+        from unittest import mock
+        import test_slots
+
+        (self.dir / "budget.json").unlink()
+        with mock.patch.dict(os.environ, {"AGENT_DEV_SLOTS_DIR": str(self.dir)}):
+            rc = test_slots.cmd_budget(argparse.Namespace(total=6, max_runs=2, queue_timeout=30))
+        self.assertEqual(rc, 0)
+        loaded, _ = test_slots.load_budget(self.dir)
+        self.assertEqual(loaded, {"total": 6, "max-runs": 2, "queue-timeout": 30})
+
+        (self.dir / "budget.json").write_text("[]", encoding="utf-8")
+        with self.assertRaisesRegex(test_slots.InputError, "JSON 对象"):
+            test_slots.load_budget(self.dir)
+        r = self.cli("budget", "--total", "4")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("JSON 对象", r.stderr)
+
+    def test_acquire_creates_wait_lock_inside_alloc_lock(self):
+        """wait-*.lock 的创建与加锁必须在 AllocLock 临界区内，防止并发 GC 误删。"""
+        sys.path.insert(0, str(SCRIPT.parent))
+        import fcntl
+        from unittest import mock
+        import test_slots
+
+        self.write_budget(total=4, max_runs=1, queue_timeout=60)
+        holder_path = self.dir / "run-busy.lock"
+        holder_fd = os.open(holder_path, os.O_CREAT | os.O_RDWR, 0o644)
+        wait_created_under_alloc_lock = []
+        try:
+            fcntl.flock(holder_fd, fcntl.LOCK_EX)
+            test_slots._write_meta(holder_fd, {"pid": os.getpid(), "label": "busy", "workers": 4, "started": time.time(), "cmd": "busy"})
+            real_open = os.open
+
+            def spy_open(path, *args, **kwargs):
+                flags = args[0] if args else kwargs.get("flags", 0)
+                if Path(path).name.startswith("wait-") and (flags & os.O_CREAT):
+                    probe_fd = real_open(self.dir / "alloc.lock", os.O_RDWR)
+                    try:
+                        try:
+                            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            fcntl.flock(probe_fd, fcntl.LOCK_UN)
+                            wait_created_under_alloc_lock.append(False)
+                        except OSError:
+                            wait_created_under_alloc_lock.append(True)
+                    finally:
+                        os.close(probe_fd)
+                return real_open(path, *args, **kwargs)
+
+            with mock.patch("os.open", side_effect=spy_open):
+                held, grant, _ = test_slots.acquire(
+                    self.dir, {"total": 4, "max-runs": 1, "queue-timeout": 60},
+                    want=4, label="waiter", cmd_str="true", timeout=0.05,
+                )
+            self.assertIsNone(held)
+            self.assertEqual(grant, 0)
+            self.assertEqual(wait_created_under_alloc_lock, [True])
+        finally:
+            os.close(holder_fd)
+            if holder_path.exists():
+                holder_path.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

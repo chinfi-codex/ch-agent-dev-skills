@@ -66,6 +66,25 @@ class HostAdaptersTest(unittest.TestCase):
         res = ha.session_resource_state(self.repo, subject, [wt])
         self.assertEqual(res["status"], "available", res)
 
+    def test_session_resource_state_invokes_orca_blockers_only_with_worktrees(self):
+        import orca_review
+
+        wt = self.root / "wt-orca"
+        wt.mkdir()
+        subject = {"kind": "issue", "id": "issue-001", "feature": "mod/demo"}
+        orca_cfg = {"dispatch": {"hosts": {"orca": {"roles": {}}}}}
+
+        with mock.patch.object(orca_review, "resource_blockers", return_value=["Orca session still owns worktree: s-orca"]) as rb:
+            blocked = ha.session_resource_state(self.repo, subject, [wt], config=orca_cfg)
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertIn("Orca session still owns worktree: s-orca", blocked["blockers"])
+        rb.assert_called_once_with([wt])
+
+        with mock.patch.object(orca_review, "query", side_effect=AssertionError("must not query Orca CLI")):
+            empty = ha.session_resource_state(self.repo, subject, [], config=orca_cfg)
+        self.assertEqual(empty["status"], "available", empty)
+        self.assertEqual(empty["blockers"], [])
+
     def test_review_binding_enforces_writer_reviewer_separation_without_title_rpc(self):
         reviewer = {"host": "codex", "agent": "supervisor-review", "session": "rev-1", "model": "m", "effort": "high"}
         implementer = {"host": "codex", "agent": "development", "session": "impl-1"}
@@ -89,6 +108,25 @@ class HostAdaptersTest(unittest.TestCase):
         wrong_role = dict(reviewer, agent="development")
         with self.assertRaises(ha.HostCapabilityError):
             ha.verify_review_session("codex", wrong_role, implementer, {"review": binding})
+
+    def test_orca_write_review_binding_enforces_separation_before_delegate(self):
+        import orca_review
+
+        reviewer = {"host": "orca", "agent": "supervisor-review", "role": "review",
+                    "session": "rev-1", "dispatch_id": "ctx_1", "model": "m", "effort": "high"}
+        binding = {"feature": "mod/demo", "round": 1, "head": "a" * 40, "tree": "b" * 40, "report_sha256": "c" * 64}
+
+        with mock.patch.object(orca_review, "write_binding", side_effect=AssertionError("must fail separation first")):
+            # Missing implementer session must fail before Orca delegate
+            with self.assertRaises(ha.HostCapabilityError):
+                ha.write_review_binding("orca", reviewer, {}, binding, {})
+            # Same session under session_id alias must fail before Orca delegate
+            with self.assertRaises(ha.HostCapabilityError):
+                ha.write_review_binding("orca", reviewer, {"session_id": "rev-1", "agent": "development"}, binding, {})
+            # Non-review role on reviewer must fail before Orca delegate
+            with self.assertRaises(ha.HostCapabilityError):
+                ha.write_review_binding("orca", dict(reviewer, agent="development"),
+                                        {"session": "impl-1", "agent": "development"}, binding, {})
 
 
 if __name__ == "__main__":

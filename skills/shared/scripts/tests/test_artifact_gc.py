@@ -157,6 +157,146 @@ class ArtifactGCTest(unittest.TestCase):
         self.assertTrue(staging.exists())
         self.assertTrue(unique.exists())
 
+    def test_salvage_protects_uncommitted_patch_on_existing_branch_and_rewritten_branch_patch(self):
+        def git(*args):
+            return subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True, text=True)
+
+        git("config", "user.email", "test@example.com")
+        git("config", "user.name", "test")
+        (self.root / "base.txt").write_text("base\n", encoding="utf-8")
+        git("add", "base.txt")
+        git("commit", "-q", "-m", "base")
+
+        # Branch with commit H1 (will be rewritten/rebased)
+        git("checkout", "-q", "-b", "feat/rewritten")
+        (self.root / "v1.txt").write_text("v1\n", encoding="utf-8")
+        git("add", "v1.txt")
+        git("commit", "-q", "-m", "v1")
+        old_head = git("rev-parse", "HEAD").stdout.strip()
+        git("checkout", "-q", "main")
+        # Rewrite feat/rewritten to a diverged commit that does NOT descend from old_head
+        git("checkout", "-q", "-B", "feat/rewritten", "main")
+        (self.root / "v2.txt").write_text("v2\n", encoding="utf-8")
+        git("add", "v2.txt")
+        git("commit", "-q", "-m", "v2")
+
+        # Branch whose original commit IS still an ancestor of refs/heads/feat/intact
+        git("checkout", "-q", "-b", "feat/intact", "main")
+        (self.root / "ok.txt").write_text("ok\n", encoding="utf-8")
+        git("add", "ok.txt")
+        git("commit", "-q", "-m", "ok")
+        intact_head = git("rev-parse", "HEAD").stdout.strip()
+        git("checkout", "-q", "main")
+
+        salvage = self.root / "dev" / ".salvage"
+        # 1) uncommitted_patch on an existing branch MUST stay protected
+        uncommitted = salvage / "issue-001-uncommitted"
+        uncommitted.mkdir(parents=True)
+        (uncommitted / "uncommitted.patch").write_text("diff --git a/a b/a\n+edit\n", encoding="utf-8")
+        (uncommitted / "_manifest.json").write_text(json.dumps({
+            "operation_id": "op-uncommitted", "created_at": "2020-01-01T00:00:00Z",
+            "branch": "feat/intact", "uncommitted_patch": True,
+        }), encoding="utf-8")
+
+        # 2) branch_patch whose head is NO LONGER an ancestor of rewritten branch MUST stay protected
+        rewritten = salvage / "issue-002-rewritten"
+        rewritten.mkdir(parents=True)
+        (rewritten / "branch.patch").write_text("diff --git a/v1.txt b/v1.txt\n+v1\n", encoding="utf-8")
+        (rewritten / "_manifest.json").write_text(json.dumps({
+            "operation_id": "op-rewritten", "created_at": "2020-01-01T00:00:00Z",
+            "branch": "feat/rewritten", "branch_patch": {"head": old_head, "file": "branch.patch"},
+        }), encoding="utf-8")
+
+        # 3) branch_patch whose head IS still an ancestor of intact branch can be collected once expired
+        intact = salvage / "issue-003-intact"
+        intact.mkdir(parents=True)
+        (intact / "branch.patch").write_text("diff --git a/ok.txt b/ok.txt\n+ok\n", encoding="utf-8")
+        (intact / "_manifest.json").write_text(json.dumps({
+            "operation_id": "op-intact", "created_at": "2020-01-01T00:00:00Z",
+            "branch": "feat/intact", "branch_patch": {"head": intact_head, "file": "branch.patch"},
+        }), encoding="utf-8")
+
+        preview = gc.preview_salvage(self.root, retention_days=30)
+        candidate_names = [Path(item["path"]).name for item in preview["candidates"]]
+        protected_names = [Path(item).name for item in preview["protected"]]
+        self.assertEqual(candidate_names, ["issue-003-intact"])
+        self.assertIn("issue-001-uncommitted", protected_names)
+        self.assertIn("issue-002-rewritten", protected_names)
+
+    def test_list_references_preserve_all_referenced_generations_with_boundary_matching(self):
+        self.manifest("g1", "superseded")
+        self.manifest("g2", "superseded", "g1")
+        self.manifest("g3", "superseded", "g2")
+        self.manifest("g4", "current", "g3")
+
+        # 1) Ref pinned to g2 alongside a log mentioning g4(current) MUST NOT overwrite g2
+        ref_g2 = self.root / "ref_pinned_g2.md"
+        ref_g2.write_text("Active pin: raw/g2/capture.txt\n", encoding="utf-8")
+        ref_g4 = self.root / "ref_log_g4.md"
+        ref_g4.write_text("Latest generation: g4\n", encoding="utf-8")
+        plan = gc.authorize_gc(gc.preview_generations(self.root, references=[ref_g2, ref_g4]))
+        self.assertEqual({item["generation"] for item in plan["candidates"]}, {"g1"})
+        res = gc.apply_gc(plan)
+        self.assertTrue(res["ok"], res)
+        self.assertTrue((self.root / "dev/features/mod/slug/impl/issue-001/raw/g2/capture.txt").is_file())
+        self.assertFalse((self.root / "dev/features/mod/slug/impl/issue-001/raw/g1/capture.txt").exists())
+
+        # 2) Boundary matching: mentioning g10 must NOT falsely protect g1
+        self.manifest("g1", "superseded")
+        ref_g10 = self.root / "ref_g10.md"
+        ref_g10.write_text("Notes on g10 and g4 only\n", encoding="utf-8")
+        plan2 = gc.preview_generations(self.root, references=[ref_g10])
+        self.assertEqual({item["generation"] for item in plan2["candidates"]}, {"g1", "g2"})
+
+        # 3) If current is not referenced at all, protect every generation with warning
+        plan3 = gc.preview_generations(self.root, references=[ref_g2])
+        self.assertEqual(plan3["candidates"], [])
+        self.assertTrue(plan3["warnings"])
+
+    def test_apply_gc_rejects_path_traversal_operation_id(self):
+        escape_base = Path(self.tmp.name) / "escape-op"
+        for bad_id in ("../escape-op", str(escape_base), "a/b"):
+            with self.subTest(bad_id=bad_id):
+                with self.assertRaises(gc.ArtifactGCError) as ctx:
+                    gc.apply_gc(self.root, operation_id=bad_id, confirm="a" * 64)
+                self.assertEqual(ctx.exception.code, "invalid-operation")
+        self.assertFalse((Path(self.tmp.name) / "escape-op.json.apply.lock").exists())
+
+    def test_salvage_missing_dir_and_cli_salvage_preview_apply(self):
+        # 1) Missing dev/.salvage: authorize_gc + apply_gc agree on journal dir and succeed
+        plan = gc.authorize_gc(gc.preview_salvage(self.root, retention_days=30))
+        self.assertEqual(plan["repo"], str(self.root.resolve()))
+        self.assertNotIn(".salvage", plan["journal"])
+        self.assertFalse((self.root / "dev" / ".salvage").exists())
+        res = gc.apply_gc(plan)
+        self.assertTrue(res["ok"], res)
+
+        # 2) CLI salvage-preview returns operation_id/confirm usable directly by CLI apply
+        expired = self.root / "dev" / ".salvage" / "issue-009-old"
+        expired.mkdir(parents=True)
+        (expired / "a.txt").write_text("stale\n", encoding="utf-8")
+        (expired / "_manifest.json").write_text(json.dumps({
+            "operation_id": "op-old", "created_at": "2020-01-01T00:00:00Z",
+        }), encoding="utf-8")
+        script = str(SCRIPT_DIR / "artifact_gc.py")
+        prev_proc = subprocess.run(
+            [sys.executable, "-IB", script, "salvage-preview", "--repo", str(self.root), "--retention-days", "30"],
+            capture_output=True, text=True, check=True,
+        )
+        prev_data = json.loads(prev_proc.stdout)
+        self.assertTrue(prev_data.get("operation_id"))
+        self.assertTrue(prev_data.get("confirm"))
+        self.assertEqual([Path(c["path"]).name for c in prev_data["candidates"]], ["issue-009-old"])
+
+        apply_proc = subprocess.run(
+            [sys.executable, "-IB", script, "apply", "--root", str(self.root),
+             "--operation-id", prev_data["operation_id"], "--confirm", prev_data["confirm"]],
+            capture_output=True, text=True, check=True,
+        )
+        apply_data = json.loads(apply_proc.stdout)
+        self.assertTrue(apply_data["ok"], apply_data)
+        self.assertFalse(expired.exists())
+
     def authorized_generation(self):
         self.manifest("g1", "superseded")
         self.manifest("g2", "superseded", "g1")

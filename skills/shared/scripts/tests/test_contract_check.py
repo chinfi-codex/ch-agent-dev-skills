@@ -143,6 +143,47 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("unknown group", result.stdout)
 
+    def test_spec1_frontmatter_null_tilde_comments_and_quotes(self):
+        base = self.root / "dev/features/m/s"
+        base.mkdir(parents=True)
+        (base / "a-tech-spec-2026-01-01.md").write_text(
+            "---\ndoc_type: tech-spec\nsupersedes: null  # initial version\n---\n# A\n",
+            encoding="utf-8",
+        )
+        (base / "b-tech-spec-2026-01-02.md").write_text(
+            "---\ndoc_type: tech-spec\nsupersedes: ~ # tilde null\n---\n# B\n",
+            encoding="utf-8",
+        )
+        (base / "c-tech-spec-2026-01-03.md").write_text(
+            "---\ndoc_type: tech-spec\nsupersedes: \"a-tech-spec-2026-01-01.md\"  # quoted\n---\n# C\n",
+            encoding="utf-8",
+        )
+        (base / "d-tech-spec-2026-01-04.md").write_text(
+            "---\ndoc_type: tech-spec\nsupersedes: ['a-tech-spec-2026-01-01.md', \"b-tech-spec-2026-01-02.md\"]\n---\n# D\n",
+            encoding="utf-8",
+        )
+        (base / "e-tech-spec-2026-01-05.md").write_text(
+            "# Legacy spec without frontmatter\n",
+            encoding="utf-8",
+        )
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_spec1_self_reference_emits_single_fail(self):
+        base = self.root / "dev/features/m/s"
+        base.mkdir(parents=True)
+        (base / "self-tech-spec-2026-01-01.md").write_text(
+            SPEC.format(target="self-tech-spec-2026-01-01.md"),
+            encoding="utf-8",
+        )
+        out_json = self.root / "out" / "report.json"
+        result = run("--check", "--repo", str(self.root), "--json", str(out_json))
+        self.assertEqual(result.returncode, 1)
+        payload = json.loads(out_json.read_text(encoding="utf-8"))
+        fails = [item for item in payload["results"] if item["level"] == "FAIL"]
+        self.assertEqual(len(fails), 1, fails)
+        self.assertIn("supersedes itself", fails[0]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

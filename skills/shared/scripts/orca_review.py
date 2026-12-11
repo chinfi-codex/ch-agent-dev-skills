@@ -99,17 +99,22 @@ def read(reviewer, config):
         return _read(reviewer, config)
     except (KeyError, TypeError, AttributeError) as exc:
         raise ValueError("unsupported or malformed Orca native record: " + str(exc)) from exc
+    except subprocess.SubprocessError as exc:
+        raise ValueError("Orca runtime CLI failed: " + str(exc)) from exc
 
 
 def write_binding(reviewer, implementer, binding, config):
     # Worker must publish its own result; the coordinator cannot synthesize it here.
-    if reviewer.get('session') == implementer.get('session'):
+    from host_adapters import _session_id
+    reviewer_session = _session_id(reviewer)
+    implementer_session = _session_id(implementer)
+    if not reviewer_session or not implementer_session or reviewer_session == implementer_session:
         raise ValueError('reviewer and implementer must be different sessions')
     record = read(reviewer, config)
     if record.get('role') != 'supervisor-review' or record['review'] != binding:
         raise ValueError('Orca worker result does not bind this exact review')
     return {'ok': True, 'written': True, 'requires_native_apply': False, 'host': 'orca',
-            'session': reviewer['session'], 'review': binding, 'native_session': record,
+            'session': reviewer_session, 'review': binding, 'native_session': record,
             'channel': 'orca-worker-result-readback'}
 
 
@@ -172,6 +177,8 @@ if __name__ == '__main__':
 def resource_blockers(worktrees):
     from pathlib import Path
     targets = {str(Path(p).resolve()) for p in worktrees}
+    if not targets:
+        return []
     try:
         agents = query('agent', 'list')['agents']
         blockers = []

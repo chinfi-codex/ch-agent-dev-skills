@@ -205,6 +205,40 @@ integration-runtime:
         self.assertEqual(record["worktree"], str(self.worktree.resolve()))
         runtime.stop_service(self.repo, service["service_id"], self.candidate)
 
+    def test_resource_state_distinguishes_unconfigured_vs_corrupted_lease(self):
+        no_instance_cfg = runtime._load_config(self.repo)
+        no_instance_cfg["feature-closeout"]["verify-instance"] = None
+        state = runtime.resource_state(self.repo, feature_dir=self.feature, config=no_instance_cfg)
+        self.assertEqual(state["status"], "available")
+        self.assertEqual(state["blockers"], [])
+
+        lease_path = self.repo / ".agent-dev/verify-lease.json"
+        lease_path.parent.mkdir(parents=True, exist_ok=True)
+        lease_path.write_text("{corrupt-json", encoding="utf-8")
+        with self.assertRaisesRegex(runtime.RuntimeFailure, "损坏"):
+            runtime.resource_state(self.repo, feature_dir=self.feature)
+
+        lease_path.write_text("[]", encoding="utf-8")
+        with self.assertRaisesRegex(runtime.RuntimeFailure, "必须是对象"):
+            runtime.resource_state(self.repo, feature_dir=self.feature)
+
+    def test_stop_service_invalid_config_does_not_wedge_stopping_state(self):
+        service = runtime.start_service(**self.binding())
+        path = runtime._service_path(self.repo, service["service_id"])
+        bad_cfg = runtime._load_config(self.repo)
+        bad_cfg["integration-runtime"]["dev-service"]["stop"] = ""
+        with self.assertRaisesRegex(runtime.RuntimeFailure, "缺少配置：stop"):
+            runtime.stop_service(self.repo, service["service_id"], self.candidate, config=bad_cfg)
+        persisted = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["state"], "ready")
+        self.assertNotIn("stop_started_at", persisted)
+
+        # Once config is valid again, stop_service executes stop cleanly and transitions to stopped.
+        stopped = runtime.stop_service(self.repo, service["service_id"], self.candidate)
+        self.assertEqual(stopped["state"], "stopped")
+        self.assertFalse(stopped["running"])
+        self.assertFalse(stopped["idempotent"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -40,7 +40,7 @@ FEATURE_SCHEMA_PATH = Path(__file__).resolve().parent.parent / "references" / "f
 HOST_PROBES_NAME = "host-probes.json"
 HOST_PROOF_SCHEMA = "agent-dev.host-capability-receipt/v1"
 FEATURE_PROBES_DIR = "integration"
-FEATURE_RECEIPT_NAME = "review-receipt.json"
+FEATURE_RECEIPT_NAME = "feature-review-receipt.json"
 FEATURE_PROOF_NAME = "feature-review-host-proof.json"
 FEATURE_REVIEW_SIBLINGS = (
     "integration/feature-review.json",
@@ -68,6 +68,29 @@ class ReceiptError(ValueError):
 
 def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _json_bytes(value) -> bytes:
+    return (json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True,
+                       allow_nan=False) + "\n").encode("utf-8")
+
+
+def _read_bytes_with_pending(path: Path, pending_files=None) -> bytes:
+    resolved = path.resolve()
+    if pending_files and resolved in pending_files:
+        return pending_files[resolved]
+    return path.read_bytes()
+
+
+def _exists_with_pending(path: Path, pending_files=None) -> bool:
+    resolved = path.resolve()
+    if pending_files and resolved in pending_files:
+        return True
+    return path.is_file()
+
+
+def _sha_with_pending(path: Path, pending_files=None) -> str:
+    return hashlib.sha256(_read_bytes_with_pending(path, pending_files)).hexdigest()
 
 
 def _canonical_hash(value) -> str:
@@ -443,7 +466,9 @@ def _feature_plan_sha(candidate, feature_dir: Path):
         if not path.is_absolute():
             path = feature_dir / path
         path = path.resolve()
-        if path.is_file() and _sha(path) != digest:
+        if not path.is_file():
+            raise ReceiptError("acceptance plan file is missing: %s" % path_value)
+        if _sha(path) != digest:
             raise ReceiptError("acceptance plan hash does not match candidate.acceptance_plan.sha256")
     return digest
 
@@ -468,23 +493,32 @@ def _feature_process_errors(path: Path, receipt):
     errors = []
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return errors
-    if not isinstance(value, dict):
-        return errors
-    for key in ("candidate", "head"):
-        if key in value and value[key] != receipt["head"]:
+    except (OSError, ValueError) as exc:
+        return ["process-check artifact is unreadable/invalid JSON: %s" % exc]
+    if not isinstance(value, dict) or not value:
+        return ["process-check artifact must be a non-empty JSON object"]
+    head_keys = [key for key in ("candidate", "head") if key in value]
+    tree_keys = [key for key in ("candidate_tree", "tree") if key in value]
+    base_keys = [key for key in ("main_head", "base") if key in value]
+    if not head_keys:
+        errors.append("process-check lacks candidate/head binding")
+    for key in head_keys:
+        if value[key] != receipt["head"]:
             errors.append("process-check %s does not match receipt head" % key)
-    for key in ("candidate_tree", "tree"):
-        if key in value and value[key] != receipt["tree"]:
+    if not tree_keys:
+        errors.append("process-check lacks candidate_tree/tree binding")
+    for key in tree_keys:
+        if value[key] != receipt["tree"]:
             errors.append("process-check %s does not match receipt tree" % key)
-    for key in ("main_head", "base"):
-        if key in value and value[key] != receipt["base"]:
+    if not base_keys:
+        errors.append("process-check lacks main_head/base binding")
+    for key in base_keys:
+        if value[key] != receipt["base"]:
             errors.append("process-check %s does not match receipt base" % key)
     if value.get("feature") is not None and value["feature"] != receipt["feature"]:
         errors.append("process-check feature does not match receipt")
     verdict = value.get("verdict")
-    if isinstance(verdict, str) and verdict.upper() != "PASS":
+    if not isinstance(verdict, str) or verdict.upper() != "PASS":
         errors.append("process-check is not PASS")
     return errors
 
@@ -629,7 +663,9 @@ def _feature_binding_errors(receipt, candidate, repo: Path, feature_dir: Path):
             if not plan_path.is_absolute():
                 plan_path = feature_dir / plan_path
             plan_path = plan_path.resolve()
-            if plan_path.is_file():
+            if not plan_path.is_file():
+                errors.append("acceptance plan is missing: %s" % plan["path"])
+            else:
                 try:
                     if _sha(plan_path) != receipt["plan_sha256"]:
                         errors.append("acceptance plan changed since the receipt was created")
@@ -746,12 +782,21 @@ def _feature_coverage_errors(receipt, repo: Path, receipt_path: Path):
             if review_scope == "incremental" and inc_diff is not None:
                 by_path = {entry["path"]: entry["status"] for entry in entries}
                 preview_paths = [entry["path"] for entry in preview_entries]
-                missing_inc = sorted(set(inc_diff) - set(preview_paths))
-                extra_full = sorted(set(preview_paths) - set(actual_diff))
+                actual_set = set(actual_diff)
+                inc_set = set(inc_diff)
+                # Require preview coverage for incremental files still present in the
+                # feature diff; files reverted back to base (inc_diff - actual_diff)
+                # are tolerated in preview without forcing a contradiction.
+                required_inc = inc_set & actual_set
+                allowed_preview = actual_set | inc_set
+                missing_inc = sorted(required_inc - set(preview_paths))
+                extra_full = sorted(set(preview_paths) - allowed_preview)
                 if missing_inc or extra_full:
                     errors.append("incremental coverage preview must cover incremental diff and stay within feature diff "
                                   "(missing: %s; extra: %s)" % (", ".join(missing_inc) or "-", ", ".join(extra_full) or "-"))
                 for entry in preview_entries:
+                    if entry["path"] not in actual_set and entry["path"] in inc_set:
+                        continue
                     if by_path.get(entry["path"]) != entry["status"]:
                         errors.append("coverage preview and coverage files disagree on %s" % entry["path"])
             else:
@@ -764,7 +809,7 @@ def _feature_coverage_errors(receipt, repo: Path, receipt_path: Path):
     return errors
 
 
-def _feature_incremental_errors(receipt, repo: Path, receipt_path: Path):
+def _feature_incremental_errors(receipt, repo: Path, receipt_path: Path, pending_files=None):
     errors = []
     review_scope = receipt.get("review_scope") or "full"
     inc_base = receipt.get("incremental_base")
@@ -788,7 +833,7 @@ def _feature_incremental_errors(receipt, repo: Path, receipt_path: Path):
         return errors
     try:
         prev_path = _artifact(previous["path"], receipt_path.parent)
-        prev = json.loads(prev_path.read_text(encoding="utf-8"))
+        prev = json.loads(_read_bytes_with_pending(prev_path, pending_files).decode("utf-8"))
     except (OSError, ValueError, KeyError) as exc:
         return errors + ["incremental review cannot read previous receipt: %s" % exc]
     if prev.get("head") != inc_base:
@@ -824,7 +869,7 @@ def _feature_incremental_errors(receipt, repo: Path, receipt_path: Path):
     return errors
 
 
-def _feature_previous_errors(receipt, receipt_path: Path):
+def _feature_previous_errors(receipt, receipt_path: Path, pending_files=None):
     errors = []
     round_value = receipt["round"]
     previous_hash = receipt["previous_receipt_sha256"]
@@ -845,13 +890,13 @@ def _feature_previous_errors(receipt, receipt_path: Path):
         if path.resolve() == receipt_path.resolve():
             errors.append("previous receipt must not be the receipt itself")
             return errors
-        if not path.is_file() or _sha(path) != previous["sha256"]:
+        if not _exists_with_pending(path, pending_files) or _sha_with_pending(path, pending_files) != previous["sha256"]:
             errors.append("previous receipt hash mismatch")
             return errors
         if previous["sha256"] != previous_hash:
             errors.append("previous receipt hash fields disagree")
             return errors
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(_read_bytes_with_pending(path, pending_files).decode("utf-8"))
         errors.extend(_feature_schema_errors(value))
         if value.get("round") != round_value - 1:
             errors.append("previous receipt round chain mismatch")
@@ -862,7 +907,7 @@ def _feature_previous_errors(receipt, receipt_path: Path):
     return errors
 
 
-def _feature_trust_errors(receipt, config, receipt_path: Path, probes):
+def _feature_trust_errors(receipt, config, receipt_path: Path, probes, pending_files=None):
     errors = []
     enforcement = config.get("enforcement") or {}
     required = enforcement.get("review-trust")
@@ -890,9 +935,9 @@ def _feature_trust_errors(receipt, config, receipt_path: Path, probes):
             errors.append("host proof review action does not match the feature binding")
         try:
             path = _artifact(proof["proof"], receipt_path.parent)
-            if _sha(path) != proof["proof_sha256"]:
+            if _sha_with_pending(path, pending_files) != proof["proof_sha256"]:
                 errors.append("host proof hash mismatch")
-            value = json.loads(path.read_text(encoding="utf-8"))
+            value = json.loads(_read_bytes_with_pending(path, pending_files).decode("utf-8"))
             if expected is not None and value != expected:
                 errors.append("host proof does not match the live host_adapters probe receipt")
         except (OSError, ValueError, KeyError) as exc:
@@ -921,7 +966,8 @@ def _load_candidate_json(feature_dir: Path):
     return value
 
 
-def _validate_feature_receipt_value(receipt, feature_dir, repo, receipt_path, candidate=None):
+def _validate_feature_receipt_value(receipt, feature_dir, repo, receipt_path, candidate=None,
+                                    *, probes_override=None, pending_files=None):
     feature_dir = Path(feature_dir).resolve()
     repo = Path(repo).resolve()
     receipt_path = Path(receipt_path).resolve()
@@ -930,7 +976,7 @@ def _validate_feature_receipt_value(receipt, feature_dir, repo, receipt_path, ca
         return errors
     try:
         config = _load_feature_config(repo, feature_dir)
-        probes = _load_host_probes(None, Path(receipt_path).parent)
+        probes = probes_override if probes_override is not None else _load_host_probes(None, Path(receipt_path).parent)
         if candidate is None:
             candidate = _load_candidate_json(feature_dir)
         errors.extend(_feature_binding_errors(receipt, candidate, repo, feature_dir))
@@ -950,9 +996,9 @@ def _validate_feature_receipt_value(receipt, feature_dir, repo, receipt_path, ca
         errors.extend(_feature_finding_errors(receipt))
         errors.extend(_feature_artifact_errors(receipt, receipt_path))
         errors.extend(_feature_coverage_errors(receipt, repo, receipt_path))
-        errors.extend(_feature_previous_errors(receipt, receipt_path))
-        errors.extend(_feature_incremental_errors(receipt, repo, receipt_path))
-        errors.extend(_feature_trust_errors(receipt, config, receipt_path, probes))
+        errors.extend(_feature_previous_errors(receipt, receipt_path, pending_files=pending_files))
+        errors.extend(_feature_incremental_errors(receipt, repo, receipt_path, pending_files=pending_files))
+        errors.extend(_feature_trust_errors(receipt, config, receipt_path, probes, pending_files=pending_files))
     except (ReceiptError, ImportError, KeyError, TypeError, ValueError, OSError,
             subprocess.SubprocessError) as exc:
         errors.append("feature receipt validation failed closed: %s" % exc)
@@ -1089,6 +1135,8 @@ def create_feature_receipt(feature_dir, repo, input_path, report, coverage_previ
             previous_value = None
         previous_artifact = None
         prev_receipt_data = None
+        pending_writes = []
+        pending_files = {}
         if round_value == 1:
             if previous_hash is not None or previous_value is not None:
                 errors.append("round 1 must not reference previous receipt")
@@ -1115,11 +1163,14 @@ def create_feature_receipt(feature_dir, repo, input_path, report, coverage_previ
             if previous_artifact is not None and Path(previous_artifact["path"]).resolve() == output_path:
                 archive = output_path.parent / ("%s-r%d-%s.json" % (
                     output_path.stem, round_value - 1, previous_hash[:8]))
-                archive.write_bytes(output_path.read_bytes())
-                previous_artifact = _artifact_record(archive)
+                archive_bytes = output_path.read_bytes()
+                pending_writes.append((archive, archive_bytes))
+                pending_files[archive.resolve()] = archive_bytes
+                previous_artifact = {"path": str(archive.resolve()), "sha256": previous_hash}
             if previous_artifact is not None:
                 try:
-                    prev_receipt_data = json.loads(Path(previous_artifact["path"]).read_text(encoding="utf-8"))
+                    prev_bytes = _read_bytes_with_pending(Path(previous_artifact["path"]), pending_files)
+                    prev_receipt_data = json.loads(prev_bytes.decode("utf-8"))
                 except (OSError, ValueError):
                     prev_receipt_data = None
 
@@ -1166,6 +1217,8 @@ def create_feature_receipt(feature_dir, repo, input_path, report, coverage_previ
                 preview_entries = _feature_preview_entries(loaded_preview)
             else:
                 preview_entries = _feature_preview_entries(preview_value)
+        changed_set = set(changed)
+        inc_set = set(inc_changed) if inc_changed is not None else set()
         if isinstance(declared_coverage, dict) and "files" not in declared_coverage:
             declared_coverage = None
         if declared_coverage is not None:
@@ -1174,14 +1227,25 @@ def create_feature_receipt(feature_dir, repo, input_path, report, coverage_previ
                 if effective_scope == "incremental":
                     by_path = {e["path"]: e["status"] for e in coverage_entries}
                     for pe in preview_entries:
+                        if inc_changed is not None and pe["path"] in inc_set and pe["path"] not in changed_set:
+                            continue  # file reverted back to base in this incremental round
                         if by_path.get(pe["path"]) != pe["status"]:
                             errors.append("coverage files do not match the coverage preview on %s" % pe["path"])
                 elif _feature_coverage_key(coverage_entries) != _feature_coverage_key(preview_entries):
                     errors.append("coverage files do not match the coverage preview")
         elif preview_entries is not None:
-            coverage_entries = list(preview_entries)
+            if effective_scope == "incremental" and inc_changed is not None:
+                coverage_entries = [
+                    pe for pe in preview_entries
+                    if not (pe["path"] in inc_set and pe["path"] not in changed_set)
+                ]
+            else:
+                coverage_entries = list(preview_entries)
         else:
-            default_paths = inc_changed if (effective_scope == "incremental" and inc_changed is not None) else changed
+            if effective_scope == "incremental" and inc_changed is not None:
+                default_paths = [path for path in inc_changed if path in changed_set]
+            else:
+                default_paths = changed
             coverage_entries = [{"path": path, "status": "reviewed", "reason": ""}
                                 for path in default_paths]
 
@@ -1316,26 +1380,29 @@ def create_feature_receipt(feature_dir, repo, input_path, report, coverage_previ
         if needs_native:
             probes = _produce_feature_native_proof(receipt, config, probes)
             probe_path = output_path.parent / HOST_PROBES_NAME
-            probe_path.parent.mkdir(parents=True, exist_ok=True)
-            probe_path.write_text(json.dumps(probes, ensure_ascii=False, indent=2,
-                                             sort_keys=True) + "\n", encoding="utf-8")
+            probe_bytes = _json_bytes(probes)
+            pending_writes.append((probe_path, probe_bytes))
+            pending_files[probe_path.resolve()] = probe_bytes
         if receipt.get("host_verification") is not None and needs_native:
             proof = receipt["host_verification"]
             proof_path = _artifact(proof["proof"], output_path.parent)
             expected_proof = _feature_capability_receipt(receipt, config, probes)
-            proof_path.parent.mkdir(parents=True, exist_ok=True)
-            proof_path.write_text(json.dumps(expected_proof, ensure_ascii=False, indent=2,
-                                             sort_keys=True) + "\n", encoding="utf-8")
-            proof["proof_sha256"] = _sha(proof_path)
+            proof_bytes = _json_bytes(expected_proof)
+            pending_writes.append((proof_path, proof_bytes))
+            pending_files[proof_path.resolve()] = proof_bytes
+            proof["proof_sha256"] = hashlib.sha256(proof_bytes).hexdigest()
     except (ReceiptError, OSError, ValueError, KeyError, TypeError) as exc:
         return receipt, ["cannot create feature receipt: %s" % exc]
 
-    errors = _validate_feature_receipt_value(receipt, feature_dir, repo, output_path,
-                                             candidate=candidate)
+    errors = _validate_feature_receipt_value(
+        receipt, feature_dir, repo, output_path, candidate=candidate,
+        probes_override=probes, pending_files=pending_files,
+    )
     if not errors:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2,
-                                          sort_keys=True) + "\n", encoding="utf-8")
+        store = _sibling("state_store")
+        for target_path, payload in pending_writes:
+            store.atomic_write(target_path, payload, mode=0o644)
+        store.atomic_write(output_path, _json_bytes(receipt), mode=0o644)
     return receipt, errors
 
 

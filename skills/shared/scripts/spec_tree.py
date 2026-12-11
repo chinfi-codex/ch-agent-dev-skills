@@ -51,6 +51,7 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _SECTION_HEAD = re.compile(r"^###\s*3\.1(?![\d.])", re.M)
 _NEXT_HEAD = re.compile(r"^#{1,3}\s", re.M)
+_FENCE_MARKER = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _ACTION_BRACKET = re.compile(r"\[([^\[\]]+)\]")
 _TRAILING_COMMENT = re.compile(r"\s+#.*$", re.S)
 _DECOR_TOKEN = re.compile(r"^(?:│\s*|[├└]─*\s*|\s+)")
@@ -76,9 +77,11 @@ def spec_tree_version(spec_path: Any) -> Optional[int]:
     value = frontmatter.get("spec-tree-version")
     if value is None:
         return None
-    if isinstance(value, str) and value.strip().isdigit():
+    if isinstance(value, bool):
+        raise SpecTreeError("unsupported spec-tree-version %r; only %d is defined" % (value, TREE_VERSION))
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
         value = int(value.strip())
-    if not isinstance(value, int) or value != TREE_VERSION:
+    if isinstance(value, bool) or not isinstance(value, int) or value != TREE_VERSION:
         raise SpecTreeError("unsupported spec-tree-version %r; only %d is defined" % (value, TREE_VERSION))
     return value
 
@@ -102,11 +105,17 @@ def _split_indent(line: str, lineno: int) -> Any:
 def _validate_segment(name: str, lineno: int) -> str:
     if not name or name in {".", ".."}:
         raise SpecTreeError("line %d: invalid path segment %r" % (lineno, name))
-    if name.startswith("/") or "\\" in name:
-        raise SpecTreeError("line %d: path segment %r must be repo-relative without backslashes" % (lineno, name))
+    if "/" in name or "\\" in name:
+        raise SpecTreeError("line %d: path segment %r must be repo-relative without slashes/backslashes" % (lineno, name))
     if any(char in name for char in "*?["):
         raise SpecTreeError("line %d: tree file items must be concrete paths, globs are forbidden: %r" % (lineno, name))
     return name
+
+
+def _validate_dir_path(raw_dir: str, lineno: int) -> str:
+    if not raw_dir or raw_dir.startswith("/") or raw_dir.endswith("/") or "\\" in raw_dir:
+        raise SpecTreeError("line %d: invalid directory path %r" % (lineno, raw_dir))
+    return "/".join(_validate_segment(part, lineno) for part in raw_dir.split("/"))
 
 
 def parse_tree(spec_text: str) -> Optional[List[Dict[str, Any]]]:
@@ -134,7 +143,7 @@ def parse_tree(spec_text: str) -> Optional[List[Dict[str, Any]]]:
             raise SpecTreeError("line %d: unknown tree action %r; allowed: %s" % (lineno, match.group(1), "/".join(ACTIONS)))
         candidate = _TRAILING_COMMENT.sub("", rest).strip()
         if candidate.endswith("/"):
-            items.append((lineno, indent, "dir", _validate_segment(candidate[:-1].strip(), lineno)))
+            items.append((lineno, indent, "dir", _validate_dir_path(candidate[:-1].strip(), lineno)))
             continue
         raise SpecTreeError("line %d is neither a file line with [新增/修改/删除/临时] nor a directory ending with '/': %r" % (lineno, stripped))
     if not items:
@@ -154,27 +163,47 @@ def parse_tree(spec_text: str) -> Optional[List[Dict[str, Any]]]:
 
 
 def _decide_root(items: List[Any]) -> Optional[str]:
-    """A display root is the first item when it is <repo>/ or its name prefixes descendants."""
+    """Only an explicit ``<repo>/`` header at the first line is treated as a display root."""
     first = items[0]
-    if first[2] != "dir":
-        return None
-    name = first[3]
-    if name == "<repo>":
-        return name
-    for _, _, kind, payload in items[1:]:
-        text = payload[0] if kind == "file" else payload
-        if text.startswith(name + "/"):
-            return name
+    if first[2] == "dir" and first[3] == "<repo>":
+        return "<repo>"
     return None
 
 
 def _section_text(spec_text: str) -> Optional[str]:
-    head = _SECTION_HEAD.search(spec_text)
-    if not head:
+    """Extract §3.1 text while ignoring headings inside fenced code blocks."""
+    lines = spec_text.splitlines(keepends=True)
+    in_section = False
+    section_lines: List[str] = []
+    fence_char: Optional[str] = None
+    fence_len = 0
+    for line in lines:
+        stripped = line.rstrip("\r\n")
+        if fence_char is not None:
+            close = re.match(r"^[ ]{0,3}(%s{%d,})[ \t]*$" % (re.escape(fence_char), fence_len), stripped)
+            if close:
+                fence_char, fence_len = None, 0
+            if in_section:
+                section_lines.append(line)
+            continue
+        fence = _FENCE_MARKER.match(stripped)
+        if fence:
+            marker, info = fence.group(1), fence.group(2)
+            if marker[0] == "~" or "`" not in info:
+                fence_char, fence_len = marker[0], len(marker)
+            if in_section:
+                section_lines.append(line)
+            continue
+        if not in_section:
+            if _SECTION_HEAD.match(stripped):
+                in_section = True
+            continue
+        if _NEXT_HEAD.match(stripped):
+            break
+        section_lines.append(line)
+    if not in_section:
         return None
-    following = _NEXT_HEAD.search(spec_text, head.end())
-    end = following.start() if following else len(spec_text)
-    return spec_text[head.end():end]
+    return "".join(section_lines)
 
 
 def _single_tree_block(section: str) -> Optional[str]:
@@ -214,8 +243,6 @@ def _file_entry(payload: Any, indent: int, stack: List[Any], root_name: Optional
     segments = [name for _, name, is_root in stack if not is_root]
     segments += [_validate_segment(part, lineno) for part in path_part.split("/")]
     path = "/".join(segments)
-    if root_name is not None and path.startswith(root_name + "/"):
-        path = path[len(root_name) + 1:]
     if path in seen:
         raise SpecTreeError("line %d: duplicate tree path %s (first at line %d)" % (lineno, path, seen[path]))
     seen[path] = lineno

@@ -26,9 +26,9 @@ coverage_rate: N%
 
 ## 需求覆盖核对（反向枚举）
 
-> 先不看各票 impl-log，从 PRD / change-request 全部 AC 与 tech-spec 行为点独立列出，再对照 candidate 代码、测试与 `verification-supervisor.json#DoD` 逐条判定；必须覆盖全部候选票。`未实现` 或 `语义偏差` 直接计入 BLOCKER。
+> 先不看各票 impl-log，从 PRD / change-request 全部 AC 与 tech-spec 行为点独立列出，再对照 candidate 代码、测试与已完成 `run-candidate`（`candidate-verification.json` 绑定）产出的 `verification-supervisor.json#DoD` 逐条判定；必须覆盖全部候选票。`来源` 列**必须包含 `#` 节/AC 锚点**（如 `prd#AC-01`、`tech-spec#3.1`），`未实现` 或 `语义偏差` 直接计入 BLOCKER。
 
-| # | 需求点 | 来源（PRD AC / spec 锚点） | 票 | 判定（已实现 / 语义偏差 / 未实现） | 核对依据（代码:符号 / 测试 / `verification-supervisor.json#DoD`） |
+| # | 需求点 | 来源（须含 `#` 锚点，如 `prd#AC-01` / `tech-spec#3.1`） | 票 | 判定（已实现 / 语义偏差 / 未实现） | 核对依据（`代码:符号` / 测试路径 / `verification-supervisor.json#DoD-N`） |
 |---|---|---|---|---|---|
 
 ## 评审发现（ocr findings 原样映射）

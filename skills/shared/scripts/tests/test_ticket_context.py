@@ -623,6 +623,133 @@ cases:
         self.assertEqual(validate.returncode, 0, validate.stdout + validate.stderr)
         self.assertTrue(json.loads(validate.stdout)["ok"])
 
+    def test_scopes_overlap_handles_double_star_and_dual_glob_parent_prefixes(self):
+        # Single-glob vs concrete path via globmatch (must return strict bool)
+        self.assertIs(tc._scopes_overlap("src/foo.py", "src/**/*.py"), True)
+        self.assertIs(tc._scopes_overlap("src/**/*.py", "src/foo.py"), True)
+        self.assertIs(tc._scopes_overlap("src/nested/foo.py", "src/**/*.py"), True)
+        self.assertIs(tc._scopes_overlap("src/auth/secret.py", "src/*.py"), False)
+
+        # Trailing-slash directory scopes (is_concrete_path("src/") == False)
+        self.assertIs(tc._scopes_overlap("src/", "src/foo.py"), True)
+        self.assertIs(tc._scopes_overlap("src/foo.py", "src/"), True)
+        self.assertIs(tc._scopes_overlap("src/", "src/sub/"), True)
+        self.assertIs(tc._scopes_overlap("src/", "src/sub/*.py"), True)
+        self.assertIs(tc._scopes_overlap("a/", "b/"), False)
+        self.assertIs(tc._scopes_overlap("a/", "a_extra/"), False)
+        self.assertIs(tc._scopes_overlap("a/", "a_extra/foo.py"), False)
+
+        # Dual-glob parent directory prefix checks
+        self.assertIs(tc._scopes_overlap("src/test_*.py", "src/test_auth*.py"), True)
+        self.assertIs(tc._scopes_overlap("src/a/**", "src/a/sub/*.py"), True)
+        self.assertIs(tc._scopes_overlap("*.py", "foo_*.py"), True)
+        self.assertIs(tc._scopes_overlap("src/a/*.py", "src/b/*.py"), False)
+        self.assertIs(tc._scopes_overlap("pkg/foo_*.go", "cmd/bar_*.go"), False)
+
+        # End-to-end check_plan rejects parallel unserialized tickets with overlapping dual-globs
+        self.prepare_plan()
+
+        def set_pair(scope1, scope2):
+            self.scope_issue(scope1)
+            text2 = ISSUE.replace("issue-001", "issue-002")
+            text2 = text2.replace("status: confirmed", "status: proposed\nblocked-by: []")
+            text2 = text2.replace("declared-scope: [src/a.py, tests/**]", "declared-scope: [%s]" % scope2)
+            (self.feature / "issues/issue-002-demo.md").write_text(text2, encoding="utf-8")
+
+        set_pair("src/test_*.py", "src/test_auth*.py")
+        bad_dual = tc.check_plan(self.issue, self.root)
+        self.assertFalse(bad_dual["ok"])
+        self.assertTrue(any("overlapping scope" in e for e in bad_dual["errors"]), bad_dual["errors"])
+
+        # End-to-end check_plan rejects concrete path vs ** glob and trailing-slash dir scope
+        set_pair("src/foo.py", "src/**/*.py")
+        bad_concrete = tc.check_plan(self.issue, self.root)
+        self.assertFalse(bad_concrete["ok"])
+        self.assertTrue(any("overlapping scope" in e for e in bad_concrete["errors"]), bad_concrete["errors"])
+
+        set_pair("src/", "src/foo.py")
+        bad_dir = tc.check_plan(self.issue, self.root)
+        self.assertFalse(bad_dir["ok"])
+        self.assertTrue(any("overlapping scope" in e for e in bad_dir["errors"]), bad_dir["errors"])
+
+        # Sibling directory globs and sibling trailing-slash directories do not overlap
+        set_pair("src/a/*.py", "src/b/*.py")
+        good_sibling = tc.check_plan(self.issue, self.root)
+        self.assertTrue(good_sibling["ok"], good_sibling["errors"])
+
+        set_pair("a/", "a_extra/")
+        good_dir_sibling = tc.check_plan(self.issue, self.root)
+        self.assertTrue(good_dir_sibling["ok"], good_dir_sibling["errors"])
+
+
+class RepoRootCacheTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "repo"
+        self.root.mkdir()
+        sh(self.root, "git", "init", "-q", "-b", "main")
+        sh(self.root, "git", "config", "user.email", "test@example.com")
+        sh(self.root, "git", "config", "user.name", "Test")
+        (self.root / "a.txt").write_text("hi\n", encoding="utf-8")
+        sh(self.root, "git", "add", "a.txt")
+        sh(self.root, "git", "commit", "-qm", "init")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_fast_path_skips_git_subprocess_for_repo_and_worktree(self):
+        from unittest import mock
+        import shared_common
+
+        sub = self.root / "nested" / "dir"
+        sub.mkdir(parents=True)
+        wt = Path(self.tmp.name) / "wt"
+        sh(self.root, "git", "worktree", "add", "-q", str(wt), "-b", "feat/wt")
+        wt_sub = wt / "nested"
+        wt_sub.mkdir()
+
+        with mock.patch.object(shared_common, "git_run", side_effect=AssertionError("unexpected git subprocess")):
+            self.assertEqual(shared_common.repo_root(self.root), self.root.resolve())
+            self.assertEqual(shared_common.repo_root(sub), self.root.resolve())
+            self.assertEqual(tc._repo_root(sub), self.root.resolve())
+            self.assertEqual(shared_common.repo_root(wt_sub), wt.resolve())
+            self.assertEqual(tc._repo_root(wt_sub), wt.resolve())
+
+    def test_nested_repo_delete_reinit_dotgit_and_env_override(self):
+        import os
+        from unittest import mock
+        import shared_common
+
+        # Populate cache with outer repo.
+        inner = self.root / "inner"
+        inner.mkdir()
+        self.assertEqual(tc._repo_root(inner), self.root.resolve())
+
+        # Initializing a nested git repo after caching must immediately resolve to inner.
+        sh(inner, "git", "init", "-q", "-b", "main")
+        self.assertEqual(tc._repo_root(inner), inner.resolve())
+
+        # Removing inner/.git must fall back cleanly to outer repo.
+        shutil.rmtree(inner / ".git")
+        self.assertEqual(tc._repo_root(inner), self.root.resolve())
+
+        # Removing outer/.git must fail (and negative result must not be cached once re-inited).
+        shutil.rmtree(self.root / ".git")
+        with self.assertRaises(tc.ContextError):
+            tc._repo_root(self.root)
+        sh(self.root, "git", "init", "-q", "-b", "main")
+        self.assertEqual(tc._repo_root(self.root), self.root.resolve())
+
+        # Running inside `.git/` itself must still fail like `git rev-parse --show-toplevel`.
+        with self.assertRaises(tc.ContextError):
+            tc._repo_root(self.root / ".git")
+
+        # Setting GIT_DIR bypasses fast path and invokes git_run.
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(self.root / ".git")}), \
+             mock.patch.object(shared_common, "git_run", wraps=shared_common.git_run) as spy:
+            shared_common.repo_root(self.root)
+            self.assertTrue(spy.called)
+
 
 if __name__ == "__main__":
     unittest.main()

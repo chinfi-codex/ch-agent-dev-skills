@@ -83,9 +83,23 @@ def _json_bytes(value) -> bytes:
     return (json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
-def _write_json(path: Path, value) -> None:
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(_json_bytes(value))
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _write_json(path: Path, value) -> None:
+    _write_bytes_atomic(path, _json_bytes(value))
 
 
 def _utc_now() -> str:
@@ -388,26 +402,50 @@ def _output_matches(expected: str, output: str) -> bool:
     return not expected or expected in output
 
 
-def _quarantine_names(config, root: Path):
+def _quarantine_names(config, root: Path, *, today=None):
     ac = _sibling("agents_config")
+    policy = _get(config, "verify-policy", "verify_policy", default={}) or {}
+    gov = _get(policy, "test-governance", "test_governance", default={}) or {}
+    configured_rel = _get(gov, "quarantine-file", "quarantine_file")
+    max_age_days = int(_get(policy, "quarantine-max-age-days", "quarantine_max_age_days", default=14) or 14)
+    today_date = today or datetime.date.today()
+
     if hasattr(ac, "quarantine"):
         entries = ac.quarantine(config, root)
     elif hasattr(ac, "quarantine_entries"):
         entries = ac.quarantine_entries(config, root)
-    elif hasattr(ac, "parse_yaml_subset") and (root / "dev" / "known-failures.yaml").is_file():
-        try:
-            data = ac.parse_yaml_subset((root / "dev" / "known-failures.yaml").read_text(encoding="utf-8"))
-        except (ValueError, OSError) as exc:
-            raise VerificationError("cannot parse quarantine list: %s" % exc)
-        entries = _get(data, "failures", default=[])
     else:
-        raise VerificationError("quarantined DoD requires dev/known-failures.yaml or agents_config.quarantine")
+        rel = str(configured_rel).strip() if configured_rel else "dev/known-failures.yaml"
+        qpath = Path(rel) if Path(rel).is_absolute() else (root / rel)
+        if not qpath.is_file():
+            raise VerificationError("quarantined DoD requires %s or agents_config.quarantine" % rel)
+        try:
+            th = _sibling("test_hygiene")
+            entries = th.parse_quarantine_entries(qpath.read_text(encoding="utf-8"))
+        except (ImportError, ValueError, OSError) as exc:
+            raise VerificationError("cannot parse quarantine list: %s" % exc)
+
     result = {}
     for entry in entries or []:
         name = _get(entry, "name")
+        raw_date = _get(entry, "registered-at", "registered_at", "first-seen", "first_seen")
         if (not name or not _get(entry, "signature") or not _get(entry, "owner")
-                or not _get(entry, "destination") or not _get(entry, "first-seen", "first_seen")):
-            raise VerificationError("quarantine entry lacks name/signature/owner/destination/first-seen")
+                or not _get(entry, "destination") or raw_date is None):
+            raise VerificationError(
+                "quarantine entry lacks name/signature/owner/destination/registered-at(or first-seen)"
+            )
+        try:
+            eff_date = datetime.date.fromisoformat(str(raw_date).strip())
+        except ValueError:
+            raise VerificationError("quarantine entry %s has invalid date: %r" % (name, raw_date))
+        if eff_date > today_date:
+            raise VerificationError("quarantine entry %s has future date %s" % (name, eff_date.isoformat()))
+        age = (today_date - eff_date).days
+        if age > max_age_days:
+            raise VerificationError(
+                "quarantine entry %s expired (%d days > %d, date=%s)" % (
+                    name, age, max_age_days, eff_date.isoformat())
+            )
         result[str(name)] = entry
     return result
 
@@ -703,9 +741,12 @@ def _run_tasks(*, issue_id, runner, base, repo, impl_dir, tasks, timeout, config
     document["pass"] = _compute_pass(document)
     document["generated_at"] = _utc_now()
     output = impl_dir / ("verification-%s.json" % runner)
-    _write_json(output, document)
+    is_full_run = any(record.get("kind") == "fast" for record in document.get("records", []))
+    advance = bool(is_full_run and document.get("pass") is True)
     write_evidence_and_manifest(impl_dir, issue_id, primary=document,
-                                auxiliary_documents=auxiliary_documents)
+                                auxiliary_documents=auxiliary_documents, advance=advance)
+    if not advance and (document.get("candidate_flow") or not _root_is_passing(output)):
+        _write_json(output, document)
     return document
 
 
@@ -722,7 +763,6 @@ def run_verification(args) -> dict:
         if red_path.is_file():
             red_document = _rehome_document(json.loads(red_path.read_text(encoding="utf-8")),
                                             impl_dir, generation_of(document))
-            _write_json(red_path, red_document)
             document["red_records"] = red_document.get("red_records", [])
             auxiliary_documents["verification-red.json"] = red_document
         bug_path = impl_dir / "bug-regression.json"
@@ -730,7 +770,6 @@ def run_verification(args) -> dict:
         if bug_path.is_file():
             bug_document = _rehome_document(json.loads(bug_path.read_text(encoding="utf-8")),
                                             impl_dir, generation_of(document))
-            _write_json(bug_path, bug_document)
             document["bug_regression"] = bug_document.get("bug_regression")
             auxiliary_documents["bug-regression.json"] = bug_document
 
@@ -768,7 +807,7 @@ def red_verification(args) -> dict:
     document["records"] = [record]
     red_path = impl_dir / "verification-red.json"
     previous_red = []
-    if red_path.is_file():
+    if record["pass"] and red_path.is_file():
         previous_document = _rehome_document(json.loads(red_path.read_text(encoding="utf-8")),
                                              impl_dir, generation_of(document))
         previous_red = previous_document.get("red_records", [])
@@ -777,9 +816,10 @@ def red_verification(args) -> dict:
     document["counts"] = _counts(document)
     document["pass"] = _compute_pass(document)
     document["generated_at"] = _utc_now()
-    _write_json(red_path, document)
     write_evidence_and_manifest(impl_dir, issue_id, primary=document,
                                 advance=False, document_name="verification-red.json")
+    if document["pass"]:
+        _write_json(red_path, document)
     return document
 
 
@@ -810,14 +850,20 @@ def bug_regression(args) -> dict:
             revert_records.append(_execute(task, runner=args.runner, repo=temporary, impl_dir=impl_dir,
                                            head=before["head"], tree=before["tree"], timeout=args.timeout,
                                            config=config, root=root, generation=generation_of(document)))
-        changed = [p for p in _git(temporary, "diff", "--name-only", "-z").stdout.split("\0") if p]
+        changed_tracked = [p for p in _git(temporary, "diff", "--name-only", "-z", "HEAD").stdout.split("\0") if p]
+        changed_untracked = [
+            p for p in _git(temporary, "ls-files", "--others", "--exclude-standard", "-z").stdout.split("\0") if p
+        ]
+        changed = sorted(set(changed_tracked) | set(changed_untracked))
         allowed = set(args.fix_path)
         scope_ok = bool(changed) and set(changed) <= allowed
         if not scope_ok and revert_records:
             revert_records[-1]["pass"] = False
             revert_records[-1]["status"] = "fail"
             extra = ("REVERT_SCOPE_FAIL changed=%s allowed=%s\n" % (changed, sorted(allowed))).encode()
-            _finish_raw(revert_records[-1], impl_dir, extra)
+            existing_raw = _artifact_path(impl_dir, revert_records[-1]["raw_log"]["path"]).read_bytes()
+            sep = b"" if (not existing_raw or existing_raw.endswith(b"\n")) else b"\n"
+            _finish_raw(revert_records[-1], impl_dir, existing_raw + sep + extra)
         test_task = {"id": "bug-red", "kind": "bug-red", "command": args.command, "cwd": args.cwd,
                      "expected_exit": "nonzero", "expected_output": args.expected_output or "",
                      "environment": [], "categories": [], "quarantine": [], "test_paths": list(args.test_path or [])}
@@ -862,9 +908,10 @@ def bug_regression(args) -> dict:
     document["counts"] = _counts(document)
     document["pass"] = _compute_pass(document)
     document["generated_at"] = _utc_now()
-    _write_json(impl_dir / "bug-regression.json", document)
     write_evidence_and_manifest(impl_dir, issue_id, primary=document,
                                 advance=False, document_name="bug-regression.json")
+    if document["pass"]:
+        _write_json(impl_dir / "bug-regression.json", document)
     return document
 
 
@@ -978,8 +1025,21 @@ def _current_generation(impl_dir: Path, issue_id: str):
     return matches[0] if matches else None
 
 
+def _root_is_passing(path: Path) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(existing, dict) and existing.get("pass") is True
+
+
 def _write_generation_manifest(impl_dir: Path, issue_id: str, document, documents,
-                               status: str, supersedes=None, evidence=False):
+                               status: str, supersedes=None, evidence=False,
+                               evidence_bytes=None,
+                               previous=None, update_roots: bool = False,
+                               root_documents=None):
     generation_dir = _artifact_path(impl_dir, "raw/" + generation_of(document))
     generation_dir.mkdir(parents=True, exist_ok=True)
     files = {}
@@ -990,9 +1050,9 @@ def _write_generation_manifest(impl_dir: Path, issue_id: str, document, document
         files[name] = "verification"
     if evidence:
         name = "evidence-%s.md" % issue_id
-        source = impl_dir / name
+        data = evidence_bytes if evidence_bytes is not None else (impl_dir / name).read_bytes()
         archived = generation_dir / name
-        archived.write_bytes(source.read_bytes())
+        archived.write_bytes(data)
         files[name] = "evidence"
     for value in documents.values():
         for record in _record_slots(value):
@@ -1020,6 +1080,15 @@ def _write_generation_manifest(impl_dir: Path, issue_id: str, document, document
     }
     if supersedes:
         manifest["supersedes"] = supersedes
+    if update_roots:
+        if previous:
+            previous_path, previous_manifest = previous
+            previous_manifest["status"] = "superseded"
+            _write_json(previous_path, previous_manifest)
+        if evidence and evidence_bytes is not None:
+            _write_bytes_atomic(impl_dir / ("evidence-%s.md" % issue_id), evidence_bytes)
+        for name, value in (root_documents or {}).items():
+            _write_json(impl_dir / name, value)
     _write_json(generation_dir / MANIFEST_NAME, manifest)
     return generation_dir / MANIFEST_NAME
 
@@ -1038,23 +1107,28 @@ def write_evidence_and_manifest(impl_dir: Path, issue_id: str, primary=None,
     render_md = is_full_run and not primary.get("candidate_flow")
     if advance is None:
         advance = is_full_run and primary.get("pass") is True
-    if render_md:
-        (impl_dir / ("evidence-%s.md" % issue_id)).write_text(
-            render_evidence(primary, issue_id), encoding="utf-8")
+    evidence_bytes = render_evidence(primary, issue_id).encode("utf-8") if render_md else None
     if primary is None:
         # Auxiliary red/bug generation: archive only its own evidence bundle.
         return impl_dir / "raw"
     previous = _current_generation(impl_dir, issue_id) if advance else None
-    documents = {document_name or ("verification-%s.json" % primary["runner"]): primary}
+    primary_name = document_name or ("verification-%s.json" % primary["runner"])
+    documents = {primary_name: primary}
     documents.update(auxiliary_documents)
+    root_documents = None
+    if advance:
+        root_documents = {primary_name: primary}
+        if not primary.get("candidate_flow"):
+            root_documents.update(auxiliary_documents)
     status = "current" if advance else "superseded"
     supersedes = previous[1]["generation"] if previous else None
     manifest = _write_generation_manifest(
-        impl_dir, issue_id, primary, documents, status, supersedes, evidence=render_md)
-    if advance and previous:
-        previous_path, previous_manifest = previous
-        previous_manifest["status"] = "superseded"
-        _write_json(previous_path, previous_manifest)
+        impl_dir, issue_id, primary, documents, status, supersedes,
+        evidence=render_md, evidence_bytes=evidence_bytes,
+        previous=previous if advance else None,
+        update_roots=bool(advance),
+        root_documents=root_documents,
+    )
     return manifest
 
 

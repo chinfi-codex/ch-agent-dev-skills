@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import tempfile
 from datetime import datetime, timezone
@@ -108,8 +109,117 @@ def git_run(
     return proc
 
 
+_GIT_ENV_OVERRIDES = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+)
+# Verified non-bare worktree roots keyed by resolved root Path ->
+# (git_dev, git_ino, meta_mtime_ns, head_path).
+_REPO_ROOT_CACHE: dict[Path, tuple[int, int, int, Path]] = {}
+
+
+def _verify_standard_git_worktree(candidate: Path, st: os.stat_result) -> Optional[tuple[int, int, int, Path]]:
+    """Return a cache token when *candidate* is unmistakably a standard Git worktree root.
+
+    Returns None (causing fallback to `git rev-parse --show-toplevel`) for
+    symlinks, bare repositories, `core.worktree` overrides, broken gitdir files,
+    or any non-standard layout.
+    """
+    git_marker = candidate / ".git"
+    mode = st.st_mode
+    if stat.S_ISLNK(mode):
+        return None
+    if stat.S_ISDIR(mode):
+        head_file = git_marker / "HEAD"
+        cfg_file = git_marker / "config"
+        try:
+            if not head_file.is_file():
+                return None
+            cfg_mtime = cfg_file.stat().st_mtime_ns
+            token = (st.st_dev, st.st_ino, cfg_mtime, head_file)
+            if _REPO_ROOT_CACHE.get(candidate) == token:
+                return token
+            cfg_text = cfg_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return None
+        for line in cfg_text.splitlines():
+            stripped = line.split("#", 1)[0].split(";", 1)[0].strip().lower()
+            if "=" not in stripped:
+                continue
+            key, val = (part.strip() for part in stripped.split("=", 1))
+            if key == "bare" and val == "true":
+                return None
+            if key == "worktree":
+                return None
+        return token
+
+    if stat.S_ISREG(mode):
+        cached = _REPO_ROOT_CACHE.get(candidate)
+        if cached is not None and cached[:3] == (st.st_dev, st.st_ino, st.st_mtime_ns):
+            if cached[3].is_file():
+                return cached
+            _REPO_ROOT_CACHE.pop(candidate, None)
+        try:
+            lines = git_marker.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            return None
+        if not lines or not lines[0].strip().startswith("gitdir:"):
+            return None
+        raw_gitdir = lines[0].strip()[len("gitdir:"):].strip()
+        if not raw_gitdir:
+            return None
+        gitdir = Path(raw_gitdir)
+        if not gitdir.is_absolute():
+            gitdir = (candidate / gitdir).resolve()
+        head_file = gitdir / "HEAD"
+        if not head_file.is_file():
+            return None
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, head_file)
+
+    return None
+
+
+def _fast_repo_root(resolved_dir: Path) -> Optional[Path]:
+    if any(os.environ.get(var) for var in _GIT_ENV_OVERRIDES):
+        return None
+    if ".git" in resolved_dir.parts:
+        return None
+    try:
+        start_dev = resolved_dir.stat().st_dev
+    except OSError:
+        return None
+    for candidate in (resolved_dir, *resolved_dir.parents):
+        try:
+            if candidate.stat().st_dev != start_dev:
+                # Git stops at filesystem boundaries unless GIT_DISCOVERY_ACROSS_FILESYSTEM is set.
+                return None
+            st = os.lstat(candidate / ".git")
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        token = _verify_standard_git_worktree(candidate, st)
+        if token is not None:
+            _REPO_ROOT_CACHE[candidate] = token
+            return candidate
+        _REPO_ROOT_CACHE.pop(candidate, None)
+        return None
+    return None
+
+
 def repo_root(path: Path, error_cls: type[Exception] = CommonError) -> Path:
-    return Path(git_run(path, "rev-parse", "--show-toplevel", error_cls=error_cls).stdout.strip()).resolve()
+    resolved = Path(path).resolve()
+    if resolved.is_dir():
+        found = _fast_repo_root(resolved)
+        if found is not None:
+            return found
+    try:
+        return Path(git_run(path, "rev-parse", "--show-toplevel", error_cls=error_cls).stdout.strip()).resolve()
+    except OSError as exc:
+        raise error_cls("cannot execute git: %s" % exc) from exc
 
 
 def is_legacy_local_human(config: dict, created_date: Optional[str]) -> bool:

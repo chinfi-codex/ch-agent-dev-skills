@@ -107,6 +107,99 @@ class IntentDistillTest(unittest.TestCase):
         self.assertTrue(data3["needs_distill"])
         self.assertEqual([c["ref"] for c in data3["candidates"]], ["codex:s-high"])
 
+    def test_watermark_preserves_unreturned_sessions_beyond_limit(self):
+        import time
+
+        base_t = time.time() - 600
+        for i in range(12):
+            p = self._write_codex(f"r{i:02d}.jsonl", f"s{i:02d}", f"架构原则 decision {i}")
+            os.utime(p, (base_t + i, base_t + i))
+
+        rc, out = _run("collect", "--repo", str(self.repo), "--since", "all", "--limit", "10", "--json")
+        self.assertEqual(rc, 0)
+        c1 = json.loads(out)
+        self.assertEqual(c1["total_delta"], 12)
+        self.assertEqual(len(c1["candidates"]), 10)
+        self.assertTrue(c1["has_more"])
+        self.assertLess(c1["watermark_ts"], c1["collected_at_ts"])
+
+        argv = ["commit-state", "--repo", str(self.repo), "--watermark-ts", str(c1["watermark_ts"]), "--json"]
+        for cand in c1["candidates"]:
+            argv += ["--ref", "%s=%s" % (cand["ref"], cand["updated_ts"])]
+        rc, out = _run(*argv)
+        self.assertEqual(rc, 0)
+        self.assertTrue((self.repo / ".local" / "intent-distill-state.json.lock").exists())
+
+        # Second collect MUST still return the 2 previously unreturned sessions
+        rc, out = _run("collect", "--repo", str(self.repo), "--limit", "10", "--json")
+        self.assertEqual(rc, 0)
+        c2 = json.loads(out)
+        self.assertEqual(c2["total_delta"], 2)
+        self.assertFalse(c2["has_more"])
+        self.assertEqual({cand["ref"] for cand in c2["candidates"]}, {"codex:s00", "codex:s01"})
+
+        argv2 = ["commit-state", "--repo", str(self.repo), "--watermark-ts", str(c2["watermark_ts"]), "--json"]
+        for cand in c2["candidates"]:
+            argv2 += ["--ref", "%s=%s" % (cand["ref"], cand["updated_ts"])]
+        rc, _ = _run(*argv2)
+        self.assertEqual(rc, 0)
+
+        rc, out = _run("collect", "--repo", str(self.repo), "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out)["total_delta"], 0)
+
+    def test_watermark_does_not_drop_sessions_created_during_slow_distillation(self):
+        from datetime import datetime, timezone
+        from unittest import mock
+
+        t0 = 1_760_000_000.0
+        p1 = self._write_codex("early.jsonl", "s-early", "架构原则：初始约束")
+        os.utime(p1, (t0 - 10, t0 - 10))
+
+        # Collect runs at T0
+        with mock.patch.object(idist, "_now_utc", return_value=datetime.fromtimestamp(t0, tz=timezone.utc)):
+            rc, out = _run("collect", "--repo", str(self.repo), "--since", "all", "--json")
+        self.assertEqual(rc, 0)
+        c1 = json.loads(out)
+        self.assertEqual([c["ref"] for c in c1["candidates"]], ["codex:s-early"])
+        self.assertEqual(c1["watermark_ts"], round(t0, 3))
+
+        # A new session lands at T0 + 30 while LLM distillation takes 300s (> 60s)
+        p2 = self._write_codex("during.jsonl", "s-during", "架构原则：蒸馏期间新增")
+        os.utime(p2, (t0 + 30, t0 + 30))
+
+        # Commit runs 300s later (T0 + 300) using collect's watermark_ts
+        with mock.patch.object(idist, "_now_utc", return_value=datetime.fromtimestamp(t0 + 300, tz=timezone.utc)):
+            rc, _ = _run(
+                "commit-state", "--repo", str(self.repo),
+                "--watermark-ts", str(c1["watermark_ts"]),
+                "--ref", "%s=%s" % (c1["candidates"][0]["ref"], c1["candidates"][0]["updated_ts"]),
+                "--json",
+            )
+        self.assertEqual(rc, 0)
+
+        # Next collect MUST still find s-during
+        with mock.patch.object(idist, "_now_utc", return_value=datetime.fromtimestamp(t0 + 360, tz=timezone.utc)):
+            rc, out = _run("collect", "--repo", str(self.repo), "--json")
+        self.assertEqual(rc, 0)
+        c2 = json.loads(out)
+        self.assertEqual([c["ref"] for c in c2["candidates"]], ["codex:s-during"])
+
+        # Even if --watermark-ts is omitted when passing --ref ref=<ts>, last_run_ts does not jump to T0 + 600
+        p3 = self._write_codex("during2.jsonl", "s-during2", "架构原则：省略 watermark 参数兜底")
+        os.utime(p3, (t0 + 400, t0 + 400))
+        with mock.patch.object(idist, "_now_utc", return_value=datetime.fromtimestamp(t0 + 700, tz=timezone.utc)):
+            rc, _ = _run(
+                "commit-state", "--repo", str(self.repo),
+                "--ref", "%s=%s" % (c2["candidates"][0]["ref"], c2["candidates"][0]["updated_ts"]),
+                "--json",
+            )
+        self.assertEqual(rc, 0)
+        with mock.patch.object(idist, "_now_utc", return_value=datetime.fromtimestamp(t0 + 720, tz=timezone.utc)):
+            rc, out = _run("collect", "--repo", str(self.repo), "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual([c["ref"] for c in json.loads(out)["candidates"]], ["codex:s-during2"])
+
 
 if __name__ == "__main__":
     unittest.main()

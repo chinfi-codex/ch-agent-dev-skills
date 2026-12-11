@@ -102,6 +102,46 @@ def _git(repo, *args, check=False, timeout=30):
     return result
 
 
+def _git_bytes(repo, *args, check=False, timeout=30):
+    result = subprocess.run(
+        ["git", "-c", "core.quotepath=off", "-C", str(repo), *args],
+        capture_output=True, text=False, timeout=timeout,
+    )
+    if check and result.returncode:
+        msg = (result.stderr or result.stdout or b"git failed").decode("utf-8", errors="replace").strip()
+        raise CleanupError(msg)
+    return result
+
+
+def _active_descendant_children(repo, branch, local_branches):
+    """Return active/ready child tickets whose branch descends from *branch*."""
+    import progress
+
+    candidates = []
+    for other in local_branches:
+        if other == branch:
+            continue
+        match = progress.ISSUE_ID_RE.search(other)
+        if match:
+            candidates.append((other, match.group(0).lower()))
+    if not candidates:
+        return []
+    tix_multi = {}
+    for feat in progress.find_features(repo):
+        for item in progress.load_issues(repo, feat, progress.load_events(feat), {}):
+            tix_multi.setdefault(item["id"], []).append(item)
+    active_children = []
+    for other, iid in candidates:
+        child = progress.resolve_ticket(tix_multi, iid, other)
+        if not child or child["status"] not in {"in-progress", "in-review", "mr-submitted",
+                                                "merged", "needs-human", "confirmed"}:
+            continue
+        result = _git(repo, "merge-base", "--is-ancestor", "refs/heads/" + branch, "refs/heads/" + other)
+        if result.returncode == 0:
+            active_children.append(f"{child['feature']}·{child['id']}({child['status']})")
+    return active_children
+
+
 def _full_oid(repo, revision):
     result = _git(repo, "rev-parse", "--verify", revision + "^{commit}")
     value = result.stdout.strip()
@@ -471,9 +511,9 @@ def discover_resources(repo):
             "worktrees": worktrees, "local_branches": local, "remote_branches": remote}
 
 
-def _read_config(repo):
+def _read_config(repo, config_path=None):
     import agents_config
-    path = Path(repo) / "dev" / "agents-config.md"
+    path = Path(config_path) if config_path else Path(repo) / "dev" / "agents-config.md"
     try:
         return agents_config.read_first_yaml_block(path), path
     except agents_config.ConfigError:
@@ -693,11 +733,11 @@ def _feature_candidate(repo, feature_dir, round_name=None):
     return candidate
 
 
-def _session_runtime_state(repo, subject, worktrees):
+def _session_runtime_state(repo, subject, worktrees, config=None):
     try:
         import host_adapters
         sessions = host_adapters.session_resource_state(
-            repo, subject=subject, worktrees=[item["path"] for item in worktrees])
+            repo, subject=subject, worktrees=[item["path"] for item in worktrees], config=config)
     except ImportError:
         sessions = {"status": "unknown", "sessions": [], "blockers": ["宿主能力模块不可用"]}
     except Exception as exc:
@@ -825,6 +865,10 @@ def make_plan(repo, ticket=None, feature_dir=None, intent="close", operation_id=
                     raise CleanupError("done 票不能使用 discard 改写历史")
                 plan["delete_branch"] = bool(local)
             if local and intent != RELEASE_INTENT:
+                active_children = _active_descendant_children(repo, branch, resources["local_branches"])
+                if active_children:
+                    plan["active_children"] = active_children
+                    raise CleanupError("该分支仍被在途/待派发票延展：" + "、".join(active_children[:4]))
                 refs.append(dict(local))
             patch_base = None
             if intent == "discard" and local:
@@ -903,7 +947,7 @@ def make_plan(repo, ticket=None, feature_dir=None, intent="close", operation_id=
             dev["entries"].sort(key=lambda item: item["abs"])
             plan["artifact_gc"] = {"files": generations["files"], "bytes": generations["bytes"],
                                    "protected": len(generations["protected"]), "warnings": generations["warnings"]}
-        session_runtime = _session_runtime_state(repo, subject, worktrees)
+        session_runtime = _session_runtime_state(repo, subject, worktrees, config=config)
         plan["session_runtime"] = session_runtime
         blockers = list(session_runtime["sessions"].get("blockers") or [])
         if ticket is not None:
@@ -1149,11 +1193,11 @@ def _salvage(repo, plan, operation_id):
                     shutil.copy2(obj, destination, follow_symlinks=False)
             manifest_files.append({key: entry[key] for key in ("path", "kind", "size", "sha256")})
         if analysis["tracked_changes"]:
-            patch = _git(resource_path(item), "diff", "--binary", "HEAD", check=True).stdout
+            patch = _git_bytes(resource_path(item), "diff", "--binary", "HEAD", check=True).stdout
             atomic_write(staging / "uncommitted.patch", patch)
     if needs_patch:
         ref = plan["_refs"][0]
-        patch = _git(repo, "diff", "--binary", plan["_patch_base"], ref["oid"], check=True).stdout
+        patch = _git_bytes(repo, "diff", "--binary", plan["_patch_base"], ref["oid"], check=True).stdout
         atomic_write(staging / "branch.patch", patch)
     manifest = {
         "schema": "agent-dev.salvage/v2", "operation_id": operation_id,
@@ -1189,8 +1233,14 @@ def resource_path(item):
 def _quiesce(repo, plan):
     for item in plan["_analyses"]:
         _verify_worktree_unchanged(item)
+    try:
+        config, _ = _read_config(repo, plan.get("_config_path"))
+    except Exception as exc:
+        raise CleanupError("读取仓库配置失败，无法核对宿主会话状态：" + str(exc),
+                           code="active-resource") from exc
     current = _session_runtime_state(repo, plan["subject"],
-                                     [item["resource"] for item in plan["_analyses"]])
+                                     [item["resource"] for item in plan["_analyses"]],
+                                     config=config)
     blockers = list(current["sessions"].get("blockers") or [])
     if plan["subject"]["kind"] == "feature":
         import integration_runtime
@@ -1576,6 +1626,9 @@ def apply_operation(repo, operation_id, confirm):
                                     authorized_at=auth["authorized_at"],
                                     round=subject.get("round"))
             if not rebuilt.get("eligible") or rebuilt["confirm"] != confirm:
+                detail = rebuilt.get("reason") or rebuilt.get("error")
+                if not rebuilt.get("eligible") and detail:
+                    raise StaleOperation("锁内重建计划被拒绝：" + str(detail))
                 raise StaleOperation("锁内重建计划与确认指纹不同；任何票/config/OID/ignored/dev/runtime 变化都需重新授权")
             return _run_operation(repo, operation_id, resume=False)
     except LockError as exc:

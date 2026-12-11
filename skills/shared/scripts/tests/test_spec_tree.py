@@ -35,6 +35,10 @@ TREE_ERROR_CASES = {
     "directory action": "  services/ [修改] 说明\n",
     "duplicate path": "  a.py [修改] 一\n  a.py [修改] 二\n",
     "dotdot segment": "  ../escape.py [修改] 越界\n",
+    "dotdot dir nested": "  a/../b/\n    x.py [修改] 越界目录\n",
+    "dotdot dir leading": "  ../escape/\n    x.py [修改] 越界目录\n",
+    "dot dir segment": "  a/./b/\n    x.py [修改] 当前目录段\n",
+    "empty dir segment": "  a//b/\n    x.py [修改] 空目录段\n",
     "stray line": "  这是裸文本说明行\n",
     "tabs": "\ta.py [修改] 说明\n",
 }
@@ -62,10 +66,55 @@ class SpecTreeParseTest(unittest.TestCase):
         self.assertIsNone(st.parse_tree(spec_with_tree(TREE).replace("```text", "```yaml")))
 
     def test_root_prefix_and_decoration_styles(self):
-        entries = st.parse_tree(spec_with_tree("myrepo/\n  myrepo/src/\n    ├── a.py [新增] 首个文件\n    └── b.py [修改] 第二个文件\n"))
+        entries = st.parse_tree(spec_with_tree("<repo>/\n  src/\n    ├── a.py [新增] 首个文件\n    └── b.py [修改] 第二个文件\n"))
         self.assertEqual([entry["path"] for entry in entries], ["src/a.py", "src/b.py"])
         entries = st.parse_tree(spec_with_tree("a.py [修改] 根级文件\n  nested/\n    inner.py [删除] 删除内部实现\n"))
         self.assertEqual([entry["path"] for entry in entries], ["a.py", "nested/inner.py"])
+
+    def test_fence_aware_section_preserves_hash_comments_inside_tree_block(self):
+        spec = (
+            "---\nstatus: 已确认（待拆解）\nspec-tree-version: 1\n---\n\n"
+            "# Spec\n\n"
+            "## 2. 示例\n\n"
+            "```markdown\n"
+            "### 3.1 伪造代码块里的示例标题\n"
+            "```\n\n"
+            "### 3.1 模块拆解\n\n"
+            "```text\n"
+            "# 顶层注释不应截断 3.1\n"
+            "<repo>/\n"
+            "  ## 二级注释也不应截断\n"
+            "  services/\n"
+            "    ### 三级注释也不应截断\n"
+            "    order.py [修改] 正常保留\n"
+            "```\n\n"
+            "### 3.2 下一个真实小节\n\n"
+            "```text\n"
+            "ignored.py [新增] 不应并入 3.1\n"
+            "```\n"
+        )
+        entries = st.parse_tree(spec)
+        self.assertEqual([entry["path"] for entry in entries], ["services/order.py"])
+
+    def test_nested_same_name_directories_are_not_double_stripped(self):
+        entries = st.parse_tree(spec_with_tree(
+            "app/\n"
+            "  app/core/\n"
+            "    x.py [修改] 嵌套同名目录文件\n"
+            "  utils/\n"
+            "    y.py [新增] 同级目录文件\n"
+        ))
+        self.assertEqual(
+            [entry["path"] for entry in entries],
+            ["app/app/core/x.py", "app/utils/y.py"],
+        )
+        entries_with_root = st.parse_tree(spec_with_tree(
+            "<repo>/\n"
+            "  app/\n"
+            "    app/core/\n"
+            "      x.py [修改] 显式根下嵌套同名目录\n"
+        ))
+        self.assertEqual([entry["path"] for entry in entries_with_root], ["app/app/core/x.py"])
 
     def test_note_free_text_with_brackets_and_hash(self):
         entries = st.parse_tree(spec_with_tree("a.py [修改] 关单逻辑 # 备注含 [修改] 字样\n"))
@@ -96,6 +145,14 @@ class SpecTreeParseTest(unittest.TestCase):
             bad.write_text(spec_with_tree(TREE).replace("spec-tree-version: 1", "spec-tree-version: 2"), encoding="utf-8")
             with self.assertRaisesRegex(st.SpecTreeError, "unsupported"):
                 st.spec_tree_version(bad)
+            bad_bool = Path(tmp) / "bad_bool.md"
+            bad_bool.write_text(spec_with_tree(TREE).replace("spec-tree-version: 1", "spec-tree-version: true"), encoding="utf-8")
+            with self.assertRaisesRegex(st.SpecTreeError, "unsupported"):
+                st.spec_tree_version(bad_bool)
+            bad_unicode = Path(tmp) / "bad_unicode.md"
+            bad_unicode.write_text(spec_with_tree(TREE).replace("spec-tree-version: 1", 'spec-tree-version: "¹"'), encoding="utf-8")
+            with self.assertRaisesRegex(st.SpecTreeError, "unsupported"):
+                st.spec_tree_version(bad_unicode)
             good = Path(tmp) / "good.md"
             good.write_text(spec_with_tree(TREE), encoding="utf-8")
             self.assertEqual(st.spec_tree_version(good), 1)

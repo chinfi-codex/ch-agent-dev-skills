@@ -260,11 +260,48 @@ class GiteaAdapter(ProviderAdapter):
         return self.get_json(self.repo_path + "/actions/runs/" + urllib.parse.quote(_string_id(run_id, "run_id"), safe=""))
 
     def _workflow_visible(self, workflow, run=None):
-        values = []
-        if isinstance(run, dict):
-            values.extend(run.get(k) for k in ("workflow", "workflow_name", "workflow_id", "name", "path"))
-        if any(str(v) == str(workflow) for v in values if v is not None):
-            return True
+        target = str(workflow)
+        if run is not None:
+            if not isinstance(run, dict):
+                return False
+            identity_keys = ("workflow", "workflow_name", "workflow_id", "name", "path")
+            present = {
+                k: str(run[k]).strip()
+                for k in identity_keys
+                if run.get(k) is not None and str(run[k]).strip()
+            }
+            if not present:
+                # A run with no workflow identity cannot be proved via repo workflow listing.
+                return "unknown"
+            if any(value == target for value in present.values()):
+                return True
+            raw_wf_id = run.get("workflow_id")
+            is_numeric_id = (
+                (isinstance(raw_wf_id, int) and not isinstance(raw_wf_id, bool))
+                or (isinstance(raw_wf_id, str) and raw_wf_id.strip().isdigit())
+            )
+            if not is_numeric_id:
+                return False
+            run_wf_id = str(raw_wf_id).strip()
+            try:
+                data = self.get_json(self.repo_path + "/actions/workflows")
+            except CIProofError:
+                return "unknown"
+            entries = data.get("workflows", []) if isinstance(data, dict) else data
+            if not isinstance(entries, list):
+                return "unknown"
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("id") is None or str(item.get("id")).strip() != run_wf_id:
+                    continue
+                if not any(str(item.get(k)) == target for k in ("id", "name", "path") if item.get(k) is not None):
+                    return False
+                for k in ("workflow", "workflow_name", "path"):
+                    if k in present and present[k] != target and present[k] != str(item.get(k) or ""):
+                        return False
+                return True
+            return False
         try:
             data = self.get_json(self.repo_path + "/actions/workflows")
         except CIProofError:
@@ -275,7 +312,7 @@ class GiteaAdapter(ProviderAdapter):
         for item in entries:
             if not isinstance(item, dict):
                 continue
-            if any(str(item.get(k)) == str(workflow) for k in ("id", "name", "path") if item.get(k) is not None):
+            if any(str(item.get(k)) == target for k in ("id", "name", "path") if item.get(k) is not None):
                 return True
         return False
 
@@ -589,6 +626,15 @@ def validate_proof(proof, *, repo=None, expected_ref=None, expected_commit=None,
             errors.append("verdict has no executed test inventory")
         elif any(not isinstance(item, dict) or not item.get("id") or item.get("status") not in ("pass", "quarantined") for item in executed):
             errors.append("verdict executed inventory contains a non-pass/non-quarantined item")
+        else:
+            pass_count = sum(1 for item in executed if item.get("status") == "pass")
+            quarantined_count = sum(1 for item in executed if item.get("status") == "quarantined")
+            if len(executed) != verdict["ran_n"]:
+                errors.append("verdict executed inventory length does not match ran_n")
+            if quarantined_count != verdict["quarantined_n"]:
+                errors.append("verdict quarantined_n does not match executed quarantined count")
+            if pass_count < 1:
+                errors.append("verdict executed inventory must contain at least one passing test")
         environment = verdict.get("environment")
         if not isinstance(environment, dict) or not environment.get("name"):
             errors.append("verdict lacks executed environment attribution")

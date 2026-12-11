@@ -593,6 +593,71 @@ class ProcessCheckV2Test(unittest.TestCase):
         self.assertEqual(code2, 1, out2)
         self.assertIn("denied unless declared", out2)
 
+    def test_evidence_pointer_accepts_polyglot_tests_pytest_selector_and_strict_supervisor(self):
+        (self.root / "src" / "order.ts").write_text("export const close = () => true;\n", encoding="utf-8")
+        (self.root / "src" / "order.test.ts").write_text("test('close', () => {});\n", encoding="utf-8")
+        (self.root / "src" / "auth.spec.ts").write_text("it('auth', () => {});\n", encoding="utf-8")
+        (self.root / "pkg").mkdir(parents=True, exist_ok=True)
+        (self.root / "pkg" / "order_test.go").write_text("package pkg\n", encoding="utf-8")
+        sh(self.root, "git", "add", "src/order.ts", "src/order.test.ts", "src/auth.spec.ts", "pkg/order_test.go")
+        sh(self.root, "git", "commit", "-qm", "add polyglot test files")
+
+        # Current candidate supervisor evidence has DoD-1; stale raw gen & impl/ have DoD-99.
+        gen_cur = self.feature / "integration" / "raw" / "gen-cur" / "issue-001"
+        gen_stale = self.feature / "integration" / "raw" / "zzz-stale" / "issue-001"
+        gen_cur.mkdir(parents=True, exist_ok=True)
+        gen_stale.mkdir(parents=True, exist_ok=True)
+        (gen_cur / "verification-supervisor.json").write_text(
+            json.dumps({"records": [{"id": "DoD-1"}]}), encoding="utf-8"
+        )
+        (gen_stale / "verification-supervisor.json").write_text(
+            json.dumps({"records": [{"id": "DoD-99"}]}), encoding="utf-8"
+        )
+        (self.impl / "verification-supervisor.json").write_text(
+            json.dumps({"records": [{"id": "DoD-99"}]}), encoding="utf-8"
+        )
+        (self.impl / "verification-implementer.json").write_text(
+            json.dumps({"records": [{"id": "DoD-1"}]}), encoding="utf-8"
+        )
+
+        valid_cases = [
+            "`src/order.ts:close` `src/order.test.ts` `verification-supervisor.json#DoD-1`",
+            "`src/order.ts:close` `src/auth.spec.ts` `verification-supervisor.json#DoD-1`",
+            "`src/order.ts:close` `pkg/order_test.go` `verification-supervisor.json#DoD-1`",
+            "`src/a.py:f` `tests/test_dod.py::TestDod::test_ok` `verification-supervisor.json#DoD-1`",
+            "`src/order.ts:close` `src/order.test.ts::should_close` `verification-supervisor.json#DoD-1`",
+            "`src/a.py:f` `tests/test_dod.py::test_ok` `verification-implementer.json#DoD-1`",
+        ]
+        for text in valid_cases:
+            with self.subTest(text=text):
+                self.assertIsNone(
+                    pc._evidence_pointer_problem(
+                        text, self.root, self.impl, extra_dirs=[gen_cur], strict_supervisor=True
+                    )
+                )
+
+        # Strict candidate binding refuses stale generation / impl fallback for verification-supervisor.json
+        stale_err = pc._evidence_pointer_problem(
+            "`src/a.py:f` `tests/test_dod.py::test_ok` `verification-supervisor.json#DoD-99`",
+            self.root, self.impl, extra_dirs=[gen_cur], strict_supervisor=True,
+        )
+        self.assertIsNotNone(stale_err)
+        self.assertIn("fragment is absent", stale_err)
+
+        missing_ev = pc._evidence_pointer_problem(
+            "`src/a.py:f` `tests/test_dod.py` `verification-supervisor.json#DoD-1`",
+            self.root, self.impl, extra_dirs=[], strict_supervisor=True,
+        )
+        self.assertIsNotNone(missing_ev)
+        self.assertIn("artifact is missing", missing_ev)
+
+        absent_test = pc._evidence_pointer_problem(
+            "`src/order.ts:close` `src/missing.test.ts` `verification-supervisor.json#DoD-1`",
+            self.root, self.impl, extra_dirs=[gen_cur], strict_supervisor=True,
+        )
+        self.assertIsNotNone(absent_test)
+        self.assertIn("absent at HEAD", absent_test)
+
 
 if __name__ == "__main__":
     unittest.main()

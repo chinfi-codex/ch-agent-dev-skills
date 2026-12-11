@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import datetime
 import hashlib
 import io
 import json
@@ -446,21 +447,28 @@ class VerifyIssueTest(unittest.TestCase):
 
     def test_quarantine_requires_config_and_raw_skip_proof(self):
         self.write_categories("categories:\n  DoD-1: {quarantine: [known-test]}\n")
+        today_iso = datetime.date.today().isoformat()
         (self.root / "dev/known-failures.yaml").write_text(
             "failures:\n  - name: known-test\n    returncode: 1\n    signature: known failure\n"
-            "    owner: test-owner\n    destination: issue-999\n    first-seen: 2026-11-01\n",
+            "    owner: test-owner\n    destination: issue-999\n    first-seen: %s\n" % today_iso,
             encoding="utf-8")
         self.commit_test_dod('print("dod-ok"); print("QUARANTINED SKIP known-test")\n')
         code, out = self.run_ticket()
         self.assertEqual(code, 0, out)
         document = json.loads((self.impl / "verification-implementer.json").read_text())
         self.assertEqual(document["records"][0]["status"], "quarantined")
+        passing_gen = vi.generation_of(document)
         self.commit_test_dod('print("dod-ok")\n')
         code, out = self.run_ticket()
         self.assertEqual(code, 1, out)
-        document = json.loads((self.impl / "verification-implementer.json").read_text())
-        self.assertFalse(document["records"][0]["pass"])
-        self.assertEqual(document["records"][0]["status"], "fail")
+        # Failing rerun preserves passing root copy and archives the failed run in its own superseded generation.
+        root_after = json.loads((self.impl / "verification-implementer.json").read_text())
+        self.assertEqual(vi.generation_of(root_after), passing_gen)
+        failed_gens = [p.parent for p in (self.impl / "raw").glob("*/" + vi.MANIFEST_NAME) if p.parent.name != passing_gen]
+        self.assertEqual(len(failed_gens), 1)
+        failed_doc = json.loads((failed_gens[0] / "verification-implementer.json").read_text())
+        self.assertFalse(failed_doc["records"][0]["pass"])
+        self.assertEqual(failed_doc["records"][0]["status"], "fail")
 
     def test_load_flake_timeout_serial_retry_passes_with_two_raw_logs(self):
         fd, marker_name = tempfile.mkstemp(prefix="verify-load-flake-")
@@ -499,6 +507,152 @@ class VerifyIssueTest(unittest.TestCase):
         self.config.write_text(CONFIG.replace("python3 -I tests/test_fast.py", "python3 -I tests/test_fast.py full"),
                                encoding="utf-8")
         self.assertNotEqual(self.run_ticket()[0], 0)
+
+    def test_failed_rerun_preserves_passing_root_artifacts_and_failed_red_does_not_poison(self):
+        # 1. Failed red (ImportError) must not poison verification-red.json for subsequent passing red + run.
+        fail_red = (
+            "red", "--issue", str(self.issue), "--repo", str(self.root), "--id", "red-bad",
+            "--command", 'python3 -I -c "raise ImportError(\'not-assertion\')"',
+            "--test-path", "tests/test_dod.py", *self.identity(),
+        )
+        self.assertEqual(self.call(*fail_red)[0], 1)
+        self.assertFalse((self.impl / "verification-red.json").exists())
+
+        ok_red = (
+            "red", "--issue", str(self.issue), "--repo", str(self.root), "--id", "red-good",
+            "--command", 'python3 -I -c "raise AssertionError(\'first-red\')"',
+            "--expected-output", "first-red", "--test-path", "tests/test_dod.py", *self.identity(),
+        )
+        self.assertEqual(self.call(*ok_red)[0], 0)
+        # Another failed red with a different id must leave existing passing root verification-red.json intact.
+        self.assertEqual(self.call(*fail_red)[0], 1)
+        root_red = json.loads((self.impl / "verification-red.json").read_text(encoding="utf-8"))
+        self.assertEqual([r["id"] for r in root_red["red_records"]], ["red-good"])
+        self.assertTrue(root_red["pass"])
+
+        # 2. Passing implementer run advances current generation and writes root copies.
+        code, out = self.run_ticket("implementer")
+        self.assertEqual(code, 0, out)
+        impl_before = (self.impl / "verification-implementer.json").read_bytes()
+        impl_doc = json.loads(impl_before.decode("utf-8"))
+        evidence_before = (self.impl / "evidence-issue-001.md").read_bytes()
+        red_before = (self.impl / "verification-red.json").read_bytes()
+
+        # 3. Same-runner failing implementer rerun on dirty tree must NOT overwrite passing root
+        #    verification-implementer.json, evidence-issue-001.md, or verification-red.json,
+        #    while still archiving the failed run in its own superseded generation.
+        gens_before = {p.parent.name for p in (self.impl / "raw").glob("*/" + vi.MANIFEST_NAME)}
+        (self.root / "src/a.py").write_text("dirty = 1\n", encoding="utf-8")
+        try:
+            fail_same_code, _ = self.run_ticket("implementer")
+            self.assertEqual(fail_same_code, 1)
+            fail_sup_code, _ = self.run_ticket("supervisor")
+            self.assertEqual(fail_sup_code, 1)
+        finally:
+            (self.root / "src/a.py").write_text("a = 2\n", encoding="utf-8")
+        self.assertEqual((self.impl / "verification-implementer.json").read_bytes(), impl_before)
+        self.assertEqual((self.impl / "evidence-issue-001.md").read_bytes(), evidence_before)
+        self.assertEqual((self.impl / "verification-red.json").read_bytes(), red_before)
+        current_path, current_manifest = vi._current_generation(self.impl, "issue-001")
+        self.assertEqual(current_manifest["generation"], vi.generation_of(impl_doc))
+        self.assertEqual((current_path.parent / "verification-implementer.json").read_bytes(), impl_before)
+        self.assertEqual((current_path.parent / "evidence-issue-001.md").read_bytes(), evidence_before)
+        self.assertEqual((current_path.parent / "verification-red.json").read_bytes(), red_before)
+        gens_after = {p.parent.name for p in (self.impl / "raw").glob("*/" + vi.MANIFEST_NAME)}
+        new_gens = gens_after - gens_before
+        self.assertEqual(len(new_gens), 2)
+        for gen in new_gens:
+            m = json.loads((self.impl / "raw" / gen / vi.MANIFEST_NAME).read_text(encoding="utf-8"))
+            self.assertEqual(m["status"], "superseded")
+
+    def test_bug_regression_checks_staged_and_untracked_and_preserves_revert_log(self):
+        self.issue.write_text(ISSUE.replace("type: feature", "type: bug"), encoding="utf-8")
+        sh(self.root, "git", "add", str(self.issue.relative_to(self.root)))
+        sh(self.root, "git", "commit", "-qm", "mark bug ticket")
+        self.context = tc.create_context(self.issue, self.root, self.context_path)
+        test_cmd = 'python3 -I -c "from pathlib import Path; assert Path(\'src/a.py\').read_text() == \'a = 2\\n\'"'
+
+        # 1. Standard staged revert via `git checkout HEAD~2 -- src/a.py` + `git checkout HEAD -- src/a.py` passes!
+        base_rev = self.context["base"]
+        args_ok = (
+            "bug-regression", "implementer", "--issue", str(self.issue), "--repo", str(self.root),
+            "--command", test_cmd, "--expected-output", "AssertionError",
+            "--test-path", "tests/test_dod.py", "--fix-path", "src/a.py",
+            "--revert-command", f"git checkout {base_rev} -- src/a.py",
+            "--restore-command", "git checkout HEAD -- src/a.py",
+            *self.identity(),
+        )
+        code, out = self.call(*args_ok)
+        self.assertEqual(code, 0, out)
+        good_doc = json.loads((self.impl / "bug-regression.json").read_text(encoding="utf-8"))
+        self.assertTrue(good_doc["bug_regression"]["pass"])
+
+        # 2. Staged/untracked out-of-scope edit fails REVERT_SCOPE_FAIL and appends to original revert log.
+        args_bypass = (
+            "bug-regression", "implementer", "--issue", str(self.issue), "--repo", str(self.root),
+            "--command", test_cmd, "--expected-output", "AssertionError",
+            "--test-path", "tests/test_dod.py", "--fix-path", "src/a.py",
+            "--revert-command",
+            'python3 -I -c "from pathlib import Path; print(\'ORIG_REVERT_OUT\'); '
+            'Path(\'src/a.py\').write_text(\'a = 1\\n\'); Path(\'src/leak.py\').write_text(\'x=1\\n\')"',
+            "--restore-command",
+            'python3 -I -c "from pathlib import Path; Path(\'src/a.py\').write_text(\'a = 2\\n\'); '
+            'Path(\'src/leak.py\').unlink(missing_ok=True)"',
+            *self.identity(),
+        )
+        code_bad, _ = self.call(*args_bypass)
+        self.assertEqual(code_bad, 1)
+        # Original passing root bug-regression.json is preserved; failed generation archive keeps both original log and REVERT_SCOPE_FAIL.
+        self.assertTrue(json.loads((self.impl / "bug-regression.json").read_text(encoding="utf-8"))["pass"])
+        archived = sorted((self.impl / "raw").glob("*/bug-regression.json"))
+        failed_docs = [json.loads(p.read_text(encoding="utf-8")) for p in archived]
+        failed = [d for d in failed_docs if not d["pass"]]
+        self.assertTrue(failed)
+        raw_text = (self.impl / failed[-1]["bug_regression"]["revert"][-1]["raw_log"]["path"]).read_text(encoding="utf-8")
+        self.assertIn("ORIG_REVERT_OUT", raw_text)
+        self.assertIn("REVERT_SCOPE_FAIL", raw_text)
+        self.assertIn("src/leak.py", raw_text)
+
+    def test_quarantine_unifies_configured_path_block_scalars_registered_at_and_ttl(self):
+        self.config.write_text(
+            CONFIG.replace(
+                "categories-file: null",
+                "categories-file: dev/test-categories.yaml",
+            ).replace(
+                "  test-change: [tests/**]",
+                "  test-change: [tests/**]\n  quarantine-max-age-days: 14\n  test-governance:\n"
+                "    mode: semantic-tiered\n    quarantine-file: tests/test_quarantine.yaml",
+            ),
+            encoding="utf-8",
+        )
+        (self.root / "dev/test-categories.yaml").write_text(
+            "categories:\n  DoD-1: {quarantine: [known-block-test]}\n", encoding="utf-8"
+        )
+        today_iso = datetime.date.today().isoformat()
+        qfile = self.root / "tests/test_quarantine.yaml"
+        qfile.write_text(
+            "failures:\n"
+            "  - name: known-block-test\n"
+            "    signature: AssertionError\n"
+            "    owner: alice\n"
+            "    destination: issue-999\n"
+            f"    registered-at: {today_iso}\n"
+            "    note: |-\n"
+            "      multiline note: with colon and # hash\n",
+            encoding="utf-8",
+        )
+        self.commit_test_dod('print("dod-ok"); print("QUARANTINED SKIP known-block-test")\n')
+        code, out = self.run_ticket()
+        self.assertEqual(code, 0, out)
+
+        # Expired entry (> 14 days) must be rejected fail-closed!
+        expired_iso = (datetime.date.today() - datetime.timedelta(days=30)).isoformat()
+        qfile.write_text(
+            qfile.read_text(encoding="utf-8").replace(today_iso, expired_iso), encoding="utf-8"
+        )
+        code_exp, out_exp = self.run_ticket()
+        self.assertEqual(code_exp, 2, out_exp)
+        self.assertIn("expired", out_exp)
 
 
 class CandidateVerificationTest(unittest.TestCase):

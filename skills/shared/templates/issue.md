@@ -1,11 +1,9 @@
 ---
-
-> 写作成本：保留本模板全部必需内容；事实用稳定 ID 与来源引用承接，不复述上游整段正文。完整行为、边界与断言不得省略。修订只编辑变化处，独立判断不可复用他人结论。
 feature-slug: <feature-slug>
 campaign-id: <campaign-id>
 issue-id: issue-001
 title: <一句话标题，动词开头>
-type: feature         # feature / bug；bug 票须做回归有效性验证（revert 修复见红），规则见 /implement Step 5
+type: feature         # feature / bug；bug 票须做回归有效性验证（revert 修复见红），规则见 /implement Step 3
 review-findings: []    # 仅候选回修票：填上轮 receipt 的 finding id 列表，供 review-handoff 关联证据；首轮 / 普通票留空
 status: proposed        # proposed / confirmed / in-progress / in-review / mr-submitted / merged / needs-human / done / deferred / cancelled
 blocked-by: []          # 例如 [issue-001]；merged（已合入集成分支）或 done（feature 已验收）解锁下游
@@ -24,6 +22,8 @@ tracker-iid:            # tracker: gitlab 时回写 GitLab issue IID
 tracker-url:
 created: YYYY-MM-DD
 ---
+
+> 写作成本：保留本模板全部必需内容；事实用稳定 ID 与来源引用承接，不复述上游整段正文。完整行为、边界与断言不得省略。修订只编辑变化处，独立判断不可复用他人结论。
 
 # <title>
 

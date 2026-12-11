@@ -113,6 +113,29 @@ class OrcaReviewTest(unittest.TestCase):
         with patch.object(orca_review, 'query', side_effect=ValueError('offline')):
             self.assertTrue(orca_review.resource_blockers(['/tmp/probe']))
 
+    def test_resource_blockers_empty_worktrees_skips_orca_cli(self):
+        with patch.object(orca_review, 'query', side_effect=AssertionError('must not query Orca CLI')) as mocked:
+            self.assertEqual(orca_review.resource_blockers([]), [])
+            mocked.assert_not_called()
+
+    def test_subprocess_errors_wrapped_by_orca_read_and_host_adapters(self):
+        import subprocess
+        config = fixture()
+        for exc in (subprocess.CalledProcessError(1, ['orca'], stderr='daemon down'),
+                    subprocess.TimeoutExpired(['orca'], 30)):
+            with self.subTest(exc=type(exc).__name__):
+                with patch.object(orca_review, 'query', side_effect=exc):
+                    with self.assertRaises(ValueError):
+                        orca_review.read(self.identity, config)
+                    with self.assertRaises(host_adapters.HostCapabilityError):
+                        host_adapters.verify_review_session(
+                            'orca', self.identity, {'session': 'other', 'agent': 'development'},
+                            {'review': self.binding}, config)
+                    with self.assertRaises(host_adapters.HostCapabilityError):
+                        host_adapters.write_review_binding(
+                            'orca', self.identity, {'session': 'other', 'agent': 'development'},
+                            self.binding, config)
+
     def test_incremental_scope_and_result_binding_must_match(self):
         inc_base = 'a' * 40
         inc_binding = dict(self.binding, round=2, review_scope='incremental', incremental_base=inc_base)

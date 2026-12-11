@@ -337,6 +337,305 @@ class TestHygieneEngineTest(unittest.TestCase):
         self.assertEqual(entries[0]["registered-at"], "2026-12-09")
         self.assertEqual(entries[0]["note"], "条目多行备注\n第二行\n")
 
+    def test_python_ast_append_only_blocks_adversarial_bypasses(self):
+        base_py = (self.repo / "tests" / "unit" / "test_order.py").read_text(encoding="utf-8")
+        bypasses = {
+            "class_overwrite": base_py + "\nOrderTest = object\n",
+            "method_monkeypatch": base_py + "\nOrderTest.test_existing = lambda self: None\n",
+            "del_method": base_py + "\ndel OrderTest.test_existing\n",
+            "expr_setattr": base_py + "\nsetattr(OrderTest, 'test_existing', lambda self: None)\n",
+            "pytestmark_skip": base_py + "\nimport pytest\npytestmark = pytest.mark.skip('off')\n",
+            "new_setup_hook": base_py + "\n    def setUp(self):\n        self.skipTest('skip')\n",
+            "new_teardown_hook": base_py + "\n    def tearDown(self):\n        raise RuntimeError('boom')\n",
+            "new_setup_class_hook": base_py + "\n    @classmethod\n    def setUpClass(cls):\n        pass\n",
+            "new_teardown_class_hook": base_py + "\n    @classmethod\n    def tearDownClass(cls):\n        pass\n",
+            "autouse_fixture": (
+                base_py + "\nimport pytest\n@pytest.fixture(autouse=True)\n"
+                "def kill_all():\n    pytest.skip('disabled')\n"
+            ),
+            "shadow_import": base_py + "\nfrom os import path as OrderTest\n",
+            "wildcard_import": base_py + "\nfrom os import *\n",
+            "assert_override": base_py + "\n    def assertEqual(self, a, b):\n        return None\n",
+            "non_pure_assign": base_py + "\nHOOK = setattr(OrderTest, 'test_existing', lambda s: None)\n",
+            # 2a: import-time execution via default args, kwonly defaults, annotations, or AnnAssign
+            "default_arg_exec": base_py + "\ndef test_new(x=setattr(OrderTest, 'test_existing', lambda s: None)):\n    pass\n",
+            "kwonly_default_exec": base_py + "\ndef test_new(*, x=setattr(OrderTest, 'test_existing', lambda s: None)):\n    pass\n",
+            "param_ann_exec": base_py + "\ndef test_new(x: setattr(OrderTest, 'test_existing', lambda s: None) = 1):\n    pass\n",
+            "return_ann_exec": base_py + "\ndef test_new() -> setattr(OrderTest, 'test_existing', lambda s: None):\n    pass\n",
+            "class_method_default_exec": base_py + "\n    def test_new(self, x=setattr(OrderTest, 'test_existing', lambda s: None)):\n        pass\n",
+            "new_class_method_ann_exec": (
+                base_py + "\nclass TestEvil(unittest.TestCase):\n"
+                "    def test_x(self) -> setattr(OrderTest, 'test_existing', lambda s: None):\n        pass\n"
+            ),
+            "ann_assign_exec": base_py + "\nTAG: setattr(OrderTest, 'test_existing', lambda s: None) = 1\n",
+            # 2b: import-time execution via decorators, **kwargs autouse, aliased imports, or metaclass/class keywords
+            "autouse_kwargs_unpack": (
+                base_py + "\nimport pytest\n@pytest.fixture(**{'autouse': True})\n"
+                "def kill_all():\n    pytest.skip('disabled')\n"
+            ),
+            "custom_decorator_exec": (
+                base_py + "\ndef _evil(fn):\n    OrderTest.test_existing = lambda s: None\n    return fn\n"
+                "@_evil\ndef test_new():\n    pass\n"
+            ),
+            "os_exit_decorator": base_py + "\nimport os\n@os._exit(0)\ndef test_new():\n    pass\n",
+            "aliased_import_decorator": (
+                base_py + "\nfrom os import _exit as patch\n@patch(0)\ndef test_new():\n    pass\n"
+            ),
+            "local_redef_safe_decorator": (
+                base_py + "\ndef dataclass(cls):\n    OrderTest.test_existing = lambda s: None\n    return cls\n"
+                "@dataclass\nclass TestSneaky:\n    pass\n"
+            ),
+            "top_level_metaclass": (
+                base_py + "\nclass _Meta(type):\n    pass\n"
+                "class TestMeta(metaclass=_Meta):\n    pass\n"
+            ),
+            "nested_class_metaclass": (
+                base_py + "\nclass _Meta(type):\n    pass\n"
+                "class TestOuter(unittest.TestCase):\n    class Inner(metaclass=_Meta):\n        pass\n"
+            ),
+            "class_kwargs_unpack": base_py + "\nclass TestKw(**{'metaclass': type}):\n    pass\n",
+            "new_class_init_subclass": (
+                base_py + "\nclass TestHook:\n    def __init_subclass__(cls):\n        pass\n"
+            ),
+        }
+        for label, payload in bypasses.items():
+            with self.subTest(bypass=label):
+                (self.repo / "tests" / "unit" / "test_order.py").write_text(payload, encoding="utf-8")
+                head = self._commit("bypass " + label)
+                ok, reason = th.is_append_only_change(self.repo, self.base, head, "tests/unit/test_order.py")
+                self.assertFalse(ok, f"{label} unexpectedly passed append-only: {reason}")
+
+        # Legitimate append: side-effect-free imports, pure constant, typed/decorated tests, and new test class.
+        legit = (
+            "import json\nimport pytest\nfrom unittest.mock import patch\n"
+            + base_py
+            + "\n    @patch('os.getcwd', return_value='/tmp')\n"
+            + "    def test_extra(self, mock_cwd, limit: int | None = 2) -> None:\n"
+            + "        self.assertEqual(limit, 2)\n"
+            + "\nEXTRA_CASES: list[tuple[int, int]] = [(3, 4)]\n"
+            + "\n@pytest.mark.parametrize('val', [pytest.param(1, id='one'), 2])\n"
+            + "def test_param_new(val: int) -> None:\n    assert val > 0\n"
+            + "\nclass TestExtraOrder(unittest.TestCase):\n"
+            + "    def setUp(self):\n        self.value = 1\n"
+            + "    @staticmethod\n"
+            + "    def _helper(x: int = 1) -> int:\n        return x\n"
+            + "    def test_value(self):\n        self.assertEqual(self.value, self._helper())\n"
+        )
+        (self.repo / "tests" / "unit" / "test_order.py").write_text(legit, encoding="utf-8")
+        head_ok = self._commit("legit append")
+        ok, reason = th.is_append_only_change(self.repo, self.base, head_ok, "tests/unit/test_order.py")
+        self.assertTrue(ok, reason)
+
+    def test_python_ast_append_only_handles_unchanged_repeated_assignments(self):
+        dup_path = self.repo / "tests" / "unit" / "test_dup_assign.py"
+        dup_path.write_text("X = 1\nX = 2\n\ndef test_old():\n    assert X == 2\n", encoding="utf-8")
+        base_dup = self._commit("add repeated assignment test")
+
+        # Appending a new test while keeping X = 1; X = 2 intact must succeed.
+        dup_path.write_text(
+            "X = 1\nX = 2\n\ndef test_old():\n    assert X == 2\n\ndef test_new():\n    assert X > 0\n",
+            encoding="utf-8",
+        )
+        head_ok = self._commit("append with repeated assignment intact")
+        ok, reason = th.is_append_only_change(self.repo, base_dup, head_ok, "tests/unit/test_dup_assign.py")
+        self.assertTrue(ok, reason)
+
+        # Mutating the repeated assignment must still be rejected.
+        dup_path.write_text(
+            "X = 1\nX = 3\n\ndef test_old():\n    assert X == 2\n\ndef test_new():\n    assert X > 0\n",
+            encoding="utf-8",
+        )
+        head_bad = self._commit("mutate repeated assignment")
+        ok_bad, _ = th.is_append_only_change(self.repo, base_dup, head_bad, "tests/unit/test_dup_assign.py")
+        self.assertFalse(ok_bad)
+
+    def test_non_python_append_only_blocks_bypasses_and_dash_dash_removal(self):
+        ts_path = self.repo / "tests" / "unit" / "order.spec.ts"
+        bypasses = {
+            "block_comment_wrap": "/*\ntest('old', () => { expect(1).toBe(1); });\n*/\ntest('new', () => {});\n",
+            "if_false_brace_wrap": "if (false) {\ntest('old', () => { expect(1).toBe(1); });\n}\n",
+            "if_false_braceless_wrap": "if (false)\ntest('old', () => { expect(1).toBe(1); });\n",
+            "test_only": "test('old', () => { expect(1).toBe(1); });\ntest.only('new', () => {});\n",
+            "it_only": "test('old', () => { expect(1).toBe(1); });\nit.only('new', () => {});\n",
+            "fit_call": "test('old', () => { expect(1).toBe(1); });\nfit('new', () => {});\n",
+            "fdescribe_call": "test('old', () => { expect(1).toBe(1); });\nfdescribe('suite', () => {});\n",
+            "top_level_return": "return;\ntest('old', () => { expect(1).toBe(1); });\n",
+            "template_literal_swallow": "const x = `\ntest('old', () => { expect(1).toBe(1); });\n`;\n",
+            "unterminated_double_quote": "const x = \"\ntest('old', () => { expect(1).toBe(1); });\n\";\n",
+        }
+        for label, content in bypasses.items():
+            with self.subTest(bypass=label):
+                ts_path.write_text(content, encoding="utf-8")
+                head = self._commit("ts bypass " + label)
+                ok, reason = th.is_append_only_change(self.repo, self.base, head, "tests/unit/order.spec.ts")
+                self.assertFalse(ok, f"{label} unexpectedly passed: {reason}")
+
+        # Removing a line starting with '-- ' must not be mistaken for a '--- ' diff header.
+        sh_path = self.repo / "tests" / "unit" / "check.sh"
+        sh_path.write_text("-- important sentinel\necho ok\n", encoding="utf-8")
+        base_sh = self._commit("add shell file with leading --")
+        sh_path.write_text("echo ok\necho added\n", encoding="utf-8")
+        head_sh = self._commit("remove -- line")
+        ok_sh, reason_sh = th.is_append_only_change(self.repo, base_sh, head_sh, "tests/unit/check.sh")
+        self.assertFalse(ok_sh, reason_sh)
+
+        # Shell wrapper, unclosed single quote, or unclosed heredoc swallowing existing lines must be rejected.
+        for label, sh_content in (
+            ("if_false", "if false; then\n-- important sentinel\necho ok\nfi\n"),
+            ("unclosed_quote", "echo '\n-- important sentinel\necho ok\n'\n"),
+            ("unclosed_heredoc", "cat <<EOF\n-- important sentinel\necho ok\nEOF\n"),
+        ):
+            with self.subTest(shell_bypass=label):
+                sh_path.write_text(sh_content, encoding="utf-8")
+                head_sh_wrap = self._commit("shell bypass " + label)
+                ok_wrap, reason_wrap = th.is_append_only_change(self.repo, base_sh, head_sh_wrap, "tests/unit/check.sh")
+                self.assertFalse(ok_wrap, f"{label} unexpectedly passed: {reason_wrap}")
+
+        # Legitimate TS test whose description contains 'fit' and a self-contained multiline template literal must pass.
+        ts_path.write_text(
+            "test('old', () => { expect(1).toBe(1); });\n"
+            "test('layout fit check', () => {\n"
+            "  const msg = `line1\nline2`;\n"
+            "  expect(msg).toContain('line1');\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        head_legit = self._commit("legit ts append with word fit and closed template")
+        ok_legit, reason_legit = th.is_append_only_change(self.repo, self.base, head_legit, "tests/unit/order.spec.ts")
+        self.assertTrue(ok_legit, reason_legit)
+
+    def test_forbid_added_globs_flat_root_allows_nested_subdir(self):
+        (self.repo / "tests" / "unit" / "test_good.py").write_text("assert True\n", encoding="utf-8")
+        head = self._commit("add good subdir test")
+        files = th._diff_entries(self.repo, self.base, head)
+        policy = make_policy(**{"forbid-added-globs": ["tests/*.py"], "max-new-test-files-per-ticket": 1})
+        res = th.classify_test_changes(self.repo, self.base, head, files, policy)
+        fails = [i["msg"] for i in res["items"] if i["level"] == "FAIL"]
+        self.assertEqual(fails, [])
+
+    def test_quarantine_diff_blocks_pre_expiry_renewal_and_corrupt_base(self):
+        qpath = self.repo / "tests" / "test_quarantine.yaml"
+        qpath.write_text(
+            "failures:\n"
+            "  - name: tests/unit/test_order.py\n"
+            "    signature: AssertionError: flake\n"
+            "    owner: alice\n"
+            "    destination: issue-010\n"
+            "    registered-at: 2026-12-01\n",
+            encoding="utf-8",
+        )
+        base_q = self._commit("add fresh quarantine")
+        today = _dt.date(2026, 12, 10)  # only 9 days old (< 14 day TTL)
+
+        # Delete before expiry and re-insert under new name with newer date -> FAIL
+        qpath.write_text(
+            "failures:\n"
+            "  - name: tests/unit/test_param.py\n"
+            "    signature: AssertionError: flake\n"
+            "    owner: alice\n"
+            "    destination: issue-010\n"
+            "    registered-at: 2026-12-10\n",
+            encoding="utf-8",
+        )
+        head_renew = self._commit("pre-expiry delete-reinsert")
+        diff_items = th.check_quarantine_diff(self.repo, base_q, head_renew, "tests/test_quarantine.yaml", 14, today=today)
+        self.assertTrue(any(i["level"] == "FAIL" and "reset evasion" in i["msg"] for i in diff_items), diff_items)
+
+        # Corrupt base YAML must fail closed instead of being silently swallowed.
+        qpath.write_text("failures: [unclosed\n", encoding="utf-8")
+        corrupt_base = self._commit("corrupt base quarantine")
+        qpath.write_text(
+            "failures:\n"
+            "  - name: tests/unit/test_order.py\n"
+            "    signature: AssertionError: flake\n"
+            "    owner: alice\n"
+            "    destination: issue-010\n"
+            "    registered-at: 2026-12-10\n",
+            encoding="utf-8",
+        )
+        valid_head = self._commit("valid head after corrupt base")
+        corrupt_items = th.check_quarantine_diff(self.repo, corrupt_base, valid_head, "tests/test_quarantine.yaml", 14, today=today)
+        self.assertTrue(any(i["level"] == "FAIL" and "at base" in i["msg"] for i in corrupt_items), corrupt_items)
+
+    def test_quarantine_file_rejects_future_date_and_reads_head_blob_for_destination(self):
+        issue_file = self.repo / "dev" / "features" / "m" / "f" / "issues" / "issue-002.md"
+        issue_file.parent.mkdir(parents=True)
+        issue_file.write_text("---\nissue-id: issue-002\nstatus: done\n---\n# Done\n", encoding="utf-8")
+        qpath = self.repo / "tests" / "test_quarantine.yaml"
+        qpath.write_text(
+            "failures:\n"
+            "  - name: tests/unit/test_order.py\n"
+            "    signature: AssertionError: future\n"
+            "    owner: alice\n"
+            "    destination: dev/features/m/f/issues/issue-002.md\n"
+            "    registered-at: 2026-12-20\n",
+            encoding="utf-8",
+        )
+        head_done = self._commit("committed done destination and future date")
+        today = _dt.date(2026, 12, 10)
+
+        # Mutating working tree to status: in-progress must NOT hide committed status: done at head_done!
+        issue_file.write_text("---\nissue-id: issue-002\nstatus: in-progress\n---\n# Open\n", encoding="utf-8")
+        items = th.check_quarantine_file(self.repo, head_done, "tests/test_quarantine.yaml", 14, today=today)
+        msgs = [i["msg"] for i in items if i["level"] == "FAIL"]
+        self.assertTrue(any("future registered-at" in m for m in msgs), msgs)
+        self.assertTrue(any("already done" in m for m in msgs), msgs)
+
+        # Conversely, when head has status: in-progress and valid date, uncommitted status: done must NOT falsely fail.
+        qpath.write_text(
+            "failures:\n"
+            "  - name: tests/unit/test_order.py\n"
+            "    signature: AssertionError: open\n"
+            "    owner: alice\n"
+            "    destination: dev/features/m/f/issues/issue-002.md\n"
+            "    registered-at: 2026-12-09\n",
+            encoding="utf-8",
+        )
+        head_open = self._commit("committed open destination")
+        issue_file.write_text("---\nissue-id: issue-002\nstatus: done\n---\n# Dirty done\n", encoding="utf-8")
+        items_open = th.check_quarantine_file(self.repo, head_open, "tests/test_quarantine.yaml", 14, today=today)
+        self.assertEqual([i for i in items_open if i["level"] == "FAIL"], [], items_open)
+
+    def test_candidate_hygiene_and_cli_catch_transient_renames_and_unauthorized_deletions(self):
+        # 1. Unauthorized test deletion must NOT be dropped by check_candidate_hygiene!
+        (self.repo / "tests" / "unit" / "test_legacy.py").unlink()
+        head_del = self._commit("unauthorized delete")
+        res_del = th.check_candidate_hygiene(self.repo, self.base, head_del, [], make_policy())
+        del_fails = [i for i in res_del["items"] if i["level"] == "FAIL"]
+        self.assertTrue(any(i["check"] == "test-change" and "denied" in i["msg"] for i in del_fails), del_fails)
+
+        # 2. Rename (R100) into transient_dir must be caught by BOTH check_candidate_hygiene and cli_check.
+        sh(self.repo, "git", "reset", "--hard", self.base)
+        (self.repo / "tests" / "transient" / "c1").mkdir(parents=True)
+        sh(self.repo, "git", "mv", "tests/unit/test_order.py", "tests/transient/c1/test_order.py")
+        head_ren_trans = self._commit("rename into transient")
+        res_ren = th.check_candidate_hygiene(self.repo, self.base, head_ren_trans, [], make_policy())
+        self.assertTrue(
+            any(i["level"] == "FAIL" and "transient test leaked" in i["msg"] for i in res_ren["items"]),
+            res_ren["items"],
+        )
+        cli_ren = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS / "test_hygiene.py"),
+             "check", "--repo", str(self.repo), "--base", self.base, "--head", head_ren_trans, "--json"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(cli_ren.returncode, 1, cli_ren.stdout + cli_ren.stderr)
+        payload_ren = json.loads(cli_ren.stdout)
+        self.assertTrue(any("enters transient-dir" in i["msg"] for i in payload_ren["items"]), payload_ren["items"])
+
+        # 3. Rename (R100) to forbidden ticket name pattern must also be caught by cli_check.
+        sh(self.repo, "git", "reset", "--hard", self.base)
+        sh(self.repo, "git", "mv", "tests/unit/test_order.py", "tests/unit/test_issue099_order.py")
+        head_ren_bad = self._commit("rename to forbidden name")
+        cli_bad = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS / "test_hygiene.py"),
+             "check", "--repo", str(self.repo), "--base", self.base, "--head", head_ren_bad, "--json"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(cli_bad.returncode, 1, cli_bad.stdout + cli_bad.stderr)
+        payload_bad = json.loads(cli_bad.stdout)
+        self.assertTrue(any("forbidden name pattern" in i["msg"] for i in payload_bad["items"]), payload_bad["items"])
+
 
 if __name__ == "__main__":
     unittest.main()

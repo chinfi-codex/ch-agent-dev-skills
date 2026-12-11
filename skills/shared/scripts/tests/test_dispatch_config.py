@@ -19,6 +19,7 @@ ROUTES = {
     "claude-code": ("claude-opus-5-5", "medium", "claude-sonnet-5-5", "medium"),
     "zcode": ("bigmodel-api/GLM-5.3", "high", "deepseek/deepseek-flash", "high"),
     "dsh": ("deepseek-official/deepseek-v4-pro", "high", "deepseek-official/deepseek-flash", "high"),
+    "antigravity": ("gemini-4-neon", "high", "claude-sonnet-5-5", "high"),
 }
 
 
@@ -52,6 +53,7 @@ class DispatchConfigTest(unittest.TestCase):
             "claude-code": {"subagent_type": "development", "model": "claude-sonnet-5-5", "effort": "medium"},
             "zcode": {"subagent_type": "development", "model": "deepseek/deepseek-flash", "thoughtLevel": "high"},
             "dsh": {"provider": "deepseek-official", "model": "deepseek-flash", "reasoning_effort": "high"},
+            "antigravity": {"subagent_type": "development", "model": "claude-sonnet-5-5", "effort": "high"},
         }
         for host, native in expected.items():
             with self.subTest(host=host):
@@ -65,6 +67,7 @@ class DispatchConfigTest(unittest.TestCase):
             "claude-code": "effortLevel",
             "zcode": "thoughtLevel",
             "dsh": "reasoningEffort",
+            "antigravity": "effort",
         }
         for host in dc.HOSTS:
             with self.subTest(host=host):
@@ -79,7 +82,7 @@ class DispatchConfigTest(unittest.TestCase):
                 self.assertNotIn("subagent_type", supervisor["native"])
 
     def test_development_escalated_uses_distinct_native_role(self):
-        for host in ("codex", "claude-code", "zcode"):
+        for host in ("codex", "claude-code", "zcode", "antigravity"):
             with self.subTest(host=host):
                 result = dc.resolve(self.dispatch, host, "development", "escalated")
                 key = "agent_type" if host == "codex" else "subagent_type"
@@ -114,6 +117,10 @@ class DispatchConfigTest(unittest.TestCase):
         bad = fixture()
         bad["dispatch"]["hosts"]["codex"]["supervisor-review"]["model"] = "group/never-stuck/extra"
         with self.assertRaisesRegex(dc.ConfigError, "<namespace>/<route>"):
+            dc.validate(bad)
+        bad = fixture()
+        bad["dispatch"]["hosts"]["antigravity"]["supervisor-review"]["model"] = "google/gemini-4-neon"
+        with self.assertRaisesRegex(dc.ConfigError, "不得包含宿主 provider 前缀"):
             dc.validate(bad)
 
     def test_codex_accepts_bare_model_or_namespaced_route(self):
@@ -254,6 +261,8 @@ class DispatchConfigTest(unittest.TestCase):
         desktop = dc.render(self.dispatch, "dsh", "desktop")
         self.assertNotIn("- insert:", desktop["cordis.patch.yml"])
         self.assertIn("- id: subagent-model-selection-settings", desktop["cordis.patch.yml"])
+        with self.assertRaisesRegex(dc.ConfigError, "native subagent dispatch"):
+            dc.render(self.dispatch, "antigravity")
 
     def test_write_rendered_is_idempotent_and_refuses_overwrite(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -272,7 +281,7 @@ class DispatchConfigTest(unittest.TestCase):
         validated = dc.validate(candidate)
         self.assertEqual(validated["hosts"]["dsh"]["native_session_command"],
                          "query-native-session --json")
-        for host in ("zcode", "codex", "claude-code"):
+        for host in ("zcode", "codex", "claude-code", "antigravity"):
             bad = fixture()
             bad["dispatch"]["hosts"][host]["native_session_command"] = "query"
             with self.subTest(host=host), self.assertRaisesRegex(dc.ConfigError, "仅用于 DSH"):

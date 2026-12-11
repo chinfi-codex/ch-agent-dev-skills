@@ -788,5 +788,111 @@ integration-runtime:
         self.assertFalse(camp_wt.exists())
         self.assertTrue(stale_wt.exists())
 
+    def _enable_orca_host(self):
+        cfg_path = self.repo / "dev" / "agents-config.md"
+        text = cfg_path.read_text(encoding="utf-8")
+        orca_block = (
+            "    orca:\n"
+            "      roles:\n"
+            "        supervisor: {primary: {agent-cli: codex, model: m, effort: high, effective-model: m, effective-effort: high}, fallback: []}\n"
+            "        supervisor-review: {primary: {agent-cli: codex, model: m, effort: high, effective-model: m, effective-effort: high}, fallback: []}\n"
+            "        development: {primary: {agent-cli: codex, model: m, effort: high, effective-model: m, effective-effort: high}, fallback: []}\n"
+            "        development-escalated: {primary: {agent-cli: codex, model: m, effort: high, effective-model: m, effective-effort: high}, fallback: []}\n"
+        )
+        cfg_path.write_text(text.replace("enforcement:", orca_block + "enforcement:"), encoding="utf-8")
+
+    def test_orca_active_worktree_blocks_release_and_quiesce_while_empty_skips_cli(self):
+        import orca_review
+
+        self._enable_orca_host()
+        _, wt, _, _ = self.merged_worktree()
+        wt_resolved = str(wt.resolve())
+        busy_agents = {"agents": [{"worktreeId": "repo::" + wt_resolved, "state": "running", "orcaSessionId": "orca-s1"}]}
+
+        # 1) Active Orca owner blocks release-worktree during make_plan
+        with mock.patch.object(orca_review, "query", return_value=busy_agents) as mocked_query:
+            blocked = self.plan(status="merged", intent="release-worktree")
+        self.assertFalse(blocked["eligible"])
+        self.assertIn("orca-s1", blocked["reason"])
+        self.assertTrue(wt.exists())
+        mocked_query.assert_called_once()
+
+        # 2) Orca acquiring ownership between authorization and _quiesce blocks deletion
+        with mock.patch.object(orca_review, "query", return_value={"agents": []}):
+            plan = self.plan(status="merged", intent="release-worktree")
+        self.assertTrue(plan["eligible"], plan.get("reason"))
+        with mock.patch.object(orca_review, "query", return_value=busy_agents):
+            res = pc.reconcile_operations(self.repo, plan["operation_id"], apply=True)["operations"][0]
+        self.assertFalse(res["ok"])
+        self.assertIn("orca-s1", res.get("error", ""))
+        self.assertTrue(wt.exists())
+
+        # 3) Worktree-less cleanup never invokes Orca CLI even when Orca is configured and offline
+        self.write_issue("issue-002", "needs-human")
+        impl = self.feature_dir / "impl" / "issue-002"
+        impl.mkdir(parents=True, exist_ok=True)
+        (impl / "old.orig").write_text("delete\n", encoding="utf-8")
+        with mock.patch.object(orca_review, "query", side_effect=AssertionError("must not query Orca CLI")) as mocked_query:
+            dev_plan = progress.cleanup_plan(self.repo, issue="issue-002", intent="discard")
+            self.assertTrue(dev_plan["eligible"], dev_plan.get("reason"))
+            dev_res = self.apply(dev_plan)
+        self.assertTrue(dev_res["ok"], dev_res)
+        mocked_query.assert_not_called()
+
+    def test_salvage_non_utf8_tracked_diff_writes_raw_bytes(self):
+        gbk_orig = "中文原始数据\n".encode("gbk")
+        gbk_mod = "中文修改后数据\n".encode("gbk")
+        (self.repo / "gbk_data.txt").write_bytes(gbk_orig)
+        self.git("add", "gbk_data.txt")
+        self.git("commit", "-q", "-m", "add gbk file")
+
+        branch, wt, _, _ = self.merged_worktree()
+        (wt / "gbk_data.txt").write_bytes(gbk_mod)
+        plan = self.plan(status="done", intent="close")
+        self.assertTrue(plan["eligible"], plan.get("reason"))
+        result = self.apply(plan)
+        self.assertTrue(result["ok"], result)
+        patch_bytes = (Path(result["salvage_dir"]) / "uncommitted.patch").read_bytes()
+        self.assertIn(gbk_mod, patch_bytes)
+
+        # Also verify branch.patch on discard with a committed GBK change
+        self.tearDown(); self.setUp()
+        (self.repo / "gbk_data.txt").write_bytes(gbk_orig)
+        self.git("add", "gbk_data.txt")
+        self.git("commit", "-q", "-m", "add gbk file")
+        branch2, wt2, _, _ = self.merged_worktree("feat/slug-issue-001")
+        self.git("checkout", "-q", branch2, cwd=wt2)
+        (wt2 / "gbk_data.txt").write_bytes(gbk_mod)
+        self.git("add", "gbk_data.txt", cwd=wt2)
+        self.git("commit", "-q", "-m", "gbk branch edit", cwd=wt2)
+        plan2 = self.plan(status="in-progress", intent="discard")
+        self.assertTrue(plan2["eligible"], plan2.get("reason"))
+        result2 = self.apply(plan2)
+        self.assertTrue(result2["ok"], result2)
+        branch_patch_bytes = (Path(result2["salvage_dir"]) / "branch.patch").read_bytes()
+        self.assertIn(gbk_mod, branch_patch_bytes)
+
+    def test_active_children_enforced_in_make_plan_and_under_apply_lock(self):
+        parent, wt, _, _ = self.merged_worktree()
+        # 1) Preview succeeds when no active child exists yet
+        plan = self.plan(status="done", intent="close")
+        self.assertTrue(plan["eligible"], plan.get("reason"))
+
+        # 2) Active child branch forks from parent AFTER preview, BEFORE apply (TOCTOU)
+        self.write_issue("issue-002", "in-progress")
+        self.git("branch", "feat/slug-issue-002", parent)
+
+        # Direct pc.make_plan (e.g. feature_closeout._cleanup_ticket) MUST reject
+        ticket = progress.find_ticket(self.repo, "issue-001")
+        direct = pc.make_plan(self.repo, ticket=ticket, intent="close", authorize=False)
+        self.assertFalse(direct["eligible"])
+        self.assertIn("issue-002", direct["reason"])
+
+        # apply_operation MUST reject under lock and preserve parent branch & worktree
+        with self.assertRaisesRegex(pc.StaleOperation, "issue-002"):
+            self.apply(plan)
+        self.assertTrue(wt.exists())
+        self.assertEqual(self.git("rev-parse", "--verify", "refs/heads/" + parent, check=False).returncode, 0)
+
 if __name__ == "__main__":
     unittest.main()

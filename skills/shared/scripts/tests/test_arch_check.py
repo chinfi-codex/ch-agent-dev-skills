@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -320,6 +321,114 @@ class ArchCheckTest(unittest.TestCase):
         findings, _infos, _ = ac.check_repo(self.root, rules=frz, worktree=True, base=base_rev)
         self.assertTrue(any(f["rule"] == "lifecycle-frozen-add" and f["severity"] == "error" for f in findings))
         self.assertTrue(any(f["rule"] == "lifecycle-frozen-mod" and f["severity"] == "warn" for f in findings))
+
+    def test_cycle_findings_acyclic_25_node_dag_fast_and_real_cycles_detected(self):
+        cycle_rule = [rule("no-cycles", groups=[])]
+
+        # 25-node dense transitive diamond DAG (300 edges, 2^23 paths): must finish in <50ms with 0 findings.
+        n = 25
+        dag_edges = [(f"g{i:02d}", f"g{j:02d}") for i in range(n) for j in range(i + 1, n)]
+        t0 = time.monotonic()
+        dag_findings = ac._cycle_findings(dag_edges, {}, cycle_rule)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(dag_findings, [])
+        self.assertLess(elapsed, 0.05, f"25-node DAG took too long: {elapsed:.4f}s")
+
+        # Real cycles: self-loop + figure-8 + chorded 3-cycle.
+        cyclic_edges = [
+            ("self_grp", "self_grp"),
+            ("a", "b"), ("b", "a"),
+            ("a", "c"), ("c", "a"),
+            ("b", "c"),
+            ("d", "e"),  # acyclic tail
+        ]
+        examples = {
+            ("self_grp", "self_grp"): ("self.py", 1),
+            ("a", "b"): ("a.py", 2),
+            ("b", "a"): ("b.py", 3),
+            ("a", "c"): ("a.py", 4),
+            ("c", "a"): ("c.py", 5),
+            ("b", "c"): ("b.py", 6),
+        }
+        findings = ac._cycle_findings(cyclic_edges, examples, cycle_rule)
+        messages = [f["message"] for f in findings]
+        self.assertTrue(any("self_grp -> self_grp" in m for m in messages), messages)
+        self.assertTrue(any("a -> b -> a" in m for m in messages), messages)
+        self.assertTrue(any("a -> c -> a" in m for m in messages), messages)
+        self.assertTrue(any("a -> b -> c -> a" in m for m in messages), messages)
+        self.assertEqual(len(findings), 4, messages)
+
+        # Dense cyclic clique K_20 must hit the 50-cycle cap quickly.
+        clique_edges = [(f"k{i:02d}", f"k{j:02d}") for i in range(20) for j in range(20) if i != j]
+        t1 = time.monotonic()
+        clique_findings = ac._cycle_findings(clique_edges, {}, cycle_rule)
+        clique_elapsed = time.monotonic() - t1
+        self.assertEqual(len(clique_findings), 50)
+        self.assertLess(clique_elapsed, 0.05, f"K_20 cycle cap took too long: {clique_elapsed:.4f}s")
+
+    def test_match_path_does_not_suffix_match_via_pureposixpath(self):
+        self.assertTrue(ac._match_path("model/x.py", "model/*.py"))
+        self.assertFalse(ac._match_path("other/app/model/x.py", "model/*.py"))
+        self.assertFalse(ac._match_path("model/sub/x.py", "model/*.py"))
+        self.assertTrue(ac._match_path("app/model/sub/x.py", "app/model/**"))
+
+    def test_group_for_path_prefers_most_specific_pattern_over_alphabetical_id(self):
+        # Broad group 'aaa_app' sorts alphabetically before 'zzz_sub', yet 'app/sub/**' must win.
+        groups = [
+            {"id": "aaa_app", "paths": ["app/**"], "layer": "domain", "description": "broad"},
+            {"id": "zzz_sub", "paths": ["app/sub/**"], "layer": "data", "description": "child"},
+            {"id": "yyy_exact", "paths": ["app/sub/exact.py"], "layer": "presentation", "description": "exact"},
+        ]
+        self.assertEqual(ac._group_for_path("app/top.py", groups), "aaa_app")
+        self.assertEqual(ac._group_for_path("app/sub/item.py", groups), "zzz_sub")
+        self.assertEqual(ac._group_for_path("app/sub/exact.py", groups), "yyy_exact")
+
+        # End-to-end forbidden import from child group 'zzz_sub' to 'aaa_app' must trigger even though 'aaa_app' < 'zzz_sub'.
+        self.write("app/top.py", "X = 1\n")
+        self.write("app/sub/item.py", "from app.top import X\n")
+        value = rules()
+        value["groups"] = [
+            {"id": "aaa_app", "paths": ["app/**"], "layer": "presentation", "description": "broad"},
+            {"id": "zzz_sub", "paths": ["app/sub/**"], "layer": "data", "description": "child"},
+        ]
+        value["rules"]["forbidden"] = [rule("sub-no-parent", **{"from": ["zzz_sub"], "to": ["aaa_app"]})]
+        findings, _infos, _ = self.check(value)
+        self.assertTrue(any(f["rule"] == "sub-no-parent" and f["path"] == "app/sub/item.py" for f in findings), findings)
+
+    def test_render_guide_populates_layer_description(self):
+        value = rules()
+        guide = ac.render_guide(value).decode("utf-8")
+        self.assertIn("| `presentation` | HTTP/UI |", guide)
+        self.assertIn("| `domain` | business |", guide)
+        self.assertIn("| `data` | storage |", guide)
+
+    def test_unimplemented_rule_categories_emit_explicit_warn_findings(self):
+        value = rules()
+        value["rules"]["methods"] = [
+            rule("max-params", max_params=4, exclude=[], count_varargs=False),
+        ]
+        value["rules"]["types"] = [
+            rule("max-type-lines", max_lines=200, exclude=[]),
+        ]
+        value["rules"]["comments"] = [
+            rule("no-placeholders", kinds=["placeholder"], max_lines=100, max_docstring_lines=20, exclude=[], allow=[]),
+        ]
+        value["rules"]["duplication"] = [
+            rule("no-duplication", max_rate=10, min_lines=6, exclude=[]),
+        ]
+        self.assertEqual(ac.validate_rules(value), [])
+        findings, _infos, _ = self.check(value)
+        warn_by_rule = {f["rule"]: f for f in findings if f["severity"] == "warn"}
+        for ident, category in (
+            ("max-params", "methods"),
+            ("max-type-lines", "types"),
+            ("no-placeholders", "comments"),
+            ("no-duplication", "duplication"),
+        ):
+            self.assertIn(ident, warn_by_rule, findings)
+            self.assertEqual(warn_by_rule[ident]["path"], ac.RULES_REL)
+            self.assertIn(category, warn_by_rule[ident]["message"])
+            self.assertIn("not enforced", warn_by_rule[ident]["message"])
 
 
 if __name__ == "__main__":

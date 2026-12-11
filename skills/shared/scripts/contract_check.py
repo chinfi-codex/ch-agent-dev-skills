@@ -28,6 +28,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import agents_config
 import artifact_scope
 
 GLOSSARY_REL = Path("docs") / "GLOSSARY.md"
@@ -83,33 +84,15 @@ def parse_table_section(text: str, section_prefix: str) -> List[List[str]]:
 
 
 def parse_frontmatter(text: str) -> Dict[str, Any]:
-    if not text.startswith("---"):
+    stripped = text.lstrip("\ufeff")
+    if not re.match(r"\A---[ \t]*(?:\r?\n|$)", stripped):
         return {}
-    end = text.find("\n---", 3)
-    if end < 0:
+    if re.match(r"\A---[ \t]*\r?\n---[ \t]*(?:\r?\n|$)", stripped):
         return {}
-    data: Dict[str, Any] = {}
-    current: Optional[str] = None
-    for raw in text[3:end].splitlines():
-        line = raw.rstrip()
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        match = re.match(r"^([A-Za-z0-9_-]+):\s*(.*?)\s*$", line)
-        if match:
-            key, value = match.group(1), match.group(2)
-            if value.startswith("[") and value.endswith("]"):
-                inner = value[1:-1].strip()
-                data[key] = [item.strip() for item in inner.split(",") if item.strip()]
-            elif value:
-                data[key] = value
-            else:
-                current = key
-                data[key] = []
-            continue
-        item = re.match(r"^\s*-\s*(.+?)\s*$", line)
-        if item and current:
-            data[current].append(item.group(1))
-    return data
+    match = re.match(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", stripped, re.S)
+    if not match:
+        raise ValueError("unterminated frontmatter")
+    return agents_config.parse_yaml_subset(match.group(1))
 
 
 def module_rows(repo: Path) -> List[List[str]]:
@@ -146,10 +129,12 @@ def find_tech_specs(repo: Path) -> List[Path]:
 
 
 def _supersedes(value: Any) -> List[str]:
+    if value is None:
+        return []
     if isinstance(value, str):
-        return [value] if value.strip() else []
+        return [value.strip()] if value.strip() else []
     if isinstance(value, list):
-        return [str(item).strip() for item in value if str(item).strip()]
+        return [str(item).strip() for item in value if item is not None and str(item).strip()]
     return []
 
 
@@ -159,24 +144,34 @@ def check_spec1(repo: Path, results: List[Dict[str, str]]) -> None:
         info(results, "SPEC-1", "无 tech-spec；supersedes 链可跳过")
         return
     names = {spec.resolve() for spec in specs}
-    graph: Dict[str, List[str]] = {}
+    graph: Dict[Path, List[Path]] = {}
     for spec in specs:
         try:
             frontmatter = parse_frontmatter(spec.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError) as exc:
+        except (OSError, UnicodeError, ValueError) as exc:
             fail(results, "SPEC-1", "%s: cannot read frontmatter: %s" % (spec.name, exc))
             continue
-        targets = _supersedes(frontmatter.get("supersedes"))
-        targets = [(repo / target if target.startswith("dev/") else spec.parent / target).resolve() for target in targets]
-        graph[spec.resolve()] = targets
-        for target in targets:
-            if target == spec.resolve():
-                fail(results, "SPEC-1", "%s supersedes itself" % spec.name)
+        spec_resolved = spec.resolve()
+        raw_targets = _supersedes(frontmatter.get("supersedes"))
+        resolved_targets = [
+            (repo / target if target.startswith("dev/") else spec.parent / target).resolve()
+            for target in raw_targets
+        ]
+        edge_targets: List[Path] = []
+        self_reported = False
+        for target in resolved_targets:
+            if target == spec_resolved:
+                if not self_reported:
+                    fail(results, "SPEC-1", "%s supersedes itself" % spec.name)
+                    self_reported = True
             elif target not in names:
                 fail(results, "SPEC-1", "%s supersedes missing tech-spec: %s" % (spec.name, target))
+            elif target not in edge_targets:
+                edge_targets.append(target)
+        graph[spec_resolved] = edge_targets
     visiting, visited = set(), set()
 
-    def visit(name: str) -> None:
+    def visit(name: Path) -> None:
         if name in visiting:
             fail(results, "SPEC-1", "supersedes cycle at %s" % name)
             return
@@ -266,11 +261,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     informed = sum(1 for item in results if item["level"] == "INFO")
     print("汇总：FAIL %d 项，INFO %d 项" % (failed, informed))
     if args.json_out:
-        Path(args.json_out).write_text(
-            json.dumps({"results": results, "failed": failed, "informed": informed},
-                       ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        try:
+            out_path = Path(args.json_out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(
+                json.dumps({"results": results, "failed": failed, "informed": informed},
+                           ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            print("ERROR: cannot write JSON output %s: %s" % (args.json_out, exc), file=sys.stderr)
+            return 2
     return 1 if failed else 0
 
 

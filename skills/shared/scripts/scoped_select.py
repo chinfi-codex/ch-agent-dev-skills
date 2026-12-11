@@ -22,7 +22,7 @@
   在途项自然结束。已执行项全绿时输出 budget-partial 与完整延期分区，direct 不得延期。
 
 用法：
-  python3 scoped_select.py --repo <仓> [--base REV | --changed F ...] [--list | --run]
+  python3 scoped_select.py --repo <仓> [--config PATH] [--base REV | --changed F ...] [--list | --run]
       [--jobs N] [--timeout S] [--budget-seconds S] [--report PATH] [--map PATH]
       [--scan DIR ...] [--test-dir DIR] [--categories PATH]
   --categories：测试分类清单（可选），只读 `gate: helper` 分类的 tests 名单——helper 用例
@@ -38,6 +38,13 @@ import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import agents_config
+import globmatch
 
 SKIP_PARTS = {'__pycache__', 'node_modules', '.git', '.venv', 'venv', 'dist', 'runs'}
 # 目录名太泛，作文本匹配关键词会选中几乎所有测试。
@@ -250,64 +257,207 @@ def load_dir_map(path):
             continue
         m = re.match(r'^-\s+(\S+)\s*$', line.strip())
         if m and in_tests and current is not None:
-            current['tests'].append(m.group(1))
+            current['tests'].append(m.group(1).strip("\"'"))
     return entries
 
 
+def _extract_helpers_from_mapping(data):
+    helpers = set()
+    if not isinstance(data, dict):
+        return helpers
+    cats = data.get('categories')
+    entries = list(cats.values()) if isinstance(cats, dict) else (cats if isinstance(cats, list) else [])
+    for cfg in entries:
+        if not isinstance(cfg, dict):
+            continue
+        if str(cfg.get('gate') or '').strip() != 'helper':
+            continue
+        tests = cfg.get('tests')
+        if isinstance(tests, list):
+            for item in tests:
+                text = str(item).strip()
+                if text:
+                    helpers.add(text)
+        elif isinstance(tests, str) and tests.strip():
+            helpers.add(tests.strip())
+    return helpers
+
+
+def _load_helper_tests_fallback(lines):
+    helpers = set()
+    in_categories = False
+    cat_indent = None
+    block_indent = None
+    block_gate = None
+    block_tests = []
+    in_tests = False
+    tests_indent = None
+
+    def flush():
+        nonlocal block_gate, block_tests, in_tests, tests_indent
+        if block_gate == 'helper':
+            helpers.update(block_tests)
+        block_gate = None
+        block_tests = []
+        in_tests = False
+        tests_indent = None
+
+    for raw in lines:
+        line = raw.split('#', 1)[0].rstrip()
+        stripped = line.strip()
+        if not stripped or stripped in ('---', '...'):
+            continue
+        indent = len(line) - len(line.lstrip(' '))
+        if not in_categories:
+            if stripped == 'categories:':
+                in_categories = True
+                cat_indent = indent
+            continue
+        if indent <= cat_indent:
+            flush()
+            in_categories = (stripped == 'categories:')
+            if in_categories:
+                cat_indent = indent
+            block_indent = None
+            continue
+        if block_indent is None or indent <= block_indent:
+            flush()
+            block_indent = indent
+            if re.search(r'gate:\s*["\']?helper["\']?', stripped):
+                m_tests = re.search(r'tests:\s*\[([^\]]*)\]', stripped)
+                if m_tests:
+                    helpers.update(
+                        t.strip().strip("\"'")
+                        for t in m_tests.group(1).split(',')
+                        if t.strip()
+                    )
+                    block_indent = None
+            continue
+        if in_tests:
+            m_item = re.match(r'^-\s+(\S+)\s*$', stripped)
+            if m_item and indent >= tests_indent:
+                block_tests.append(m_item.group(1).strip("\"'"))
+                continue
+            if indent <= tests_indent:
+                in_tests = False
+                tests_indent = None
+        m_gate = re.match(r'^gate:\s*["\']?([^"\'\s,}]+)["\']?\s*$', stripped)
+        if m_gate:
+            block_gate = m_gate.group(1)
+            continue
+        m_inline_tests = re.match(r'^tests:\s*\[([^\]]*)\]\s*$', stripped)
+        if m_inline_tests:
+            block_tests.extend(
+                t.strip().strip("\"'")
+                for t in m_inline_tests.group(1).split(',')
+                if t.strip()
+            )
+            continue
+        if stripped == 'tests:':
+            in_tests = True
+            tests_indent = indent
+    flush()
+    return helpers
+
+
 def load_helper_tests(path):
-    """读分类清单中 gate: helper 的 tests 名单（块式与内联 {gate: helper, tests: [...]} 两种形态）；
-    文件缺失或解析不到返回空集。helper 用例由公开入口间接覆盖，不进测试清单。"""
+    """读分类清单中 gate: helper 的 tests 名单（块式与内联 {gate: helper, tests: [...]} 两种形态，
+    键序无关）；文件缺失或解析不到返回空集。helper 用例由公开入口间接覆盖，不进测试清单。"""
     if not path or not path.is_file():
         return set()
-    helpers = set()
-    lines = path.read_text(encoding='utf-8').splitlines()
-    i = 0
-    while i < len(lines):
-        raw = lines[i]
-        line = raw.split('#', 1)[0].rstrip()
-        m_inline = re.search(r'gate:\s*["\']?helper["\']?', line)
-        if m_inline:
-            m_tests = re.search(r'tests:\s*\[([^\]]*)\]', line)
-            if m_tests:  # 内联形态：{gate: helper, tests: [a.py, b.py]}
-                helpers.update(t.strip().strip("\"'") for t in m_tests.group(1).split(',') if t.strip())
-                i += 1
-                continue
-            # 块形态：gate: helper 行之后找缩进更深的 tests: 列表
-            j = i + 1
-            while j < len(lines):
-                sub = lines[j].split('#', 1)[0].rstrip()
-                if not sub.strip():
-                    j += 1
-                    continue
-                indent = len(sub) - len(sub.lstrip(' '))
-                if re.match(r'^\s*tests:\s*$', sub):
-                    j += 1
-                    while j < len(lines):
-                        item = lines[j].split('#', 1)[0].rstrip()
-                        m_item = re.match(r'^\s+-\s+(\S+)\s*$', item)
-                        if m_item and (len(item) - len(item.lstrip(' '))) > indent:
-                            helpers.add(m_item.group(1).strip("\"'"))
-                            j += 1
-                            continue
-                        break
-                    break
-                if indent <= (len(line) - len(line.lstrip(' '))) and sub.strip().endswith(':'):
-                    break  # 下一个分类块，未遇 tests:
-                if re.match(r'^\S', sub):
-                    break
-                j += 1
-            i = j
+    text = path.read_text(encoding='utf-8')
+    lines = text.splitlines()
+    # Strip optional leading YAML document marker before strict subset parsing.
+    cleaned_lines = []
+    seen_content = False
+    for line in lines:
+        s = line.strip()
+        if not seen_content and s == '---':
             continue
-        i += 1
-    return helpers
+        if s == '...':
+            break
+        if s and not s.startswith('#'):
+            seen_content = True
+        cleaned_lines.append(line)
+    try:
+        parsed = agents_config.parse_yaml_subset('\n'.join(cleaned_lines))
+        if isinstance(parsed, dict):
+            return _extract_helpers_from_mapping(parsed)
+    except agents_config.ConfigError:
+        pass
+    return _load_helper_tests_fallback(lines)
+
+
+def _normalize_test_name(entry, test_dir):
+    norm = str(entry).strip().replace('\\', '/')
+    if norm.startswith('./'):
+        norm = norm[2:]
+    prefix = str(test_dir or '').strip('/').replace('\\', '/')
+    if prefix and prefix != '.' and norm.startswith(prefix + '/'):
+        norm = norm[len(prefix) + 1:]
+    return norm
+
+
+def _resolve_repo_path(repo, raw):
+    path = Path(raw)
+    return path if path.is_absolute() else (repo / path)
+
+
+def load_agents_config(repo, config_arg=None):
+    """加载 agents-config.md；显式指定 --config 时缺失/非法 fail-closed，自动探测仅在合法 v2 时生效。"""
+    if config_arg:
+        cfg_path = _resolve_repo_path(repo, config_arg)
+        if not cfg_path.is_file():
+            raise RuntimeError(f'配置文件不存在：{cfg_path}')
+        try:
+            return agents_config.load(cfg_path)
+        except (agents_config.ConfigError, OSError, UnicodeError) as exc:
+            raise RuntimeError(f'配置文件解析失败（{cfg_path}）：{exc}')
+    default_cfg = repo / 'dev' / 'agents-config.md'
+    if default_cfg.is_file():
+        try:
+            return agents_config.load(default_cfg)
+        except (agents_config.ConfigError, OSError, UnicodeError):
+            return {}
+    return {}
+
+
+def _static_dir_prefix(glob_pattern):
+    parts = []
+    for part in str(glob_pattern).strip().replace('\\', '/').split('/'):
+        if not part or part == '.':
+            continue
+        if any(ch in part for ch in '*?['):
+            break
+        parts.append(part)
+    return '/'.join(parts) if parts else None
+
+
+def discover_test_dir(repo, config=None):
+    """优先从 agents-config.md verify-policy.test-change 探测存在的测试目录，否则依次回退标准目录。"""
+    repo = Path(repo).resolve()
+    candidates = []
+    vp = (config or {}).get('verify-policy') or {}
+    tc = vp.get('test-change')
+    if isinstance(tc, list):
+        for pat in tc:
+            prefix = _static_dir_prefix(pat)
+            if prefix and prefix not in candidates:
+                candidates.append(prefix)
+    for fallback in ('tools/tests', 'skills/shared/scripts/tests', 'tests', 'test'):
+        if fallback not in candidates:
+            candidates.append(fallback)
+    for cand in candidates:
+        if (repo / cand).is_dir():
+            return cand
+    return 'tools/tests'
 
 
 def dir_map_matches(entries, changed_rel):
     hit = []
     for e in entries:
         g = e['glob']
-        prefix = g[:-2] if g.endswith('**') else g
-        if changed_rel.startswith(prefix) or changed_rel == prefix.rstrip('/'):
+        if globmatch.match_any(changed_rel, (g,)):
             hit.extend(e['tests'])
     return hit
 
@@ -316,11 +466,14 @@ def select(repo, changed, scan_roots=('tools', 'skills'), test_dir='tools/tests'
            categories_path=None):
     """返回选择结果字典（不执行）。"""
     repo = Path(repo).resolve()
+    test_dir_norm = str(test_dir).strip('/').replace('\\', '/') or 'tools/tests'
     files = scan_files(repo, scan_roots)
     graph = Graph(repo, files)
-    helpers = load_helper_tests(categories_path or (repo / 'tools' / 'test_categories.yaml'))
-    tests = [t for t in test_files(repo, test_dir) if t not in helpers]
-    test_rels = {f'{test_dir}/{t}' for t in tests}
+    raw_helpers = load_helper_tests(categories_path or (repo / 'tools' / 'test_categories.yaml'))
+    helpers = {_normalize_test_name(h, test_dir_norm) for h in raw_helpers if h}
+    tests = [t for t in test_files(repo, test_dir_norm) if t not in helpers]
+    test_set = set(tests)
+    test_rels = {f'{test_dir_norm}/{t}' if test_dir_norm != '.' else t for t in tests}
     dir_map = load_dir_map(map_path or (repo / 'dev' / 'scoped-map.yaml'))
     direct, seeds, text, mapped, reasons = set(), set(), {}, {}, []
     uncertain = []
@@ -333,13 +486,25 @@ def select(repo, changed, scan_roots=('tools', 'skills'), test_dir='tools/tests'
         elif rel not in test_rels:
             hits = dir_map_matches(dir_map, rel)
             if hits:
-                for name in hits:
-                    if name in test_rels or (repo / test_dir / name).is_file():
-                        mapped.setdefault(name, []).append(rel)
+                valid_hits, missing_hits, helper_hits = [], [], []
+                for raw_name in hits:
+                    norm_name = _normalize_test_name(raw_name, test_dir_norm)
+                    if norm_name in helpers:
+                        helper_hits.append(raw_name)
+                    elif norm_name in test_set:
+                        mapped.setdefault(norm_name, []).append(rel)
+                        valid_hits.append(norm_name)
+                    else:
+                        missing_hits.append(raw_name)
+                if missing_hits:
+                    uncertain.append(f'{rel}: dir-map 引用的测试不存在：' + '、'.join(sorted(set(missing_hits))))
+                elif not valid_hits:
+                    uncertain.append(f'{rel}: dir-map 命中的测试均被 helper 过滤或为空：'
+                                     + '、'.join(sorted(set(helper_hits))))
             elif rel in IGNORE_EXACT or rel.startswith(IGNORE_PREFIX):
                 pass
             else:
-                for name in text_matches(repo, test_dir, tests, rel):
+                for name in text_matches(repo, test_dir_norm, tests, rel):
                     text.setdefault(name, []).append(rel)
                 # Text matching is a hint, never proof of complete coverage.
                 uncertain.append(f'{rel}: 静态图外且未命中 dir-map' + ('（已删除）' if not path.exists() else ''))
@@ -461,6 +626,7 @@ def main(argv=None):
         prog='scoped_select.py',
         description='通用集成候选关联测试选择器：import 反向闭包 + dir-map 数据映射；不可枚举默认延期')
     ap.add_argument('--repo', default='.', help='仓库根（默认当前目录）')
+    ap.add_argument('--config', help='agents-config.md 路径（未指定时若 <repo>/dev/agents-config.md 存在则自动加载）')
     ap.add_argument('--base', help='比较基线 rev，默认 main 与 HEAD 的 merge-base')
     ap.add_argument('--changed', action='append', default=[], help='直接给变更文件（可重复），不读 git diff')
     mode = ap.add_mutually_exclusive_group()
@@ -468,31 +634,57 @@ def main(argv=None):
     mode.add_argument('--run', action='store_true', help='并行执行集成候选的关联测试选择集')
     ap.add_argument('--jobs', type=int, default=6, help='并发数，默认 6')
     ap.add_argument('--timeout', type=int, default=300, help='单项超时秒数，默认 300')
-    ap.add_argument('--budget-seconds', type=float, default=0,
-                    help='间接闭包墙钟预算秒数；0 不限。到点停发新项，直接测试不受影响')
+    ap.add_argument('--budget-seconds', type=float, default=None,
+                    help='间接闭包墙钟预算秒数；0 不限（未指定时优先取 agents-config.md 的 verify-budget-seconds）')
     ap.add_argument('--report', help='机器报告输出路径（相对 --repo）；同时仍打印到 stdout')
-    ap.add_argument('--map', dest='map_path', help='dir-map 路径，默认 <repo>/dev/scoped-map.yaml')
-    ap.add_argument('--scan', action='append', default=[], help='import 图扫描根（可重复，默认 tools skills）')
-    ap.add_argument('--test-dir', default='tools/tests', help='测试目录，默认 tools/tests')
-    ap.add_argument('--categories', help='测试分类清单路径（读 gate: helper 名单；默认探测 <repo>/tools/test_categories.yaml）')
+    ap.add_argument('--map', dest='map_path', help='dir-map 路径（未指定时优先取 selection-map，否则 <repo>/dev/scoped-map.yaml）')
+    ap.add_argument('--scan', action='append', default=[], help='import 图扫描根（可重复，默认 tools skills 及探测到的测试目录）')
+    ap.add_argument('--test-dir', default=None, help='测试目录（未指定时优先从 agents-config.md 或标准目录自动探测）')
+    ap.add_argument('--categories', help='测试分类清单路径（未指定时优先取 categories-file，否则探测 <repo>/tools/test_categories.yaml）')
     args = ap.parse_args(argv)
-    if args.budget_seconds < 0:
-        ap.error('--budget-seconds 须 ≥ 0')
 
     repo = Path(args.repo).resolve()
-    scan_roots = tuple(args.scan) or ('tools', 'skills')
-    map_path = Path(args.map_path) if args.map_path else None
-    categories = Path(args.categories) if args.categories else None
-    report_path = Path(args.report) if args.report else None
-    if report_path and not report_path.is_absolute():
-        report_path = repo / report_path
+    try:
+        config = load_agents_config(repo, args.config)
+    except RuntimeError as exc:
+        print(f'scoped_select: {exc}', file=sys.stderr)
+        return 2
+
+    fc = config.get('feature-closeout') or {}
+    vp = config.get('verify-policy') or {}
+    gs = vp.get('gate-scope') or {}
+
+    if args.budget_seconds is not None:
+        budget_seconds = args.budget_seconds
+    elif fc.get('verify-budget-seconds') is not None:
+        budget_seconds = float(fc['verify-budget-seconds'])
+    else:
+        budget_seconds = 0
+    if budget_seconds < 0:
+        ap.error('--budget-seconds 须 ≥ 0')
+
+    test_dir = args.test_dir if args.test_dir is not None else discover_test_dir(repo, config)
+    if args.scan:
+        scan_roots = tuple(args.scan)
+    else:
+        roots = ['tools', 'skills']
+        top = Path(test_dir).parts[0] if Path(test_dir).parts else ''
+        if top and top not in roots and top != '.':
+            roots.append(test_dir)
+        scan_roots = tuple(roots)
+
+    raw_map = args.map_path or fc.get('selection-map')
+    map_path = _resolve_repo_path(repo, raw_map) if raw_map else None
+    raw_categories = args.categories or gs.get('categories-file')
+    categories = _resolve_repo_path(repo, raw_categories) if raw_categories else None
+    report_path = _resolve_repo_path(repo, args.report) if args.report else None
     if args.changed:
         base, changed = None, sorted(args.changed)
     else:
         base = args.base or default_base(repo)
         changed = changed_files(repo, base)
     result = {'schema': 'scoped-selection/v1', 'base': base,
-              **select(repo, changed, scan_roots, args.test_dir, map_path, categories)}
+              **select(repo, changed, scan_roots, test_dir, map_path, categories)}
     result['execution_scope'] = ('ci-full-required' if not result['enumerable'] else
                                  'selected' if result['selected'] else 'empty')
 
@@ -502,7 +694,7 @@ def main(argv=None):
 
     result['commit'] = revision(repo, 'HEAD')
     result['tree'] = revision(repo, 'HEAD^{tree}')
-    result['budget_seconds'] = args.budget_seconds
+    result['budget_seconds'] = budget_seconds
     if not result['enumerable']:
         # 闭包不可证明时不执行，延期部分由 CI full 或调用方 feature 级证据承接。
         result['deferred'] = 'closure-incomplete'
@@ -514,14 +706,14 @@ def main(argv=None):
     direct = [name for name in names if name in set(result['direct'])]
     indirect = [name for name in names if name not in set(result['direct'])]
     started = time.monotonic()
-    ran = run_tests(repo, args.test_dir, direct, max(1, args.jobs), args.timeout)
-    if args.budget_seconds > 0:
+    ran = run_tests(repo, test_dir, direct, max(1, args.jobs), args.timeout)
+    if budget_seconds > 0:
         indirect_ran, deferred_tests, indirect_seconds = run_tests_with_budget(
-            repo, args.test_dir, indirect, max(1, args.jobs), args.timeout,
-            args.budget_seconds)
+            repo, test_dir, indirect, max(1, args.jobs), args.timeout,
+            budget_seconds)
         result['indirect_elapsed_seconds'] = round(indirect_seconds, 3)
     else:
-        indirect_ran = run_tests(repo, args.test_dir, indirect, max(1, args.jobs), args.timeout)
+        indirect_ran = run_tests(repo, test_dir, indirect, max(1, args.jobs), args.timeout)
         deferred_tests = []
     ran.extend(indirect_ran)
     result['elapsed_seconds'] = round(time.monotonic() - started, 3)

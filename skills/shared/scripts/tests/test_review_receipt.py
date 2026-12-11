@@ -459,6 +459,116 @@ class FeatureReviewReceiptTest(unittest.TestCase):
         tamper_errors = self.validate(second)
         self.assertTrue(any("changed in incremental diff cannot be carried-over" in e for e in tamper_errors), tamper_errors)
 
+    def test_incremental_re_review_reverted_file_succeeds_without_deadlock(self):
+        # Round 1 modifies src/a.py and src/b.py (b.py is new compared to base).
+        blocker = {"id": "F-1", "severity": "high", "status": "open",
+                   "location": "src/b.py:1", "message": "revert unnecessary src/b.py", "closure": ""}
+        first = self.feature / "integration/feature-review-receipt-r1.json"
+        r1_head = self.candidate
+        _, errors = self.create(output=first, verdict="blocked", findings=[blocker])
+        self.assertEqual(errors, [])
+        first_sha = hashlib.sha256(first.read_bytes()).hexdigest()
+
+        # Round 2 reverts src/b.py back to base (removes it): actual_diff=['src/a.py'], inc_diff=['src/b.py'].
+        (self.root / "src/b.py").unlink()
+        sh(self.root, "git", "add", "-u", "src/b.py")
+        sh(self.root, "git", "commit", "-qm", "revert src/b.py")
+        self.candidate = sh(self.root, "git", "rev-parse", "HEAD")
+        self.tree = sh(self.root, "git", "rev-parse", "HEAD^{tree}")
+        self.write_process()
+        report_r2 = self.feature / "integration/feature-review-r2.md"
+        report_r2.write_text("# Round 2 revert\n", encoding="utf-8")
+        closed = dict(blocker, status="closed", closure="reverted src/b.py")
+        self.write_candidate(round=2, previous_receipt_sha256=first_sha,
+                             review_scope="incremental", incremental_base=r1_head,
+                             verdict="pass", findings=[closed])
+
+        # (a) Preview containing the reverted file from r1..r2 diff succeeds.
+        p_with_reverted = self.feature / "integration/preview-reverted.json"
+        p_with_reverted.write_text(json.dumps({
+            "files": [{"path": "src/b.py", "status": "reviewed", "reason": ""}],
+        }), encoding="utf-8")
+        out_a = self.feature / "integration/r2-a.json"
+        rec_a, errs_a = rr.create_feature_receipt(
+            self.feature, self.root, self.candidate_json, report=report_r2,
+            coverage_preview=p_with_reverted, output=out_a)
+        self.assertEqual(errs_a, [])
+        self.assertEqual([e["path"] for e in rec_a["coverage"]["files"]], ["src/a.py"])
+        self.assertEqual(rec_a["coverage"]["files"][0]["status"], "carried-over")
+        self.assertEqual(self.validate(out_a), [])
+
+        # (b) Empty preview (since inc_diff ∩ actual_diff is empty) also succeeds.
+        p_empty = self.feature / "integration/preview-empty.json"
+        p_empty.write_text(json.dumps({"files": []}), encoding="utf-8")
+        out_b = self.feature / "integration/r2-b.json"
+        _, errs_b = rr.create_feature_receipt(
+            self.feature, self.root, self.candidate_json, report=report_r2,
+            coverage_preview=p_empty, output=out_b)
+        self.assertEqual(errs_b, [])
+        self.assertEqual(self.validate(out_b), [])
+
+        # (c) No preview at all (default_paths) also succeeds cleanly.
+        out_c = self.feature / "integration/r2-c.json"
+        _, errs_c = rr.create_feature_receipt(
+            self.feature, self.root, self.candidate_json, report=report_r2,
+            coverage_preview=None, output=out_c)
+        self.assertEqual(errs_c, [])
+        self.assertEqual(self.validate(out_c), [])
+
+        # (d) Unrelated bogus file in preview still fails.
+        p_bogus = self.feature / "integration/preview-bogus.json"
+        p_bogus.write_text(json.dumps({
+            "files": [{"path": "src/bogus.py", "status": "reviewed", "reason": ""}],
+        }), encoding="utf-8")
+        _, errs_d = rr.create_feature_receipt(
+            self.feature, self.root, self.candidate_json, report=report_r2,
+            coverage_preview=p_bogus, output=self.feature / "integration/r2-d.json")
+        self.assertTrue(errs_d)
+
+    def test_default_filename_process_check_fail_closed_missing_plan_and_no_clobber_on_error(self):
+        # 1) Default output path is unified to integration/feature-review-receipt.json.
+        default_path = self.feature / "integration/feature-review-receipt.json"
+        receipt, errors = rr.create_feature_receipt(
+            self.feature, self.root, self.candidate_json, report=self.report,
+            coverage_preview=self.preview)
+        self.assertEqual(errors, [])
+        self.assertTrue(default_path.is_file())
+        self.assertEqual(rr.validate_feature_receipt(self.feature, self.root, default_path), [])
+
+        # 2) Failed creation must NOT overwrite valid host-probes.json / host-proof / archive.
+        probes_path = self.feature / "integration/host-probes.json"
+        probes_before = probes_path.read_bytes()
+        proof_before = self.proof.read_bytes()
+        default_before = default_path.read_bytes()
+        default_sha = hashlib.sha256(default_before).hexdigest()
+        # Trigger validation failure AFTER native probe synthesis (empty {} process-check fails closed).
+        self.process.write_text("{}", encoding="utf-8")
+        self.write_candidate(round=2, previous_receipt_sha256=default_sha)
+        _, bad_proc_errors = rr.create_feature_receipt(
+            self.feature, self.root, self.candidate_json, report=self.report,
+            coverage_preview=self.preview)
+        self.assertTrue(any("non-empty JSON object" in e for e in bad_proc_errors), bad_proc_errors)
+        self.assertEqual(probes_path.read_bytes(), probes_before)
+        self.assertEqual(self.proof.read_bytes(), proof_before)
+        self.assertEqual(default_path.read_bytes(), default_before)
+        self.assertEqual(list((self.feature / "integration").glob("feature-review-receipt-r1-*.json")), [])
+
+        # 3) Corrupt / non-dict process-check fails closed.
+        for bad_text in ("{corrupt", "[]", '{"verdict": "PASS"}'):
+            self.process.write_text(bad_text, encoding="utf-8")
+            errs = rr._feature_process_errors(self.process, receipt)
+            self.assertTrue(errs, f"expected fail-closed for {bad_text!r}")
+
+        # 4) Missing acceptance plan file fails closed in both create and validate.
+        self.write_process()
+        self.plan.unlink()
+        val_errors = rr.validate_feature_receipt(self.feature, self.root, default_path)
+        self.assertTrue(any("acceptance plan is missing" in e for e in val_errors), val_errors)
+        _, create_errors = rr.create_feature_receipt(
+            self.feature, self.root, self.candidate_json, report=self.report,
+            coverage_preview=self.preview, output=self.feature / "integration/missing-plan.json")
+        self.assertTrue(any("acceptance plan file is missing" in e for e in create_errors), create_errors)
+
 
 if __name__ == "__main__":
     unittest.main()

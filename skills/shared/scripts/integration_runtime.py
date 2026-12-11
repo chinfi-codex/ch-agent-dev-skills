@@ -168,14 +168,12 @@ def resource_state(repo, feature_dir=None, worktrees=(), config=None):
     services = [item for item in _records(directory / "services")
                 if _relevant(item, feature_dir, worktrees)]
     leases = []
-    try:
+    closeout = config.get("feature-closeout") or {}
+    if closeout.get("verify-instance"):
         lease_path = _lease_path(repo, config)
         lease = _read(lease_path)
         if lease and _relevant(lease, feature_dir, worktrees):
             leases.append(lease)
-    except RuntimeFailure:
-        # No configured verify-instance means no local lease file to inspect.
-        pass
     leases += [item for item in _records(directory / "leases")
                if _relevant(item, feature_dir, worktrees)]
     blockers = []
@@ -375,15 +373,17 @@ def stop_service(repo, service_id, candidate, config=None):
             raise RuntimeFailure("跨机器 dev-service stop 能力 unknown，保留")
         already_started = record.get("state") == "stopping" or bool(record.get("stop_started_at"))
         if not already_started:
+            # Validate required commands before persisting the one-way stopping gate
+            # so missing/invalid config never wedges the service record in stopping.
+            commands = _service_commands(repo, config, required=("stop", "status"))
+            stop_timeout = int(_runtime_config(repo, config).get("stop-timeout-seconds") or 30)
             # Persist the one-way gate before invoking an external stop command.
             # A retry after any crash observes status and never executes it twice.
             record["state"] = "stopping"
             record["stop_started_at"] = _now()
             record["revision"] = int(record.get("revision") or 0) + 1
             atomic_json_write(path, record)
-            commands = _service_commands(repo, config, required=("stop", "status"))
-            stopped = _run(commands["stop"], record,
-                           timeout=int(_runtime_config(repo, config).get("stop-timeout-seconds") or 30))
+            stopped = _run(commands["stop"], record, timeout=stop_timeout)
             if stopped.returncode != 0:
                 raise RuntimeFailure("dev-service stop 已执行但返回失败；保持 stopping 并对账：%s" %
                                      (stopped.stderr or stopped.stdout).strip())

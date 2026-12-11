@@ -269,6 +269,221 @@ class SyntheticRepo(unittest.TestCase):
             'skills/s1/scripts/pkg/inner.py', 'skills/s1/scripts/pkg/renamed.py',
             'tools/helper.py', 'tools/tests/new name\nsmoke.py']))
 
+    def test_dir_map_real_glob_no_prefix_leak(self):
+        build(self.root, {
+            'dev/scoped-map.yaml': (
+                '- glob: "skills/*/SKILL.md"\n  tests:\n    - a_smoke.py\n'
+                '- glob: "method/x"\n  tests:\n    - e_smoke.sh\n'
+                '- glob: "config/**/*.json"\n  tests:\n    - d_smoke.py\n'
+            ),
+            'skills/prd/SKILL.md': '# prd\n',
+            'skills/prd/nested/SKILL.md': '# nested\n',
+            'method/x2/rules.yaml': 'k: 1\n',
+            'config/a/b/c.json': '{}\n',
+        })
+        # Single-segment * matches one directory level only.
+        hit = self.pick('skills/prd/SKILL.md')
+        self.assertTrue(hit['enumerable'])
+        self.assertEqual(hit['selected'], ['a_smoke.py'])
+        deep = self.pick('skills/prd/nested/SKILL.md')
+        self.assertFalse(deep['enumerable'])
+        self.assertEqual(deep['dir_map'], {})
+        # Exact path "method/x" must NOT prefix-match "method/x2/rules.yaml".
+        leak = self.pick('method/x2/rules.yaml')
+        self.assertFalse(leak['enumerable'])
+        self.assertEqual(leak['dir_map'], {})
+        # Middle ** glob matches arbitrarily nested json.
+        nested_cfg = self.pick('config/a/b/c.json')
+        self.assertTrue(nested_cfg['enumerable'])
+        self.assertEqual(nested_cfg['selected'], ['d_smoke.py'])
+
+    def test_dir_map_missing_or_helper_only_fails_closed_and_normalizes_prefix(self):
+        # Missing test listed in dir-map must mark enumerable=False (never empty+enumerable).
+        build(self.root, {'dev/scoped-map.yaml':
+                          '- glob: "method/x/**"\n  tests:\n    - missing_test.py\n'})
+        missing = self.pick('method/x/rules.yaml')
+        self.assertFalse(missing['enumerable'])
+        self.assertEqual(missing['selected'], [])
+        self.assertTrue(any('missing_test.py' in r for r in missing['reasons']), missing['reasons'])
+        code, run_report = self.run_cli('--run', '--changed', 'method/x/rules.yaml')
+        self.assertEqual(code, 0)
+        self.assertEqual(run_report['execution_scope'], 'ci-full-required')
+        self.assertEqual(run_report['deferred'], 'closure-incomplete')
+
+        # Helper test listed in dir-map must be filtered out; if only helpers remain -> enumerable=False.
+        build(self.root, {
+            'tools/test_categories.yaml': (
+                'categories:\n'
+                '  helper:\n'
+                '    tests:\n'
+                '      - b_smoke.py\n'
+                '    gate: helper\n'
+            ),
+            'dev/scoped-map.yaml': (
+                '- glob: "method/x/**"\n'
+                '  tests:\n'
+                '    - b_smoke.py\n'
+            ),
+        })
+        helper_only = self.pick('method/x/rules.yaml')
+        self.assertFalse(helper_only['enumerable'])
+        self.assertEqual(helper_only['selected'], [])
+        self.assertTrue(any('helper' in r for r in helper_only['reasons']), helper_only['reasons'])
+
+        # Mixed helper + test_dir-prefixed real test: helper excluded, prefix stripped, --run succeeds.
+        build(self.root, {
+            'tools/tests/e_smoke.sh': '#!/usr/bin/env bash\nexit 0\n',
+            'dev/scoped-map.yaml': (
+                '- glob: "method/x/**"\n'
+                '  tests:\n'
+                '    - tools/tests/b_smoke.py\n'
+                '    - tools/tests/e_smoke.sh\n'
+            ),
+        })
+        code, report = self.run_cli('--run', '--changed', 'method/x/rules.yaml')
+        self.assertEqual(code, 0, report)
+        self.assertTrue(report['enumerable'])
+        self.assertEqual(report['selected'], ['e_smoke.sh'])
+        self.assertEqual(report['ran'], [{'name': 'e_smoke.sh', 'exit': 0}])
+
+    def test_load_helper_tests_key_order_independent_including_block_scalar_fallback(self):
+        # Block form with tests: before gate: helper
+        build(self.root, {
+            'tools/test_categories.yaml': (
+                'categories:\n'
+                '  helper:\n'
+                '    tests:\n'
+                '      - b_smoke.py\n'
+                '    gate: helper\n'
+                '  inline_rev: {tests: [d_smoke.py], gate: helper}\n'
+            ),
+        })
+        self.assertEqual(
+            scoped_select.load_helper_tests(self.root / 'tools/test_categories.yaml'),
+            {'b_smoke.py', 'd_smoke.py'},
+        )
+        # Fallback parser when non-subset YAML (e.g. block scalar) is present
+        build(self.root, {
+            'tools/test_categories.yaml': (
+                'description: |\n'
+                '  multiline comment\n'
+                'categories:\n'
+                '  helper:\n'
+                '    tests:\n'
+                '      - c_smoke.py\n'
+                '    gate: helper\n'
+            ),
+        })
+        self.assertEqual(
+            scoped_select.load_helper_tests(self.root / 'tools/test_categories.yaml'),
+            {'c_smoke.py'},
+        )
+
+    def test_config_autoload_explicit_flag_and_smart_test_dir_discovery(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            build(repo, {
+                'skills/shared/scripts/mod.py': 'X = 1\n',
+                'skills/shared/scripts/tests/test_mod.py': 'import mod\nassert mod.X == 1\n',
+                'skills/shared/scripts/tests/test_helper.py': 'import mod\n',
+                'skills/shared/scripts/tests/test_data.py': 'print("ok")\n',
+                'data/spec.yaml': 'v: 1\n',
+                'custom/map.yaml': '- glob: "data/*.yaml"\n  tests:\n    - test_data.py\n',
+                'custom/cats.yaml': 'categories:\n  h:\n    tests:\n      - test_helper.py\n    gate: helper\n',
+                'dev/agents-config.md': (
+                    '# Config\n\n```yaml\n'
+                    'schema-version: 2\n'
+                    'tracker: local\n'
+                    'main-branch: main\n'
+                    'repo-level: B\n'
+                    'quality-gate:\n'
+                    '  fast: "python3 -c pass"\n'
+                    'host-budget:\n'
+                    '  total: 4\n'
+                    '  max-runs: 1\n'
+                    '  queue-timeout: 60\n'
+                    'verify-policy:\n'
+                    '  ticket-max-files: 10\n'
+                    '  ticket-max-loc: 400\n'
+                    '  deny: [".env*"]\n'
+                    '  test-change:\n'
+                    '    - "skills/shared/scripts/tests/**"\n'
+                    '  generated-refresh: []\n'
+                    '  scope: strict\n'
+                    '  base-freeze: true\n'
+                    '  attribution: two-sided\n'
+                    '  gate-scope:\n'
+                    '    categories-file: custom/cats.yaml\n'
+                    '    non-gating: []\n'
+                    '    env-skip: true\n'
+                    'feature-closeout:\n'
+                    '  mode: local-human\n'
+                    '  selection-map: custom/map.yaml\n'
+                    '  verify-budget-seconds: 45\n'
+                    'dispatch:\n'
+                    '  schema-version: 1\n'
+                    '  executor: subagent\n'
+                    '  parallel-max: 2\n'
+                    '  hosts:\n'
+                    '    codex:\n'
+                    '      supervisor-review:\n'
+                    '        model: gpt-5\n'
+                    '        effort: low\n'
+                    '      development:\n'
+                    '        default:\n'
+                    '          model: gpt-5\n'
+                    '          effort: medium\n'
+                    '        escalated:\n'
+                    '          model: gpt-5\n'
+                    '          effort: high\n'
+                    'enforcement:\n'
+                    '  review-trust: operator-attested\n'
+                    '```\n'
+                ),
+            })
+            # Auto-loads dev/agents-config.md and discovers skills/shared/scripts/tests.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = scoped_select.main(['--repo', str(repo), '--changed', 'skills/shared/scripts/mod.py',
+                                           '--changed', 'data/spec.yaml'])
+            self.assertEqual(code, 0)
+            res = json.loads(out.getvalue())
+            self.assertTrue(res['enumerable'])
+            self.assertEqual(res['total'], 2)  # test_helper.py excluded via categories-file
+            self.assertEqual(res['selected'], ['test_data.py', 'test_mod.py'])
+
+            # Explicit --config applies verify-budget-seconds unless overridden by --budget-seconds.
+            out2 = io.StringIO()
+            with contextlib.redirect_stdout(out2):
+                code2 = scoped_select.main(['--repo', str(repo), '--config', './dev/agents-config.md',
+                                            '--run', '--changed', 'data/spec.yaml'])
+            self.assertEqual(code2, 0)
+            res2 = json.loads(out2.getvalue())
+            self.assertEqual(res2['budget_seconds'], 45.0)
+            self.assertEqual(res2['ran'], [{'name': 'test_data.py', 'exit': 0}])
+
+            # Explicit --budget-seconds overrides config.
+            out3 = io.StringIO()
+            with contextlib.redirect_stdout(out3):
+                code3 = scoped_select.main(['--repo', str(repo), '--config', './dev/agents-config.md',
+                                            '--budget-seconds', '0', '--run', '--changed', 'data/spec.yaml'])
+            self.assertEqual(code3, 0)
+            self.assertEqual(json.loads(out3.getvalue())['budget_seconds'], 0.0)
+
+            # Missing explicit --config fails closed with exit code 2.
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code4 = scoped_select.main(['--repo', str(repo), '--config', 'dev/missing.md',
+                                            '--changed', 'data/spec.yaml'])
+            self.assertEqual(code4, 2)
+            self.assertIn('不存在', err.getvalue())
+
+            # Without agents-config.md and without tools/tests, smart discovery finds tests/.
+            with tempfile.TemporaryDirectory() as td2:
+                r2 = Path(td2)
+                build(r2, {'tests/test_plain.py': 'assert True\n'})
+                self.assertEqual(scoped_select.discover_test_dir(r2), 'tests')
+
 
 if __name__ == '__main__':
     unittest.main()

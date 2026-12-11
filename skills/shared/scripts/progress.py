@@ -72,14 +72,15 @@ EXTERNAL_BODY_RE = re.compile(
 def coerce(v):
     v = v.strip().strip("'\"")
     if v.startswith("[") and v.endswith("]"):
-        return [x.strip() for x in v[1:-1].split(",") if x.strip()]
+        return [x.strip().strip("'\"") for x in v[1:-1].split(",") if x.strip().strip("'\"")]
     if re.fullmatch(r"-?\d+", v):
         return int(v)
     return v
 
 
 def parse_frontmatter(path):
-    """极简元数据解析：frontmatter 平铺键 + 一层嵌套块（dispatch）。
+    """元数据解析：优先使用 agents_config.parse_yaml_subset（支持多行列表、引号元素与行内注释），
+    仅在历史非标票触发语法异常时回退宽容行解析。
     非标票（pandu 实测）把元数据写在正文第一个 ```yaml 围栏块，同样解析。"""
     try:
         text = path.read_text(encoding="utf-8")
@@ -98,12 +99,29 @@ def parse_frontmatter(path):
                 block = text[mstart + 7:mend]
     if block is None:
         return {}
+    try:
+        import agents_config
+        parsed = agents_config.parse_yaml_subset(block)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
     data, parent = {}, None
     for raw in block.splitlines():
         line = raw.rstrip()
-        if not line or line.lstrip().startswith("#") or ":" not in line:
+        stripped = line.lstrip()
+        if not line or stripped.startswith("#"):
             continue
-        indent = len(line) - len(line.lstrip())
+        indent = len(line) - len(stripped)
+        if indent > 0 and parent and stripped.startswith("- "):
+            item = re.split(r"\s+#", stripped[2:].strip())[0].strip()
+            if data.get(parent) is None:
+                data[parent] = []
+            if isinstance(data.get(parent), list) and item:
+                data[parent].append(coerce(item))
+            continue
+        if ":" not in line:
+            continue
         key, _, val = line.partition(":")
         key, val = key.strip(), re.split(r"\s+#", val.strip())[0].strip()
         if indent == 0:
@@ -186,11 +204,29 @@ def decision_projection(repo, feature_dir, issue_id, status):
                 "human_note": ""}
     try:
         import human_decision
-        packet = human_decision.active_for_issue(repo, feature, issue_id)
+        result = human_decision.active_for_issue(repo, feature, issue_id)
+        if isinstance(result, list):
+            packets = [item for item in result if isinstance(item, dict)]
+            packet = next(
+                (item for item in packets if (item.get("scope") or {}).get("issue") == issue_id),
+                packets[0] if packets else None,
+            )
+        elif isinstance(result, dict):
+            packet = result
+        elif result is None:
+            packet = None
+        else:
+            raise TypeError("unexpected active_for_issue return type: %s" % type(result).__name__)
         if packet is not None:
-            question = packet.get("question") or {}
+            question = packet.get("question")
+            if isinstance(question, dict):
+                note = str(question.get("decision") or question.get("question") or "")
+            elif isinstance(question, str):
+                note = question
+            else:
+                note = ""
             return {"decision": packet, "contract_error": None,
-                    "human_note": question.get("decision") or ""}
+                    "human_note": note}
         if status == "needs-human":
             return {"decision": None,
                     "contract_error": "needs-human 缺少活动 human_decision 包；旧事件备注不再充当决定",
@@ -253,13 +289,43 @@ def git_last_commit_ts(repo_dir):
 
 
 def last_round_text(impl_dir):
-    """impl-log 轮次尾部：最近一轮在做什么（黑盒期的过程叙事，下钻素材的免费投影）。"""
-    newest_ts, newest_path = newest_file(impl_dir)
-    if not newest_path:
+    """impl-log 轮次尾部：最近一轮在做什么（黑盒期的过程叙事，下钻素材的免费投影）。
+    仅扫文本文件（优先 impl-log*.md，再回退 .md/.txt），避免二进制截图触发编码崩溃。"""
+    root = Path(impl_dir)
+    if not root.is_dir():
+        return None
+    best_log = (0.0, None)
+    best_text = (0.0, None)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for f in filenames:
+            low = f.lower()
+            if not (low.endswith(".md") or low.endswith(".txt")):
+                continue
+            p = Path(dirpath) / f
+            try:
+                if p.is_symlink():
+                    continue
+                st = p.lstat()
+                m = st.st_mtime
+            except OSError:
+                continue
+            if low.startswith("impl-log") and low.endswith(".md"):
+                if m >= best_log[0]:
+                    best_log = (m, p)
+            elif m >= best_text[0]:
+                best_text = (m, p)
+    target = best_log[1] or best_text[1]
+    if not target:
         return None
     try:
-        text = newest_path.read_text(encoding="utf-8")
-    except OSError:
+        size = target.stat().st_size
+        with target.open("rb") as fh:
+            if size > 262144:
+                fh.seek(-262144, os.SEEK_END)
+            raw = fh.read()
+        text = raw.decode("utf-8", errors="replace")
+    except (OSError, UnicodeError):
         return None
     hits = re.findall(r"^\s*[-*]\s+(.*第\s*\d+\s*轮.*)$", text, re.M)
     if not hits:
@@ -340,6 +406,13 @@ def load_issues(repo, feature_dir, events, wt_index=None):
         closed_as = st if st in {"superseded", "cancelled", "deferred"} else None
         st = "done" if st in CLOSED_ALIASES else STATUS_ALIAS.get(st, st)
         title = fm.get("title") or (f.stem[m.end():].lstrip("-_") if m else f.stem)
+        raw_blocked = fm.get("blocked-by")
+        if isinstance(raw_blocked, list):
+            blocked_by = [str(x).strip().strip("'\"") for x in raw_blocked if str(x).strip().strip("'\"")]
+        elif isinstance(raw_blocked, str) and raw_blocked.strip():
+            blocked_by = [raw_blocked.strip().strip("'\"")]
+        else:
+            blocked_by = []
         it = {
             "id": iid,
             "key": artifact_scope.scope_key(feature_dir) + "/" + f.stem if artifact_scope.campaign_id(feature_dir) else f.stem,
@@ -348,7 +421,7 @@ def load_issues(repo, feature_dir, events, wt_index=None):
             "status": st,
             "closed_as": closed_as,
             "feature": artifact_scope.scope_key(feature_dir),
-            "blocked_by": fm.get("blocked-by") or [],
+            "blocked_by": blocked_by,
             "verify_fails": fm.get("verify-fails", 0) or 0,
             "fm": fm,
         }
@@ -1460,6 +1533,27 @@ def swim_command(args):
 
 # ---------- 冷启动续跑摘要包（resume-pack） ----------
 
+def _active_integration_dir(feat):
+    integ = Path(feat) / "integration"
+    if not integ.is_dir():
+        return integ
+    markers = ("feature-review-receipt.json", "review-receipt.json", "candidate.json")
+    candidates = []
+    direct_mtimes = [(integ / name).stat().st_mtime for name in markers if (integ / name).is_file()]
+    if direct_mtimes:
+        candidates.append((max(direct_mtimes), 0, "", integ))
+    for child in integ.iterdir():
+        if not child.is_dir() or child.is_symlink() or child.name in ("raw", "stack-sources"):
+            continue
+        mtimes = [(child / name).stat().st_mtime for name in markers if (child / name).is_file()]
+        if mtimes:
+            candidates.append((max(mtimes), 1, child.name, child))
+    if candidates:
+        candidates.sort(reverse=True)
+        return candidates[0][3]
+    return integ
+
+
 def build_resume_pack(repo, feature_dir=None):
     """Compact cold-start context pack for a resumed/new session (replaces full re-reads)."""
     repo = Path(repo).resolve()
@@ -1472,15 +1566,13 @@ def build_resume_pack(repo, feature_dir=None):
         issues = load_issues(repo, feat, events, {})
         counts = {}
         in_progress, next_runnable, merged_ids = [], [], []
-        done_or_merged = {item["id"] for item in issues if item.get("status") in ("merged", "done")}
         for item in issues:
             st = item.get("status") or "unknown"
             counts[st] = counts.get(st, 0) + 1
-            if st in ("in-progress", "needs-human"):
+            if st in ("in-progress", "in-review", "mr-submitted", "needs-human"):
                 in_progress.append({"id": item["id"], "status": st, "title": item.get("title", ""), "path": item.get("issue_path")})
             elif st == "confirmed":
-                deps = item.get("blocked_by") or []
-                if all(d in done_or_merged for d in deps):
+                if item.get("ready"):
                     next_runnable.append({"id": item["id"], "title": item.get("title", ""), "path": item.get("issue_path")})
             elif st == "merged":
                 merged_ids.append(item["id"])
@@ -1494,8 +1586,11 @@ def build_resume_pack(repo, feature_dir=None):
             ]
         except Exception:
             pass
+        integ_dir = _active_integration_dir(feat)
         cand_info = None
-        cand_path = feat / "integration" / "candidate.json"
+        cand_path = integ_dir / "candidate.json"
+        if not cand_path.is_file() and integ_dir != feat / "integration":
+            cand_path = feat / "integration" / "candidate.json"
         if cand_path.is_file():
             try:
                 cand = json.loads(cand_path.read_text(encoding="utf-8"))
@@ -1508,8 +1603,17 @@ def build_resume_pack(repo, feature_dir=None):
             except (OSError, ValueError):
                 pass
         open_findings = []
-        rr_path = feat / "integration" / "review-receipt.json"
-        if rr_path.is_file():
+        receipt_candidates = [
+            integ_dir / "feature-review-receipt.json",
+            integ_dir / "review-receipt.json",
+        ]
+        if integ_dir != feat / "integration":
+            receipt_candidates.extend([
+                feat / "integration" / "feature-review-receipt.json",
+                feat / "integration" / "review-receipt.json",
+            ])
+        rr_path = next((p for p in receipt_candidates if p.is_file()), None)
+        if rr_path is not None:
             try:
                 rr_doc = json.loads(rr_path.read_text(encoding="utf-8"))
                 open_findings = [
@@ -1587,37 +1691,8 @@ def cleanup_plan(repo, branch=None, issue=None, feature_dir=None, intent="close"
     if not ticket:
         return {"ok": False, "eligible": False, "error": "需要可唯一归属的 issue 或 feature-dir",
                 "reason": "需要可唯一归属的 issue 或 feature-dir"}
-    plan = pc.make_plan(repo, ticket=ticket, intent=intent,
-                        operation_id=operation_id, authorize=False)
-    # release 只删 worktree、branch 保留，在途子票不受影响，无需后代延展检查。
-    if plan.get("eligible") and plan.get("branch") and intent != "release-worktree":
-        main = detect_main_branch(repo)
-        branches = collect_branches(repo, main, inspect=False) if main else {}
-        tix_multi = {}
-        for feat in find_features(repo):
-            for item in load_issues(repo, feat, load_events(feat), {}):
-                tix_multi.setdefault(item["id"], []).append(item)
-        active_children = []
-        for other in branches:
-            if other == plan["branch"]:
-                continue
-            match = ISSUE_ID_RE.search(other)
-            if not match:
-                continue
-            child = resolve_ticket(tix_multi, match.group(0).lower(), other)
-            if not child or child["status"] not in {"in-progress", "in-review", "mr-submitted",
-                                                    "merged", "needs-human", "confirmed"}:
-                continue
-            result = git_run(repo, "merge-base", "--is-ancestor", plan["branch"], other)
-            if result and result.returncode == 0:
-                active_children.append(f"{child['feature']}·{child['id']}({child['status']})")
-        if active_children:
-            plan.update(eligible=False, ok=False, confirm=None, operation_id=None,
-                        reason="该分支仍被在途/待派发票延展：" + "、".join(active_children[:4]),
-                        active_children=active_children)
-    if plan.get("eligible") and authorize:
-        pc.authorize_plan(plan, operation_id)
-    return plan
+    return pc.make_plan(repo, ticket=ticket, intent=intent,
+                        operation_id=operation_id, authorize=authorize)
 
 
 def _cleanup_error(exc):

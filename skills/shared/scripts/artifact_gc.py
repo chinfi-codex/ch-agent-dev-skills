@@ -142,22 +142,29 @@ def discover_generations(root):
     return records
 
 
+def _token_in_text(token, text):
+    if not token or not text:
+        return False
+    pattern = r"(?<![A-Za-z0-9_-])" + re.escape(str(token)) + r"(?![A-Za-z0-9_-])"
+    return bool(re.search(pattern, text))
+
+
 def _reference_map(records, references):
     if references is None:
-        for subject in {record["manifest"]["subject"] for record in records}:
-            currents = [record for record in records if record["manifest"]["subject"] == subject and record["manifest"]["status"] == "current"]
-            if len(currents) == 1:
-                # The unique current marker is the manifest-backed reference.
-                # An explicitly supplied reference map can further restrict it.
-                pass
-        return {record["manifest"]["subject"]: record["manifest"]["generation"]
-                for record in records if record["manifest"]["status"] == "current"}
+        mapping = {}
+        for record in records:
+            if record["manifest"]["status"] == "current":
+                mapping.setdefault(record["manifest"]["subject"], set()).add(record["manifest"]["generation"])
+        return mapping
     if isinstance(references, dict):
         mapping = {}
         for subject, value in references.items():
             if isinstance(value, dict):
                 value = value.get("generation") or value.get("candidate_tree")
-            mapping[str(subject)] = str(value or "")
+            if isinstance(value, (list, tuple, set)):
+                mapping[str(subject)] = {str(item) for item in value if item}
+            else:
+                mapping[str(subject)] = {str(value)} if value else set()
         return mapping
     if isinstance(references, (list, tuple)):
         mapping = {}
@@ -168,8 +175,9 @@ def _reference_map(records, references):
                 raise ArtifactGCError("活动引用不可读：%s" % exc)
             for record in records:
                 manifest = record["manifest"]
-                if manifest["generation"] in text or manifest["candidate_tree"] in text:
-                    mapping[manifest["subject"]] = manifest["generation"]
+                if (_token_in_text(manifest["generation"], text)
+                        or _token_in_text(manifest["candidate_tree"], text)):
+                    mapping.setdefault(manifest["subject"], set()).add(manifest["generation"])
         return mapping
     raise ArtifactGCError("references 必须是 mapping 或引用文件列表")
 
@@ -196,8 +204,8 @@ def preview_generations(root, references=None):
             protected += [item["manifest_path"] for item in group]
             continue
         current = currents[0]
-        reference = refs.get(subject)
-        if not reference or not _matches_identity(current, reference):
+        subject_refs = refs.get(subject) or set()
+        if not subject_refs or not any(_matches_identity(current, ref) for ref in subject_refs):
             warnings.append("引用尚未切换到 current，旧代际保留：%s" % subject)
             protected += [item["manifest_path"] for item in group]
             continue
@@ -214,8 +222,10 @@ def preview_generations(root, references=None):
             chain.append(previous)
             cursor = previous
         # chain[0] is the immediately previous/last successful generation.
+        # Any superseded generation still named in active references stays protected.
         for index, record in enumerate(chain):
-            if index == 0 or record["manifest"]["status"] != "superseded":
+            if (index == 0 or record["manifest"]["status"] != "superseded"
+                    or any(_matches_identity(record, ref) for ref in subject_refs)):
                 protected.append(record["manifest_path"])
                 continue
             for artifact in record["manifest"]["artifacts"]:
@@ -361,7 +371,11 @@ def preview_salvage(repo, retention_days=30, active_operation_ids=None, now=None
             raise ArtifactGCError("活动 salvage 引用不可读：%s" % exc)
     candidates, protected, warnings = [], [], []
     if not root.is_dir():
-        return {"ok": True, "kind": "salvage", "root": str(root), "candidates": [], "protected": [], "warnings": [], "files": 0, "bytes": 0}
+        return {"ok": True, "kind": "salvage", "root": str(root), "repo": str(repo),
+                "retention_days": int(retention_days),
+                "active_operation_ids": sorted(set(active_operation_ids or ())),
+                "active_references": [str(Path(item)) for item in active_references or []],
+                "candidates": [], "protected": [], "warnings": [], "files": 0, "bytes": 0}
     for path in sorted(root.iterdir()):
         if path.name == ".staging" or path.is_symlink() or not path.is_dir():
             protected.append(str(path))
@@ -379,11 +393,19 @@ def preview_salvage(repo, retention_days=30, active_operation_ids=None, now=None
             continue
         operation_id = manifest.get("operation_id")
         unique = bool(manifest.get("unique_recovery"))
-        if manifest.get("branch_patch") or manifest.get("uncommitted_patch"):
+        if manifest.get("uncommitted_patch"):
+            # Uncommitted working-tree edits never live on any branch ref.
+            unique = True
+        branch_patch = manifest.get("branch_patch")
+        if branch_patch and not unique:
             branch = manifest.get("branch")
-            if branch:
-                exists = __import__("subprocess").run(["git", "-C", str(repo), "rev-parse", "--verify", "refs/heads/" + branch], capture_output=True).returncode == 0
-                unique = unique or not exists
+            head = branch_patch.get("head") if isinstance(branch_patch, dict) else None
+            if branch and isinstance(head, str) and OID_RE.fullmatch(head):
+                reachable = __import__("subprocess").run(
+                    ["git", "-C", str(repo), "merge-base", "--is-ancestor", head, "refs/heads/" + branch],
+                    capture_output=True,
+                ).returncode == 0
+                unique = not reachable
             else:
                 unique = True
         referenced = str(path) in reference_text or (operation_id and str(operation_id) in reference_text)
@@ -407,13 +429,17 @@ def preview(root, references=None):
 
 
 def _gc_operation_dir(root):
-    result = __import__("subprocess").run(["git", "-C", str(root), "rev-parse", "--git-common-dir"], capture_output=True, text=True)
+    resolved = Path(root).resolve()
+    probe = resolved
+    while not probe.is_dir() and probe.parent != probe:
+        probe = probe.parent
+    result = __import__("subprocess").run(["git", "-C", str(probe), "rev-parse", "--git-common-dir"], capture_output=True, text=True)
     if result.returncode == 0:
         path = Path(result.stdout.strip())
         if not path.is_absolute():
-            path = Path(root) / path
+            path = probe / path
         return path.resolve() / "agent-dev" / "operations" / "artifact-gc"
-    return Path(root).resolve() / ".agent-dev" / "operations" / "artifact-gc"
+    return resolved / ".agent-dev" / "operations" / "artifact-gc"
 
 
 def _plan_material(plan):
@@ -428,11 +454,12 @@ def _plan_material(plan):
 
 def authorize_gc(plan, operation_id=None):
     operation_id = operation_id or "artifact-" + uuid.uuid4().hex
-    if not OPERATION_RE.fullmatch(operation_id):
-        raise ArtifactGCError("operation id 非法")
+    if not isinstance(operation_id, str) or not OPERATION_RE.fullmatch(operation_id):
+        raise ArtifactGCError("operation id 非法", "invalid-operation")
     material = _plan_material(plan)
     confirm = _digest(material)
-    path = _gc_operation_dir(plan["root"]) / (operation_id + ".json")
+    op_root = plan.get("repo") or plan["root"]
+    path = _gc_operation_dir(op_root) / (operation_id + ".json")
     journal = OperationJournal.create(path, operation_id, ["authorized", "collected"])
     journal.advance("authorized", expected=material, observed={"confirm": confirm})
     return dict(plan, operation_id=operation_id, confirm=confirm, journal=str(path))
@@ -470,13 +497,15 @@ def apply_gc(plan_or_root, operation_id=None, confirm=None, references=None):
         plan = plan_or_root
         operation_id = operation_id or plan.get("operation_id")
         confirm = confirm or plan.get("confirm")
-        root = plan["root"]
+        root = plan.get("repo") or plan["root"]
     else:
         root = str(Path(plan_or_root).resolve())
         plan = None
     if not operation_id or not confirm:
         raise ArtifactGCError("apply 需要 preview 返回的 operation-id 和 confirm")
-    path = _gc_operation_dir(root) / (str(operation_id) + ".json")
+    if not isinstance(operation_id, str) or not OPERATION_RE.fullmatch(operation_id):
+        raise ArtifactGCError("operation id 非法", "invalid-operation")
+    path = _gc_operation_dir(root) / (operation_id + ".json")
     with FileLock(str(path) + ".apply.lock", blocking=False):
         # Reload after acquiring the lock: another process may have completed or
         # advanced the operation between the caller's preview and this apply.
@@ -567,7 +596,7 @@ def main(argv=None):
         elif args.command == "apply":
             print(json.dumps(apply_gc(args.root, args.operation_id, args.confirm), ensure_ascii=False))
         else:
-            print(json.dumps(preview_salvage(args.repo, args.retention_days), ensure_ascii=False))
+            print(json.dumps(authorize_gc(preview_salvage(args.repo, args.retention_days)), ensure_ascii=False))
         return 0
     except (ArtifactGCError, OSError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": str(exc), "code": getattr(exc, "code", "gc-failed")}, ensure_ascii=False))

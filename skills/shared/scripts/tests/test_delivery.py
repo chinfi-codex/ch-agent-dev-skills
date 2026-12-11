@@ -593,6 +593,103 @@ cases:
         progress = self.fdir / "progress.jsonl"
         self.assertFalse(progress.exists() and '"event": "merged"' in progress.read_text())
 
+    def test_cas_loss_to_competing_ticket_recovers_via_rebase_and_merge(self):
+        # Parallel tickets A (issue-002, touching src/b.py) and B (issue-001, touching src/a.py)
+        # both start from T0. Even when B loses CAS to A (or an overlapping commit lands),
+        # B is never wedged: retry merge does not try to validate A's merge commit, and
+        # rebase -> merge succeeds cleanly with superseded audit history intact.
+        issue_a = self.fdir / "issues" / "issue-002-parallel.md"
+        issue_a.write_text(
+            "---\nissue-id: issue-002\nfeature-slug: demo\ntitle: A\nstatus: confirmed\nblocked-by: []\n"
+            f"declared-scope: [src/b.py]\ntech-spec: {self.spec.name}\n---\n"
+            "# A\n\n## 要做什么\n\n并行票 A。\n\n## DoD\n\n- [ ] `python3 -I t.py`\n",
+            encoding="utf-8",
+        )
+        res_a = delivery.start(issue_a, self.root)
+        ctx_a = Path(res_a["context"])
+        src_a = Path(res_a["worktree"])
+        (src_a / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+        sh(src_a, "add", "src/b.py")
+        sh(src_a, "commit", "-qm", "implement A")
+
+        self.prepare()
+        original_cas = delivery._cas_update_ref
+
+        def ticket_a_wins_cas(repo, branch, new, frozen_old):
+            # Ticket A merges into target while B is between preflight and CAS.
+            a_head = sh(src_a, "rev-parse", "HEAD")
+            a_tree = sh(src_a, "rev-parse", "HEAD^{tree}")
+            a_merge = delivery._commit_tree(repo, a_tree, [frozen_old, a_head], "Merge ticket A\n")
+            original_cas(repo, branch, a_merge, frozen_old)
+            delivery._materialize_cas_result(repo, a_merge)
+            return original_cas(repo, branch, new, frozen_old)
+
+        with mock.patch.object(delivery, "_cas_update_ref", side_effect=ticket_a_wins_cas):
+            with self.assertRaisesRegex(delivery.DeliveryError, "target CAS failed"):
+                self.merge()
+
+        # Unlanded journal was archived instead of stranding B against A's merge commit.
+        self.assertFalse((self.context_path.parent / "delivery-operation.json").exists())
+        superseded = list((self.context_path.parent / "superseded").glob("delivery-operation-*.superseded.json"))
+        self.assertEqual(len(superseded), 1)
+        self.assertTrue(delivery.discover_operations(self.root)["ok"])
+
+        # Rebase B onto A's landed merge and merge B cleanly.
+        rb = self.final_rebase()
+        self.assertTrue(rb["changed"])
+        result = self.merge()
+        self.assertEqual(result["status"], "merged")
+        self.assertEqual((self.integration / "src" / "a.py").read_text(), "x = 2\n")
+        self.assertEqual((self.integration / "src" / "b.py").read_text(), "b = 1\n")
+        discovered = delivery.discover_operations(self.root)
+        self.assertTrue(discovered["ok"], discovered)
+        self.assertTrue(any(item.get("historical") and item.get("state") == "superseded"
+                            for item in discovered["operations"]))
+
+    def test_stranded_unlanded_journal_recovers_on_merge_retry_and_rebase_but_blocks_if_landed(self):
+        # Case 1: process crashed with steps.merge.status == "running" before CAS,
+        # and a competing disjoint commit landed on target. Retrying merge() supersedes
+        # the stale unlanded journal instead of failing on the competing commit's parents.
+        self.prepare()
+        journal, expected = delivery._journal(self.context, self.context_path)
+        journal.advance("merge", expected=expected)
+        (self.integration / "src" / "other.py").write_text("other = 1\n", encoding="utf-8")
+        sh(self.integration, "add", "src/other.py")
+        sh(self.integration, "commit", "-qm", "competing disjoint ticket")
+        # Direct retry of merge() succeeds without trying to validate competing commit as B's merge.
+        result = self.merge()
+        self.assertEqual(result["status"], "merged")
+        self.assertEqual((self.integration / "src" / "a.py").read_text(), "x = 2\n")
+        self.assertEqual((self.integration / "src" / "other.py").read_text(), "other = 1\n")
+
+    def test_rebase_supersedes_unlanded_journal_but_refuses_landed_merge(self):
+        # Part A: stranded unlanded journal + overlapping target advance -> rebase succeeds
+        # and archives the stale journal, then merge succeeds.
+        self.prepare()
+        journal, expected = delivery._journal(self.context, self.context_path)
+        journal.advance("merge", expected=expected)
+        (self.integration / "src" / "c.py").write_text("c = 1\n", encoding="utf-8")
+        sh(self.integration, "add", "src/c.py")
+        sh(self.integration, "commit", "-qm", "competing commit")
+        rb = self.final_rebase()
+        self.assertTrue(rb["changed"])
+        self.assertFalse((self.context_path.parent / "delivery-operation.json").exists())
+        merged = self.merge()
+        self.assertEqual(merged["status"], "merged")
+
+    def test_rebase_refuses_already_landed_unmaterialized_merge(self):
+        # Part B: strict protection preserved when merge HAS already landed on target
+        # (e.g. crash after CAS before materialize). rebase must refuse, and reconcile recovers.
+        self.prepare()
+        with mock.patch.object(delivery, "_materialize_cas_result",
+                               side_effect=delivery.DeliveryError("after CAS crash")):
+            with self.assertRaisesRegex(delivery.DeliveryError, "after CAS crash"):
+                self.merge()
+        with self.assertRaisesRegex(delivery.DeliveryError, "already landed"):
+            self.final_rebase()
+        recovered = self.reconcile()
+        self.assertEqual(recovered["status"], "merged")
+
     def configure_remote(self):
         config = self.root / "dev" / "agents-config.md"
         config.write_text(CONFIG.replace("tracker: local", "tracker: gitlab").replace(
@@ -729,6 +826,109 @@ cases:
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn("unrecognized arguments", result.stderr)
+
+    def test_cached_ticket_gate_reuses_clean_cache_and_invalidates_on_tampering(self):
+        self.start()
+        self.implement()
+        self.final_rebase()
+        self.verify("implementer")
+        impl_dir = self.fdir / "impl" / "issue-001"
+        log_path = impl_dir / "impl-log-issue-001.md"
+        log_path.write_text("# impl log\n- implemented src/a.py\n", encoding="utf-8")
+        cached_path = impl_dir / "process-check-ticket.json"
+        pc_script = SCRIPTS / "process_check.py"
+        pc_res = subprocess.run(
+            [sys.executable, "-IB", str(pc_script), "--issue", str(self.issue),
+             "--repo", str(self.source), "--phase", "ticket", "--json", str(cached_path)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(pc_res.returncode, 0, pc_res.stdout + pc_res.stderr)
+        ctx = self.context
+        # 1. Clean cache hits without re-running process_check.run.
+        with mock.patch("process_check.run", side_effect=AssertionError("should reuse valid cache")):
+            meta = delivery._run_ticket_gate(ctx, self.root, self.issue, self.source)
+        self.assertEqual(meta["issue"], "issue-001")
+
+        # 2. Live issue edit invalidates cache and fails closed via live process_check.
+        orig_issue = self.issue.read_text(encoding="utf-8")
+        try:
+            self.issue.write_text(orig_issue + "\nExtra post-check edit.\n", encoding="utf-8")
+            self.assertIsNone(delivery._cached_ticket_gate_ok(ctx, self.root, self.source, issue=self.issue))
+            with self.assertRaisesRegex(delivery.DeliveryError, "process_check ticket"):
+                delivery._run_ticket_gate(ctx, self.root, self.issue, self.source)
+        finally:
+            self.issue.write_text(orig_issue, encoding="utf-8")
+
+        # 3. Live spec edit invalidates cache and fails closed.
+        orig_spec = self.spec.read_text(encoding="utf-8")
+        try:
+            self.spec.write_text(orig_spec + "\nDrifted spec.\n", encoding="utf-8")
+            self.assertIsNone(delivery._cached_ticket_gate_ok(ctx, self.root, self.source, issue=self.issue))
+            with self.assertRaisesRegex(delivery.DeliveryError, "process_check ticket"):
+                delivery._run_ticket_gate(ctx, self.root, self.issue, self.source)
+        finally:
+            self.spec.write_text(orig_spec, encoding="utf-8")
+
+        # 4. Live config edit invalidates cache and fails closed.
+        cfg_path = self.root / "dev" / "agents-config.md"
+        orig_cfg = cfg_path.read_text(encoding="utf-8")
+        try:
+            cfg_path.write_text(orig_cfg + "\n# tampered\n", encoding="utf-8")
+            self.assertIsNone(delivery._cached_ticket_gate_ok(ctx, self.root, self.source, issue=self.issue))
+            with self.assertRaisesRegex(delivery.DeliveryError, "process_check ticket"):
+                delivery._run_ticket_gate(ctx, self.root, self.issue, self.source)
+        finally:
+            cfg_path.write_text(orig_cfg, encoding="utf-8")
+
+        # 5. Emptying impl-log invalidates cache and fails closed.
+        orig_log = log_path.read_text(encoding="utf-8")
+        orig_log_stat = log_path.stat()
+        try:
+            log_path.write_text("   \n", encoding="utf-8")
+            self.assertIsNone(delivery._cached_ticket_gate_ok(ctx, self.root, self.source, issue=self.issue))
+            with self.assertRaisesRegex(delivery.DeliveryError, "impl-log"):
+                delivery._run_ticket_gate(ctx, self.root, self.issue, self.source)
+        finally:
+            log_path.write_text(orig_log, encoding="utf-8")
+            os.utime(log_path, ns=(orig_log_stat.st_atime_ns, orig_log_stat.st_mtime_ns))
+
+        # 6. Tampering evidence-<id>.md invalidates cache and fails closed.
+        ev_path = impl_dir / "evidence-issue-001.md"
+        orig_ev = ev_path.read_text(encoding="utf-8")
+        try:
+            ev_path.write_text(orig_ev + "\nTampered evidence.\n", encoding="utf-8")
+            self.assertIsNone(delivery._cached_ticket_gate_ok(ctx, self.root, self.source, issue=self.issue))
+            with self.assertRaisesRegex(delivery.DeliveryError, "evidence Markdown"):
+                delivery._run_ticket_gate(ctx, self.root, self.issue, self.source)
+        finally:
+            ev_path.write_text(orig_ev, encoding="utf-8")
+
+        # 7. Adding unindexed stray file under raw/ invalidates cache and fails closed.
+        stray = impl_dir / "raw" / "stray.log"
+        try:
+            stray.write_text("unindexed\n", encoding="utf-8")
+            self.assertIsNone(delivery._cached_ticket_gate_ok(ctx, self.root, self.source, issue=self.issue))
+            with self.assertRaisesRegex(delivery.DeliveryError, "manifest-indexed"):
+                delivery._run_ticket_gate(ctx, self.root, self.issue, self.source)
+        finally:
+            stray.unlink()
+
+        # 8. Tampering raw manifest artifact content invalidates cache and fails closed.
+        verif_doc = json.loads((impl_dir / "verification-implementer.json").read_text(encoding="utf-8"))
+        raw_log = impl_dir / verif_doc["records"][0]["raw_log"]["path"]
+        orig_raw = raw_log.read_bytes()
+        try:
+            raw_log.write_bytes(orig_raw + b"\nTAMPERED\n")
+            self.assertIsNone(delivery._cached_ticket_gate_ok(ctx, self.root, self.source, issue=self.issue))
+            with self.assertRaisesRegex(delivery.DeliveryError, "process_check ticket"):
+                delivery._run_ticket_gate(ctx, self.root, self.issue, self.source)
+        finally:
+            raw_log.write_bytes(orig_raw)
+
+        # 9. Clean state still hits cache and merges cleanly.
+        with mock.patch("process_check.run", side_effect=AssertionError("should reuse restored cache")):
+            merged = delivery.merge(self.context_path)
+        self.assertEqual(merged["status"], "merged")
 
 
 class StubAPI:

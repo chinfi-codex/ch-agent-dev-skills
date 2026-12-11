@@ -1634,6 +1634,403 @@ baseline_ac:
         self.assertEqual(rec3["mode"], "full")
         self.assertTrue(any(r.startswith("inputs-changed:") for r in rec3["full_fallback_reasons"]), rec3)
 
+    def test_conformance_binds_supervisor_evidence_to_current_candidate_and_accepts_polyglot_selectors(self):
+        (self.wt / "src" / "order.ts").write_text("export const close = () => true;\n", encoding="utf-8")
+        (self.wt / "src" / "order.test.ts").write_text("test('close', () => {});\n", encoding="utf-8")
+        (self.wt / "pkg").mkdir(parents=True, exist_ok=True)
+        (self.wt / "pkg" / "order_test.go").write_text("package pkg\n", encoding="utf-8")
+        (self.wt / "tests").mkdir(parents=True, exist_ok=True)
+        (self.wt / "tests" / "test_x.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+        sh(self.wt, "add", "src/order.ts", "src/order.test.ts", "pkg/order_test.go", "tests/test_x.py")
+        sh(self.wt, "commit", "-qm", "add polyglot tests")
+        self.assertEqual(self.freeze().returncode, 0)
+        self.write_feature_gate()
+
+        integ = self.fdir / "integration"
+        if (integ / "conformance-feature.md").exists():
+            (integ / "conformance-feature.md").unlink()
+
+        # Plant a lexicographically later stale generation and stale impl/ file carrying DoD-99.
+        stale_dir = integ / "raw" / "zzz-stale-gen" / "issue-001"
+        stale_dir.mkdir(parents=True, exist_ok=True)
+        (stale_dir / "verification-supervisor.json").write_text(
+            json.dumps({"records": [{"id": "DoD-99"}]}), encoding="utf-8"
+        )
+        (self.fdir / "impl" / "issue-001" / "verification-supervisor.json").write_text(
+            json.dumps({"records": [{"id": "DoD-99"}]}), encoding="utf-8"
+        )
+
+        def write_review(rows_md: str):
+            report = integ / "feature-review.md"
+            report.write_text(
+                "# Feature Review\n\n## 需求覆盖核对\n\n"
+                "| # | 需求点 | 来源 | 票 | 判定 | 核对依据 |\n"
+                "|---|---|---|---|---|---|\n" + rows_md,
+                encoding="utf-8",
+            )
+            inp = integ / "feature-review-input.json"
+            _, errs = rr.create_feature_receipt(
+                self.fdir, self.wt, inp, report=report, output=integ / "feature-review-receipt.json"
+            )
+            self.assertEqual(errs, [])
+
+        # Polyglot *.test.ts, *_test.go, and pytest ::selector with current candidate's DoD-1 -> PASS
+        write_review(
+            "| 1 | TS 关单 | tech-spec#3 | issue-001 | 已实现 | `src/order.ts:close` `src/order.test.ts` `verification-supervisor.json#DoD-1` |\n"
+            "| 2 | Go 关单 | tech-spec#3 | issue-001 | 已实现 | `src/order.ts:close` `pkg/order_test.go` `verification-supervisor.json#DoD-1` |\n"
+            "| 3 | Pytest 选择器 | prd#AC-01 | issue-001 | 已实现 | `src/a.py:run` `tests/test_x.py::TestX::test_ok` `verification-supervisor.json#DoD-1` |\n"
+        )
+        rep_ok = fc.Report()
+        fc._check_feature_conformance(rep_ok, self.fdir, integ, self.wt, self.candidate)
+        self.assertFalse(rep_ok.failed, rep_ok.items)
+
+        # Referencing DoD-99 (present ONLY in stale zzz-stale-gen & impl/, absent in bound candidate-verification.json) -> FAIL
+        write_review(
+            "| 1 | 过期证据引用 | tech-spec#3 | issue-001 | 已实现 | `src/a.py:run` `tests/test_x.py::test_ok` `verification-supervisor.json#DoD-99` |\n"
+        )
+        rep_stale = fc.Report()
+        fc._check_feature_conformance(rep_stale, self.fdir, integ, self.wt, self.candidate)
+        self.assertTrue(rep_stale.failed, rep_stale.items)
+        self.assertTrue(any("fragment is absent" in i["msg"] for i in rep_stale.items), rep_stale.items)
+
+    def test_feature_promote_round_recovery_unlanded_refreeze_and_unauthorized_journalize(self):
+        # 1. Pre-merge failure + refreeze candidate B: reconcile(B) refuses A->B,
+        #    while promote(B) revalidates B and supersedes A's unlanded pending journal.
+        self._crash_before_feature_merge()
+        old_journal = state_store.OperationJournal.load(self.fdir / "integration" / "delivery-promote.json")
+        old_op_id = old_journal.operation_id
+        # Advance main with an unrelated commit, merge main into integration, add commit, refreeze B.
+        (self.root / "unrelated.txt").write_text("main moved\n", encoding="utf-8")
+        sh(self.root, "add", "unrelated.txt")
+        sh(self.root, "commit", "-qm", "unrelated main commit")
+        sh(self.wt, "merge", "--no-ff", "--no-edit", "main")
+        (self.wt / "src" / "b.py").write_text("y = 2\n", encoding="utf-8")
+        sh(self.wt, "add", "src/b.py")
+        sh(self.wt, "commit", "-qm", "refreeze candidate B")
+        self.assertEqual(self.freeze().returncode, 0)
+        with self.assertRaisesRegex(delivery.DeliveryError, "not executed|full hash"):
+            delivery.reconcile(candidate_path=self.fdir / "integration" / "candidate.json",
+                               candidate_repo=self.wt, repo=self.root)
+        self.write_evidence([self.auto_result(), self.human_result(True)])
+        self.confirm()
+        promoted = self.promote()
+        self.assertNotEqual(promoted["operation_id"], old_op_id)
+        self.assertEqual(self.candidate["merged_commit"], promoted["merge_commit"])
+        marker_path = self.fdir / "integration" / "superseded" / f"delivery-promote-{old_op_id}.superseded.json"
+        self.assertTrue(marker_path.is_file())
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        self.assertEqual(marker["reason"], "candidate refrozen before merge")
+        self.assertEqual(marker["superseded_by"], promoted["operation_id"])
+
+        # 2. _journalize_existing_feature_merge refuses when authorize != done without mutating journal.
+        self.tearDown()
+        self.setUp()
+        self.ready_local()
+        integ = self.fdir / "integration"
+        unauth = state_store.OperationJournal.create(
+            integ / "delivery-promote.json", "feature-" + "b" * 64,
+            ["authorize", "merge", "verify", "record"],
+        )
+        unauth.advance("authorize", expected={
+            "candidate_sha256": delivery._digest(delivery._candidate_without_merge_record(self.candidate)),
+            "main_before": self.candidate["main_head"], "strategy": "no-ff",
+        })
+        sh(self.root, "merge", "--no-ff", "--no-edit", self.candidate["candidate"])
+        self.assertFalse(delivery._journalize_existing_feature_merge(self.candidate, self.root, unauth, "no-ff"))
+        reloaded = state_store.OperationJournal.load(integ / "delivery-promote.json")
+        self.assertEqual({s["id"]: s["status"] for s in reloaded.steps}["merge"], "pending")
+
+        # 3. Round-scoped post-merge promote recovery passes round_name to _resume_feature / finalize_tickets.
+        self.tearDown()
+        self.setUp()
+        round_name = "demo-2026-11-18"
+        wt_r = self.root / ".worktrees" / "integration-round"
+        sh(self.root, "worktree", "add", "-q", str(wt_r), "-b", f"feat/{round_name}", "feat/demo")
+        (wt_r / "src" / "b.py").write_text("y = 2\n", encoding="utf-8")
+        sh(wt_r, "add", "src/b.py")
+        sh(wt_r, "commit", "-qm", "round commit")
+        r_head = sh(wt_r, "rev-parse", "HEAD")
+        r_tree = sh(wt_r, "rev-parse", "HEAD^{tree}")
+        (self.fdir / "issues" / "issue-001-x.md").write_text(
+            f"---\nissue-id: issue-001\nfeature-slug: {round_name}\nstatus: merged\n"
+            "dispatch:\n  host: zcode\n  model: provider/dev\n  session_id: impl-1\n  agent: development\n"
+            "tech-spec: demo-tech-spec-2026-11-14.md\n---\n# x\n", encoding="utf-8",
+        )
+        self.write_merged(r_head, "issue-001")
+        fr = self.run_cli("freeze", "--feature-dir", str(self.fdir), "--repo", str(wt_r),
+                          "--round", round_name, "--issues", "issue-001")
+        self.assertEqual(fr.returncode, 0, fr.stdout + fr.stderr)
+        r_integ = self.fdir / "integration" / round_name
+        r_cand = json.loads((r_integ / "candidate.json").read_text(encoding="utf-8"))
+        gen_dir = r_integ / "raw" / "manual-raw"
+        gen_dir.mkdir(parents=True, exist_ok=True)
+        raw_file = gen_dir / "raw.log"
+        raw_file.write_bytes(b"round-raw\n")
+        raw_sha = hashlib.sha256(b"round-raw\n").hexdigest()
+        (gen_dir / "artifact-generation-manifest.json").write_text(json.dumps({
+            "schema": "agent-dev.artifact-generation/v2", "subject": "mod/demo:AC-1:raw",
+            "generation": "manual-raw", "candidate_tree": r_tree, "status": "current",
+            "created_at": "2026-11-18T00:00:00Z",
+            "artifacts": [{"path": "raw.log", "kind": "raw", "sha256": raw_sha, "size": len(b"round-raw\n")}],
+        }), encoding="utf-8")
+        (r_integ / "evidence.md").write_text(
+            f"```yaml\ncandidate: {r_head}\ncandidate_tree: {r_tree}\nall-passed: true\n"
+            "ran:\n  direct: 1\n  indirect: 0\n  deferred: 0\n  quarantined: 0\n```\n", encoding="utf-8")
+        spec = self.fdir / "demo-tech-spec-2026-11-14.md"
+        (r_integ / "conformance-feature.md").write_text(
+            f"```yaml\nissue: feature\nverdict: conform\ncandidate: {r_head}\ncandidate_tree: {r_tree}\n"
+            "checker: main-session\nchecker_session: main-r1\ndate: 2026-11-18\ncoverage:\n"
+            f"  issues: [issue-001]\n  specs:\n    - {{path: {spec.relative_to(self.root).as_posix()}, "
+            f"sha256: {hashlib.sha256(spec.read_bytes()).hexdigest()}}}\n```\n\n"
+            "## Feature 级覆盖核对\n\n| 编号 | 需求点 | 来源 | 票 | 判定 | 证据 |\n| --- | --- | --- | --- | --- | --- |\n"
+            "| 1 | 命令 | demo-tech-spec-2026-11-14.md#3 | issue-001 | 已实现 | src/a.py:run + src/test_a.py + verification-supervisor.json#DoD-1 |\n",
+            encoding="utf-8",
+        )
+        (r_integ / "business-results.json").write_text(json.dumps({
+            "schema": "agent-dev.feature-business-results/v2", "candidate": r_head, "candidate_tree": r_tree,
+            "plan_sha256": r_cand["acceptance_plan"]["sha256"], "environment": {"name": "integration-test"},
+            "items": [
+                {"id": "AC-1", "oracle": "auto", "executor": "command", "status": "pass",
+                 "execution": {"executor": "command", "command": "python3 -I t.py", "exit": 0,
+                               "started": True, "generator": "verify_issue",
+                               "candidate": r_head, "candidate_tree": r_tree},
+                 "assertions": [{"type": "exit", "expected": 0, "actual": 0, "status": "pass"}],
+                 "artifacts": [{"type": "raw", "path": raw_file.relative_to(self.fdir).as_posix(),
+                                "sha256": raw_sha, "candidate": r_head, "candidate_tree": r_tree,
+                                "generation": "manual-raw"}]},
+                self.human_result(True),
+            ],
+        }), encoding="utf-8")
+        r_report = r_integ / "feature-review.md"
+        r_report.write_text("# Round feature review\n\nverdict: pass\n", encoding="utf-8")
+        r_inp = dict(r_cand)
+        r_inp.update({
+            "review_round": 1, "previous_receipt_sha256": None,
+            "reviewer": {"host": "zcode", "agent": "supervisor-review", "session": "review-r1",
+                         "model": "provider/supervisor", "effort": "high", "role": "review"},
+            "findings": [], "verdict": "pass", "trust": "operator-attested",
+            "attestation": {"operator": "user", "statement": "round ok", "confirmed_at": "2026-11-18T00:00:00Z"},
+        })
+        (r_integ / "feature-review-input.json").write_text(json.dumps(r_inp), encoding="utf-8")
+        _, r_errs = rr.create_feature_receipt(
+            self.fdir, wt_r, r_integ / "feature-review-input.json", report=r_report,
+            output=r_integ / "feature-review-receipt.json",
+        )
+        self.assertEqual(r_errs, [])
+        sup_dir = r_integ / "raw" / "cand-r1" / "issue-001"
+        sup_dir.mkdir(parents=True, exist_ok=True)
+        sup_file = sup_dir / "verification-supervisor.json"
+        sup_file.write_text(json.dumps({"issue": "issue-001", "head": r_head, "tree": r_tree, "pass": True,
+                                        "records": [{"id": "DoD-1", "status": "pass"}]}), encoding="utf-8")
+        (r_integ / "candidate-verification.json").write_text(json.dumps({
+            "schema": "agent-dev.candidate-verification/v1", "candidate": r_head, "candidate_tree": r_tree,
+            "main_head": r_cand["main_head"], "plan_sha256": r_cand["acceptance_plan"]["sha256"],
+            "issues": [{"issue": "issue-001", "pass": True,
+                        "verification_path": sup_file.relative_to(r_integ).as_posix(),
+                        "verification_sha256": hashlib.sha256(sup_file.read_bytes()).hexdigest(),
+                        "head": r_head, "tree": r_tree}],
+            "all-passed": True, "generated": "cand-r1",
+        }), encoding="utf-8")
+        self.assertEqual(self.run_cli("report", "--feature-dir", str(self.fdir), "--repo", str(wt_r),
+                                      "--round", round_name).returncode, 0)
+        (r_integ / "confirmation.md").write_text(
+            "```yaml\n"
+            f'scope: "merge-main"\nconditions: []\ncandidate: "{r_head}"\ncandidate_tree: "{r_tree}"\n'
+            f'main_head: "{r_cand["main_head"]}"\nconfirmed-by: "user"\nconfirmed-at: "2026-11-18 10:00"\n'
+            f'quote: "ok"\nreport_sha256: "{hashlib.sha256((r_integ / "acceptance-report.md").read_bytes()).hexdigest()}"\n'
+            f'business_results_sha256: "{hashlib.sha256((r_integ / "business-results.json").read_bytes()).hexdigest()}"\n'
+            "```\n", encoding="utf-8",
+        )
+        with mock.patch.object(fc, "record_merge", side_effect=delivery.DeliveryError("crash after round merge")):
+            with self.assertRaisesRegex(delivery.DeliveryError, "crash after round merge"):
+                delivery.promote(str(r_integ / "candidate.json"), wt_r, self.root)
+        # Re-running promote on the round candidate must recover and finalize using round_name.
+        recovered = delivery.promote(str(r_integ / "candidate.json"), wt_r, self.root)
+        self.assertTrue(recovered["finalized"])
+        self.assertEqual(fc.read_frontmatter(self.fdir / "issues" / "issue-001-x.md")["status"], "done")
+
+    def test_run_command_ac_contains_nonzero_exit_rotation_and_concurrent_locking(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+
+        # 1. contains mismatch fails; non-zero exit + matching contains passes and clears check --phase verify.
+        ac1 = command_case()
+        ac1["command"] = "python3 -I -c \"import sys; print('EXPECTED_TOKEN'); sys.exit(2)\""
+        ac1["assertions"] = {"exit": 2, "contains": "MISSING_TOKEN"}
+        ac2 = command_case()
+        ac2["source"] = {"document": "prd", "anchor": "AC-2"}
+        ac2["command"] = "python3 -I -c \"print('AC2_OK')\""
+        ac2["assertions"] = {"exit": 0, "contains": "AC2_OK"}
+        self.cases = {"AC-1": ac1, "AC-2": ac2}
+        self.write_plan()
+        self.assertEqual(self.freeze().returncode, 0)
+
+        bad_res = self.run_cli("run-ac", "--feature-dir", str(self.fdir), "--repo", str(self.wt), "--ac", "AC-1")
+        self.assertEqual(bad_res.returncode, 1, bad_res.stdout + bad_res.stderr)
+        bad_item = next(x for x in json.loads((self.fdir / "integration" / "business-results.json").read_text())["items"]
+                        if x["id"] == "AC-1")
+        self.assertEqual(bad_item["status"], "fail")
+        self.assertEqual(next(a for a in bad_item["assertions"] if a["type"] == "contains")["status"], "fail")
+
+        # Update AC-1 to match EXPECTED_TOKEN with exit 2 and verify run-ac + check --phase verify both pass.
+        ac1["assertions"] = {"exit": 2, "contains": "EXPECTED_TOKEN"}
+        self.write_plan()
+        self.assertEqual(self.freeze().returncode, 0)
+        ok_res = self.run_cli("run-ac", "--feature-dir", str(self.fdir), "--repo", str(self.wt), "--ac", "AC-1")
+        self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
+        self.assertEqual(self.run_cli("run-ac", "--feature-dir", str(self.fdir), "--repo", str(self.wt), "--ac", "AC-2").returncode, 0)
+        integ = self.fdir / "integration"
+        (integ / "evidence.md").write_text(
+            f"```yaml\ncandidate: {self.head}\ncandidate_tree: {self.tree}\nall-passed: true\n"
+            "ran:\n  direct: 2\n  indirect: 0\n  deferred: 0\n  quarantined: 0\n```\n", encoding="utf-8")
+        (integ / "conformance-feature.md").write_text(self.feature_conformance_text(), encoding="utf-8")
+        self.write_feature_gate()
+        chk = self.check("verify")
+        self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+
+        # 2. Crash before promoting new manifest from running->current leaves zero dual-current manifests.
+        real_atomic = fc._atomic_json
+        writes = []
+        def crash_on_promote(path, value):
+            writes.append((Path(path).name, value.get("status") if isinstance(value, dict) else None))
+            if Path(path).name == fc.GENERATION_MANIFEST and isinstance(value, dict) and value.get("status") == "current":
+                raise fc.InputError("simulated crash before current promotion")
+            return real_atomic(path, value)
+        ns_ac1 = SimpleNamespace(feature_dir=str(self.fdir), repo=str(self.wt), round=None, ac="AC-1", timeout=30.0)
+        with mock.patch.object(fc, "_atomic_json", side_effect=crash_on_promote):
+            crashed = fc.run_command_ac(ns_ac1)
+        self.assertTrue(crashed.failed)
+        facts_after_crash = fc.manifest_facts(integ)
+        ac1_currents = [f for f in facts_after_crash if f["subject"].endswith(":AC-1") and f["status"] == "current"]
+        self.assertEqual(len(ac1_currents), 0)
+
+        # 3. Concurrent run_command_ac across AC-1 and AC-2 never loses updates or creates dual current manifests.
+        def run_one(ac_id):
+            ns = SimpleNamespace(feature_dir=str(self.fdir), repo=str(self.wt), round=None, ac=ac_id, timeout=30.0)
+            return fc.run_command_ac(ns)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            reports = list(pool.map(run_one, ["AC-1", "AC-2", "AC-1", "AC-2"]))
+        self.assertTrue(all(not r.failed for r in reports), [r.items for r in reports])
+        final_items = {x["id"]: x for x in json.loads((integ / "business-results.json").read_text())["items"]}
+        self.assertEqual(set(final_items), {"AC-1", "AC-2"})
+        self.assertEqual(final_items["AC-1"]["status"], "pass")
+        self.assertEqual(final_items["AC-2"]["status"], "pass")
+        final_facts = fc.manifest_facts(integ)
+        for ac_id in ("AC-1", "AC-2"):
+            currents = [f for f in final_facts if f["subject"].endswith(":" + ac_id) and f["status"] == "current"]
+            self.assertEqual(len(currents), 1, final_facts)
+
+    def test_incremental_conformance_fail_closed_c_level_report_and_supervisor_digest(self):
+        # 1. _previous_covered_issues must NOT inherit an issue with any non-已实现 row.
+        self.add_second_leaf()
+        self.assertEqual(self.freeze().returncode, 0)
+        self.write_candidate_verification()
+        integ = self.fdir / "integration"
+        r1_report = integ / "feature-review-r1.md"
+        r1_report.write_text(
+            "# R1\n\n## 需求覆盖核对\n\n"
+            "| # | 需求点 | 来源 | 票 | 判定 | 核对依据 |\n"
+            "|---|---|---|---|---|---|\n"
+            "| 1 | 需求A | tech-spec#1 | issue-001 | 已实现 | `src/a.py:x` `src/test_a.py` `verification-supervisor.json#DoD-1` |\n"
+            "| 2 | 需求B | tech-spec#2 | issue-001 | 未实现 | `src/a.py:x` `src/test_a.py` `verification-supervisor.json#DoD-1` |\n"
+            "| 3 | 需求C | tech-spec#3 | issue-002 | 已实现 | `src/a.py:x` `src/test_a.py` `verification-supervisor.json#DoD-1` |\n",
+            encoding="utf-8",
+        )
+        r1_receipt_path = integ / "feature-review-receipt.json"
+        r1_inp = dict(self.candidate)
+        r1_inp.update({
+            "reviewer": {"host": "zcode", "agent": "supervisor-review", "session": "rev-1",
+                         "model": "provider/supervisor", "effort": "high", "role": "review"},
+            "verdict": "blocked",
+            "findings": [{"id": "F-1", "severity": "high", "status": "open", "location": "src/a.py:1",
+                          "message": "incomplete", "closure": ""}],
+            "review_round": 1, "previous_receipt_sha256": None, "trust": "operator-attested",
+            "attestation": {"operator": "tester", "statement": "r1", "confirmed_at": "2026-12-11T00:00:00Z"},
+        })
+        (integ / "r1-in.json").write_text(json.dumps(r1_inp), encoding="utf-8")
+        _, errs1 = rr.create_feature_receipt(self.fdir, self.wt, integ / "r1-in.json",
+                                             report=r1_report, output=r1_receipt_path)
+        self.assertEqual(errs1, [])
+        r1_sha = hashlib.sha256(r1_receipt_path.read_bytes()).hexdigest()
+        old_cand = dict(self.candidate)
+        (self.wt / "src" / "b.py").write_text("y = 3\n", encoding="utf-8")
+        sh(self.wt, "add", "src/b.py")
+        sh(self.wt, "commit", "-qm", "fix r1")
+        self.assertEqual(self.freeze().returncode, 0)
+        self.write_candidate_verification()
+        r2_report = integ / "feature-review-r2.md"
+        r2_report.write_text("# R2\n\n## 需求覆盖核对\n\n"
+                             "| # | 需求点 | 来源 | 票 | 判定 | 核对依据 |\n"
+                             "|---|---|---|---|---|---|\n"
+                             "| 1 | 需求C | tech-spec#3 | issue-002 | 已实现 | `src/a.py:x` `src/test_a.py` `verification-supervisor.json#DoD-1` |\n",
+                             encoding="utf-8")
+        r2_preview = integ / "r2-preview.json"
+        r2_preview.write_text(json.dumps({"files": [{"path": "src/b.py", "status": "reviewed", "reason": ""}]}), encoding="utf-8")
+        r2_inp = dict(self.candidate)
+        r2_inp.update({
+            "reviewer": r1_inp["reviewer"], "verdict": "pass",
+            "findings": [dict(r1_inp["findings"][0], status="closed", closure="fixed")],
+            "review_round": 2, "previous_receipt_sha256": r1_sha, "review_scope": "incremental",
+            "incremental_base": old_cand["candidate"], "trust": "operator-attested",
+            "attestation": {"operator": "tester", "statement": "r2", "confirmed_at": "2026-12-11T00:00:00Z"},
+        })
+        (integ / "r2-in.json").write_text(json.dumps(r2_inp), encoding="utf-8")
+        r2_receipt, errs2 = rr.create_feature_receipt(
+            self.fdir, self.wt, integ / "r2-in.json", report=r2_report,
+            coverage_preview=r2_preview, output=r1_receipt_path,
+        )
+        self.assertEqual(errs2, [])
+        inherited = fc._previous_covered_issues(integ, r2_receipt, {"issue-001", "issue-002"})
+        self.assertEqual(inherited, {"issue-002"})
+
+        # 2. Incremental conformance fails closed when review-handoff.json is missing or mismatched.
+        handoff_path = integ / fc.REVIEW_HANDOFF
+        orig_handoff = handoff_path.read_text(encoding="utf-8")
+        try:
+            handoff_path.unlink()
+            rep_missing = fc.Report()
+            fc._check_feature_conformance(rep_missing, self.fdir, integ, self.wt, self.candidate)
+            self.assertTrue(rep_missing.failed, rep_missing.items)
+            self.assertTrue(any(fc.REVIEW_HANDOFF in i["msg"] for i in rep_missing.items), rep_missing.items)
+            self.assertFalse(fc._conformance_satisfied_for_report(integ, self.candidate, {}, r2_receipt))
+
+            bad_handoff = json.loads(orig_handoff)
+            bad_handoff["candidate"] = "0" * 40
+            handoff_path.write_text(json.dumps(bad_handoff), encoding="utf-8")
+            rep_mismatch = fc.Report()
+            fc._check_feature_conformance(rep_mismatch, self.fdir, integ, self.wt, self.candidate)
+            self.assertTrue(rep_mismatch.failed, rep_mismatch.items)
+            self.assertFalse(fc._conformance_satisfied_for_report(integ, self.candidate, {}, r2_receipt))
+        finally:
+            handoff_path.write_text(orig_handoff, encoding="utf-8")
+
+        # 3. _candidate_supervisor_binding rejects empty/missing verification_sha256 (fail-closed).
+        cv = json.loads((integ / fc.CANDIDATE_VERIFICATION).read_text(encoding="utf-8"))
+        cv_missing_sha = json.loads(json.dumps(cv))
+        cv_missing_sha["issues"][0]["verification_sha256"] = ""
+        self.assertEqual(fc._candidate_supervisor_binding(integ, self.candidate, "issue-001", cv=cv_missing_sha),
+                         ([], True))
+        cv_none_sha = json.loads(json.dumps(cv))
+        del cv_none_sha["issues"][0]["verification_sha256"]
+        self.assertEqual(fc._candidate_supervisor_binding(integ, self.candidate, "issue-001", cv=cv_none_sha),
+                         ([], True))
+
+        # 4. repo-level C single-ticket render_report agrees with _check_feature_conformance without conformance-feature.md.
+        self.tearDown()
+        self.setUp()
+        self.assertEqual(self.freeze().returncode, 0)
+        self.write_evidence([self.auto_result(), self.human_result(True)])
+        integ = self.fdir / "integration"
+        (integ / "conformance-feature.md").unlink()
+        rep_c = fc.Report()
+        fc._check_feature_conformance(rep_c, self.fdir, integ, self.wt, self.candidate)
+        self.assertFalse(rep_c.failed, rep_c.items)
+        plan = fc.frozen_plan(self.candidate, integ)
+        rendered = fc.render_report(self.fdir, integ, self.candidate, plan)
+        self.assertIn("验收条件已满足，等待人的合并授权", rendered)
+        rendered_b = fc.render_report(self.fdir, integ, self.candidate, plan, cfg={"repo-level": "B"})
+        self.assertNotIn("验收条件已满足，等待人的合并授权", rendered_b)
+
 
 if __name__ == "__main__":
     unittest.main()

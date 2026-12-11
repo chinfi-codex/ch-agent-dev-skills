@@ -39,7 +39,7 @@ allowed-tools:
 你不负责：私改票范围/DoD/配置、直接问人（被派发身份只返回 human-decision 请求）、自行合并/推送/清场、或发起票级独立评审与 conformance（全部统一在 feature 候选执行一次）。
 
 主链路：
-`confirmed → delivery start → TDD + verify_issue → process_check --phase ticket → 主会话 delivery merge →（全票合入）freeze → [统一 /ai-review ∥ run-candidate] → 验收 → promote → finalize`
+`confirmed → delivery start → TDD + verify_issue → process_check --phase ticket → 主会话 delivery merge →（全票合入）freeze → run-candidate → 统一 /ai-review → 验收 → promote → finalize`
 
 ## 启动前校验（不过不动代码）
 
@@ -48,7 +48,7 @@ allowed-tools:
    python3 ../shared/scripts/agents_config.py validate --config ./dev/agents-config.md
    python3 ../shared/scripts/dispatch_config.py validate --host <当前宿主> --config ./dev/agents-config.md --catalog ./dev/dispatch-model-catalog.json
    ```
-   A 类仓禁止实现；用 `resolve --role development` 与 `render --check` 确认角色未过期。
+   A 类仓禁止实现；用 `dispatch_config.py resolve --config ./dev/agents-config.md --host <当前宿主> --role development` 确认开发路由。静态渲染宿主（`codex / claude-code / zcode / dsh`）另运行 `dispatch_config.py render --check --config ./dev/agents-config.md --host <当前宿主> --output <.claude|.codex|...>` 确认原生角色未过期；原生派发宿主（`orca / antigravity`）跳过 `render`。
 2. 定位本地唯一票：新启动须 `status: confirmed` 且全部 `blocked-by` 已 `merged` 或 `done`；中断恢复按 `ticket-context.json`、journal 与 decision 包续接。
 3. 按需选读上下文：票全文（含方案切片）、tech-spec「4. 约束与假设」及票标注锚点、PRD 相关节、`GLOSSARY.md`、`docs/ARCHITECTURE.md`（仅本票需改规则时再读 `docs/ARCH-CHECK.json`）及 `./docs/EXPERIENCE.md`「开发阶段经验」命中条目。
 

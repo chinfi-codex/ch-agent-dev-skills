@@ -15,6 +15,7 @@ import copy
 import hashlib
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -203,6 +204,7 @@ def _observed_activity(binding):
 def session_resource_state(repo, subject, worktrees=(), config=None, probes=None):
     """Project session bindings; active/unknown block cleanup, inactive does not."""
     repo = Path(repo).resolve()
+    worktrees = list(worktrees)
     sessions, blockers = [], []
     for host in HOSTS:
         try:
@@ -238,7 +240,8 @@ def session_resource_state(repo, subject, worktrees=(), config=None, probes=None
                 blockers.append("会话活性未知，阻止删除 worktree：%s" % key)
             if host in ("codex", "dsh") and reachable != "available":
                 blockers.append("Codex/DSH 外部 worktree 不可达，保留唯一分支：%s" % key)
-    if "orca" in ((config or {}).get("dispatch", {}).get("hosts", {})):
+    dispatch_hosts = ((config or {}).get("dispatch") or {}).get("hosts") or {}
+    if "orca" in dispatch_hosts and worktrees:
         import orca_review
 
         blockers.extend(orca_review.resource_blockers(worktrees))
@@ -332,15 +335,18 @@ def _check_separation(host, reviewer, implementer):
 def write_review_binding(host, reviewer, implementer, review, config=None):
     """Record or verify independent review binding without title steganography."""
     host = canonical_host(host)
-    if host == "orca":
-        import orca_review
-
-        return orca_review.write_binding(reviewer, implementer, _review_binding(review), config)
     if not isinstance(review, dict):
         raise HostCapabilityError("review 必须是对象")
     session_id, role = _check_separation(host, reviewer, implementer)
     binding = _review_binding(review)
     _require_review_binding(binding)
+    if host == "orca":
+        import orca_review
+
+        try:
+            return orca_review.write_binding(reviewer, implementer, binding, config)
+        except (HostCapabilityError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise HostCapabilityError("Orca 评审绑定核验失败：" + str(exc)) from exc
     record = {
         "session": session_id,
         "host": host,
@@ -379,7 +385,7 @@ def verify_review_session(host, reviewer, implementer, native_proof=None, config
 
         try:
             record = orca_review.read(reviewer, config)
-        except (HostCapabilityError, OSError, ValueError) as exc:
+        except (HostCapabilityError, OSError, ValueError, subprocess.SubprocessError) as exc:
             raise HostCapabilityError("host-verified 拒绝：无法原生证明 Orca reviewer session：" + str(exc)) from exc
         actual_binding = _review_binding(record)
         _require_review_binding(actual_binding)

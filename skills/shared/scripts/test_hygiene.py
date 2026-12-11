@@ -44,8 +44,47 @@ DEFAULT_TEST_PATTERNS = [
 ]
 _TEST_FILE_SUFFIXES = (".py", ".sh", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".go", ".rs", ".java", ".kt")
 _SKIP_LINE_RE = re.compile(
-    r"(?:\b(?:xit|xdescribe|xtest|it\.skip|test\.skip|describe\.skip|t\.Skip)\b|@Disabled|#\[ignore\])"
+    r"(?:\b(?:xit|xdescribe|xtest|it\.skip|test\.skip|describe\.skip|"
+    r"it\.only|test\.only|describe\.only|context\.only|suite\.only|"
+    r"t\.Skip|t\.SkipNow|t\.Skipf)\b|\b(?:fit|fdescribe)\s*\(|@Disabled|@Ignore|#\[ignore\])"
 )
+_BLOCK_COMMENT_RE = re.compile(r"/\*|\*/|\"\"\"|'''")
+_DEPTH0_EXIT_RE = re.compile(r"^\s*(?:return|exit)\b")
+_DANGLING_CONTROL_RE = re.compile(
+    r"(?:^\s*(?:if|else\s+if|elif|while|for|switch|catch)\s*\(.*\)\s*$|"
+    r"^\s*(?:else|try|finally|do|then)\s*$|"
+    r"(?:&&|\|\||\\)\s*$|"
+    r"\b(?:then|do)\s*$)"
+)
+_FORBIDDEN_HOOK_NAMES = {
+    "setUp", "tearDown", "setUpClass", "tearDownClass", "setUpModule", "tearDownModule",
+    "setup_method", "teardown_method", "setup_class", "teardown_class",
+    "setup_module", "teardown_module", "setup_function", "teardown_function",
+    "setUpTestData", "load_tests", "run", "debug", "skipTest", "subTest",
+    "addCleanup", "addClassCleanup", "doCleanups", "doClassCleanups",
+    "shortDescription", "id", "countTestCases", "defaultTestResult",
+}
+_FORBIDDEN_ASSIGN_NAMES = {"pytestmark", "__all__", "__test__"}
+_FORBIDDEN_NEW_CLASS_DUNDERS = {
+    "__init_subclass__", "__prepare__", "__set_name__", "__class_getitem__",
+}
+_BUILTIN_SAFE_DECORATORS = {"staticmethod", "classmethod", "property"}
+_SAFE_DECORATOR_EXACT = {
+    "staticmethod", "classmethod", "property",
+    "abc.abstractmethod",
+    "pytest.fixture",
+    "unittest.expectedFailure",
+    "unittest.mock.patch", "unittest.mock.patch.object",
+    "unittest.mock.patch.dict", "unittest.mock.patch.multiple",
+    "mock.patch", "mock.patch.object", "mock.patch.dict", "mock.patch.multiple",
+    "dataclasses.dataclass",
+    "contextlib.contextmanager",
+    "functools.wraps",
+    "typing.overload",
+}
+_SAFE_DECORATOR_PREFIXES = ("pytest.mark.",)
+_SAFE_PARAM_CALLS = {"pytest.param"}
+_SHELL_HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
 _DOC_ASSERT_RE = re.compile(r"""(?:docs/[^\s'"]+\.md|AGENTS\.md|CLAUDE\.md|GLOSSARY\.md)""")
 _LOCAL_MD_PATH_RE = re.compile(r"((?:dev|docs)/[^\s,;)'\"`]+\.md)")
 
@@ -211,33 +250,355 @@ def _assign_key(stmt: ast.stmt) -> Optional[Tuple[str, Optional[ast.expr]]]:
     return None
 
 
+def _extract_target_names(target: ast.AST) -> List[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        out: List[str] = []
+        for elt in target.elts:
+            out.extend(_extract_target_names(elt))
+        return out
+    if isinstance(target, ast.Starred):
+        return _extract_target_names(target.value)
+    return []
+
+
+def _stmt_bound_names(stmt: ast.stmt) -> List[str]:
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return [stmt.name]
+    if isinstance(stmt, ast.Assign):
+        names: List[str] = []
+        for target in stmt.targets:
+            names.extend(_extract_target_names(target))
+        return names
+    if isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+        return _extract_target_names(stmt.target)
+    if isinstance(stmt, ast.Import):
+        return [alias.asname or alias.name.split(".")[0] for alias in stmt.names]
+    if isinstance(stmt, ast.ImportFrom):
+        return [alias.asname or alias.name for alias in stmt.names if alias.name != "*"]
+    return []
+
+
+def _is_dunder(name: str) -> bool:
+    return len(name) >= 4 and name.startswith("__") and name.endswith("__")
+
+
+def _dotted_name(expr: ast.expr) -> Optional[str]:
+    parts: List[str] = []
+    cur: ast.expr = expr
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if not isinstance(cur, ast.Name):
+        return None
+    parts.append(cur.id)
+    parts.reverse()
+    return ".".join(parts)
+
+
+def _is_dotted_name(expr: ast.expr) -> bool:
+    return _dotted_name(expr) is not None
+
+
+def _is_safe_annotation(expr: ast.expr) -> bool:
+    """Allow type annotations that cannot execute arbitrary calls at import time."""
+    if isinstance(expr, ast.Constant):
+        return True
+    if _is_dotted_name(expr):
+        return True
+    if isinstance(expr, (ast.Tuple, ast.List)):
+        return all(_is_safe_annotation(elt) for elt in expr.elts)
+    if isinstance(expr, ast.Subscript):
+        return _is_safe_annotation(expr.value) and _is_safe_annotation(expr.slice)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+        return _is_safe_annotation(expr.left) and _is_safe_annotation(expr.right)
+    return False
+
+
+def _collect_import_aliases(body: Sequence[ast.stmt]) -> Dict[str, str]:
+    """Map imported local names to their canonical dotted target paths."""
+    aliases: Dict[str, str] = {}
+    for stmt in body:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                if alias.asname:
+                    aliases[alias.asname] = alias.name
+                else:
+                    head = alias.name.split(".")[0]
+                    aliases[head] = head
+        elif isinstance(stmt, ast.ImportFrom):
+            if stmt.level:
+                # Relative imports target repo-local modules, never trusted stdlib/pytest decorators.
+                for alias in stmt.names:
+                    if alias.name != "*":
+                        aliases[alias.asname or alias.name] = "<relative>." + alias.name
+                continue
+            mod = stmt.module or ""
+            for alias in stmt.names:
+                if alias.name == "*":
+                    continue
+                bound = alias.asname or alias.name
+                aliases[bound] = (mod + "." + alias.name) if mod else alias.name
+    return aliases
+
+
+def _resolve_dotted(name: str, local_defs: set, import_aliases: Dict[str, str]) -> Optional[str]:
+    parts = name.split(".")
+    root = parts[0]
+    if root in local_defs:
+        return None
+    if root in import_aliases:
+        resolved_root = import_aliases[root]
+        return ".".join([resolved_root] + parts[1:])
+    if name in _BUILTIN_SAFE_DECORATORS:
+        return name
+    return None
+
+
+def _is_safe_decorator_arg(expr: ast.expr, local_defs: set, import_aliases: Dict[str, str]) -> bool:
+    if _is_pure_data_expr(expr):
+        return True
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return all(_is_safe_decorator_arg(elt, local_defs, import_aliases) for elt in expr.elts)
+    if isinstance(expr, ast.Call):
+        callee = _dotted_name(expr.func)
+        resolved = _resolve_dotted(callee, local_defs, import_aliases) if callee else None
+        if resolved in _SAFE_PARAM_CALLS:
+            if any(isinstance(a, ast.Starred) for a in expr.args):
+                return False
+            if any(kw.arg is None for kw in expr.keywords):
+                return False
+            return (
+                all(_is_pure_data_expr(a) for a in expr.args)
+                and all(_is_pure_data_expr(kw.value) for kw in expr.keywords)
+            )
+    return False
+
+
+def _has_autouse_fixture(decorators: Sequence[ast.expr]) -> bool:
+    for dec in decorators:
+        if isinstance(dec, ast.Call):
+            for kw in dec.keywords:
+                if kw.arg is None:
+                    return True
+                if kw.arg == "autouse":
+                    if not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                        return True
+    return False
+
+
+def _decorator_is_safe(dec: ast.expr, local_defs: set, import_aliases: Dict[str, str]) -> bool:
+    if _has_autouse_fixture([dec]):
+        return False
+    if isinstance(dec, ast.Call):
+        raw_name = _dotted_name(dec.func)
+        resolved = _resolve_dotted(raw_name, local_defs, import_aliases) if raw_name else None
+        if resolved is None:
+            return False
+        if resolved not in _SAFE_DECORATOR_EXACT and not resolved.startswith(_SAFE_DECORATOR_PREFIXES):
+            return False
+        if any(isinstance(a, ast.Starred) for a in dec.args):
+            return False
+        if any(kw.arg is None for kw in dec.keywords):
+            return False
+        if not all(_is_safe_decorator_arg(a, local_defs, import_aliases) for a in dec.args):
+            return False
+        if not all(_is_safe_decorator_arg(kw.value, local_defs, import_aliases) for kw in dec.keywords):
+            return False
+        return True
+    raw_name = _dotted_name(dec)
+    resolved = _resolve_dotted(raw_name, local_defs, import_aliases) if raw_name else None
+    if resolved is None:
+        return False
+    return resolved in _SAFE_DECORATOR_EXACT or resolved.startswith(_SAFE_DECORATOR_PREFIXES)
+
+
+def _validate_function_signature(fn: ast.AST, label: str) -> Optional[str]:
+    """Reject arbitrary calls in default arguments or annotations (evaluated at import time)."""
+    assert isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+    args = fn.args
+    for default in args.defaults:
+        if not _is_pure_data_expr(default):
+            return "%s function %s has non-pure default argument" % (label, fn.name)
+    for default in args.kw_defaults:
+        if default is not None and not _is_pure_data_expr(default):
+            return "%s function %s has non-pure kwonly default argument" % (label, fn.name)
+    all_args: List[ast.arg] = list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs)
+    if args.vararg is not None:
+        all_args.append(args.vararg)
+    if args.kwarg is not None:
+        all_args.append(args.kwarg)
+    for arg in all_args:
+        if arg.annotation is not None and not _is_safe_annotation(arg.annotation):
+            return "%s function %s parameter %s has unsafe annotation" % (label, fn.name, arg.arg)
+    if fn.returns is not None and not _is_safe_annotation(fn.returns):
+        return "%s function %s has unsafe return annotation" % (label, fn.name)
+    return None
+
+
+def _is_safe_class_base(expr: ast.expr) -> bool:
+    if _is_dotted_name(expr):
+        return True
+    if isinstance(expr, ast.Subscript):
+        return _is_safe_annotation(expr)
+    return False
+
+
+def _validate_class_header(
+    cls: ast.ClassDef, label: str, local_defs: set, import_aliases: Dict[str, str],
+) -> Optional[str]:
+    if not all(_decorator_is_safe(d, local_defs, import_aliases) for d in cls.decorator_list):
+        return "%s class %s has unsafe/autouse decorator" % (label, cls.name)
+    if not all(_is_safe_class_base(b) for b in cls.bases):
+        return "%s class %s has non-pure base" % (label, cls.name)
+    if cls.keywords:
+        return "%s class %s defines disallowed class keyword (e.g. metaclass/**kwargs)" % (label, cls.name)
+    return None
+
+
+def _is_pure_data_expr(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.Constant):
+        return True
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return all(_is_pure_data_expr(elt) for elt in expr.elts)
+    if isinstance(expr, ast.Dict):
+        return all(
+            (k is not None and _is_pure_data_expr(k) and _is_pure_data_expr(v))
+            for k, v in zip(expr.keys, expr.values)
+        )
+    if isinstance(expr, ast.UnaryOp):
+        return isinstance(expr.op, (ast.UAdd, ast.USub, ast.Not, ast.Invert)) and _is_pure_data_expr(expr.operand)
+    if isinstance(expr, ast.BinOp):
+        return _is_pure_data_expr(expr.left) and _is_pure_data_expr(expr.right)
+    if isinstance(expr, ast.JoinedStr):
+        return all(_is_pure_data_expr(v) for v in expr.values)
+    if isinstance(expr, ast.FormattedValue):
+        return _is_pure_data_expr(expr.value)
+    if _is_dotted_name(expr):
+        return True
+    return False
+
+
+def _new_assign_target_name(stmt: ast.stmt) -> Optional[str]:
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+        return stmt.targets[0].id
+    if isinstance(stmt, ast.AnnAssign) and stmt.value is not None and isinstance(stmt.target, ast.Name):
+        return stmt.target.id
+    return None
+
+
+def _is_docstring_stmt(stmt: ast.stmt) -> bool:
+    return (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Constant)
+        and isinstance(stmt.value.value, str)
+    )
+
+
+def _validate_new_class_body(
+    body: Sequence[ast.stmt], label: str, local_defs: set, import_aliases: Dict[str, str],
+) -> Optional[str]:
+    class_local_defs = set(local_defs)
+    for stmt in body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Assign, ast.AnnAssign)):
+            class_local_defs.update(_stmt_bound_names(stmt))
+    for stmt in body:
+        if isinstance(stmt, ast.Pass) or _is_docstring_stmt(stmt):
+            continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if stmt.name.startswith("pytest_") or stmt.name in _FORBIDDEN_NEW_CLASS_DUNDERS:
+                return "%s defines forbidden hook %s" % (label, stmt.name)
+            if not all(_decorator_is_safe(d, class_local_defs, import_aliases) for d in stmt.decorator_list):
+                return "%s function %s has unsafe/autouse decorator" % (label, stmt.name)
+            sig_err = _validate_function_signature(stmt, label)
+            if sig_err:
+                return sig_err
+            continue
+        if isinstance(stmt, ast.ClassDef):
+            hdr_err = _validate_class_header(stmt, label, class_local_defs, import_aliases)
+            if hdr_err:
+                return hdr_err
+            err = _validate_new_class_body(
+                stmt.body, "%s.%s" % (label, stmt.name), class_local_defs, import_aliases,
+            )
+            if err:
+                return err
+            continue
+        target_name = _new_assign_target_name(stmt)
+        if target_name is not None:
+            if target_name in _FORBIDDEN_ASSIGN_NAMES or _is_dunder(target_name):
+                return "%s defines forbidden attribute %s" % (label, target_name)
+            if isinstance(stmt, ast.AnnAssign) and not _is_safe_annotation(stmt.annotation):
+                return "%s assignment %s has unsafe annotation" % (label, target_name)
+            value = stmt.value  # type: ignore[attr-defined]
+            if value is None or not _is_pure_data_expr(value):
+                return "%s assignment %s is not a pure constant" % (label, target_name)
+            continue
+        return "%s contains disallowed statement %s" % (label, type(stmt).__name__)
+    return None
+
+
 def _body_append_only(base_body: Sequence[ast.stmt], head_body: Sequence[ast.stmt],
-                      scope_label: str) -> Tuple[bool, bool, str]:
-    """Verify every statement in *base_body* is preserved unmodified in *head_body*."""
+                      scope_label: str, *, in_class: bool = False,
+                      outer_local_defs: Optional[set] = None,
+                      outer_import_aliases: Optional[Dict[str, str]] = None) -> Tuple[bool, bool, str]:
+    """Verify every statement in *base_body* is preserved unmodified and new statements are whitelisted."""
+    base_defined_names: set = set()
+    base_assigns: Dict[str, List[ast.expr]] = {}
+    base_imports: Dict[str, int] = {}
+    base_other_counts: Dict[str, int] = {}
+    for stmt in base_body:
+        base_defined_names.update(_stmt_bound_names(stmt))
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            key = _dump(stmt)
+            base_imports[key] = base_imports.get(key, 0) + 1
+            continue
+        ak = _assign_key(stmt)
+        if ak is not None:
+            base_assigns.setdefault(ak[0], []).append(ak[1])  # type: ignore[arg-type]
+        else:
+            key = _dump(stmt)
+            base_other_counts[key] = base_other_counts.get(key, 0) + 1
+
     head_funcs: Dict[str, List[ast.stmt]] = {}
     head_classes: Dict[str, List[ast.ClassDef]] = {}
-    head_assigns: Dict[str, List[ast.expr]] = {}
+    head_assigns: Dict[str, List[Tuple[ast.stmt, ast.expr]]] = {}
+    head_imports: Dict[str, int] = {}
+    head_import_stmts: Dict[str, ast.stmt] = {}
     head_other_counts: Dict[str, int] = {}
+    local_defs: set = set(outer_local_defs or ())
+    import_aliases: Dict[str, str] = dict(outer_import_aliases or {})
+    import_aliases.update(_collect_import_aliases(head_body))
 
     for stmt in head_body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             head_funcs.setdefault(stmt.name, []).append(stmt)
+            local_defs.add(stmt.name)
         elif isinstance(stmt, ast.ClassDef):
             head_classes.setdefault(stmt.name, []).append(stmt)
+            local_defs.add(stmt.name)
+        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            key = _dump(stmt)
+            head_imports[key] = head_imports.get(key, 0) + 1
+            head_import_stmts[key] = stmt
         else:
             ak = _assign_key(stmt)
             if ak is not None:
-                head_assigns.setdefault(ak[0], []).append(ak[1])  # type: ignore[arg-type]
+                head_assigns.setdefault(ak[0], []).append((stmt, ak[1]))  # type: ignore[arg-type]
+                local_defs.update(_stmt_bound_names(stmt))
             else:
                 key = _dump(stmt)
                 head_other_counts[key] = head_other_counts.get(key, 0) + 1
+                local_defs.update(_stmt_bound_names(stmt))
 
     base_func_names = set()
     base_class_names = set()
-    base_assign_keys = set()
-    base_other_counts: Dict[str, int] = {}
     added_any = False
 
+    # 1. Verify all existing functions and classes are preserved.
     for stmt in base_body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if stmt.name in base_func_names:
@@ -262,42 +623,234 @@ def _body_append_only(base_body: Sequence[ast.stmt], head_body: Sequence[ast.stm
                     or [_dump(k) for k in stmt.keywords] != [_dump(k) for k in h_cls.keywords]
                     or [_dump(d) for d in stmt.decorator_list] != [_dump(d) for d in h_cls.decorator_list]):
                 return False, False, "%s class %s header modified" % (scope_label, stmt.name)
-            ok, grew, reason = _body_append_only(stmt.body, h_cls.body, "%s.%s" % (scope_label, stmt.name))
+            ok, grew, reason = _body_append_only(
+                stmt.body, h_cls.body, "%s.%s" % (scope_label, stmt.name),
+                in_class=True, outer_local_defs=local_defs, outer_import_aliases=import_aliases,
+            )
             if not ok:
                 return False, False, reason
             added_any = added_any or grew
-        else:
-            ak = _assign_key(stmt)
-            if ak is not None:
-                key, base_val = ak
-                if key in base_assign_keys:
-                    # Fallback to exact count match for re-assigned variables
-                    raw_key = _dump(stmt)
-                    base_other_counts[raw_key] = base_other_counts.get(raw_key, 0) + 1
-                    continue
-                base_assign_keys.add(key)
-                candidates = head_assigns.get(key) or []
-                if len(candidates) != 1:
-                    return False, False, "%s assignment %s removed or re-assigned" % (scope_label, key)
-                ok, grew = _collection_append_only(base_val, candidates[0])  # type: ignore[arg-type]
-                if not ok:
-                    return False, False, "%s existing assignment %s modified" % (scope_label, key)
-                added_any = added_any or grew
-            else:
-                raw_key = _dump(stmt)
-                base_other_counts[raw_key] = base_other_counts.get(raw_key, 0) + 1
 
+    # 2. Verify all existing assignments (including unchanged repeated targets like X = 1; X = 2).
+    for key, base_vals in base_assigns.items():
+        head_entries = head_assigns.get(key) or []
+        head_vals = [val for _, val in head_entries]
+        if len(base_vals) == 1:
+            if len(head_vals) != 1:
+                return False, False, "%s assignment %s removed or re-assigned" % (scope_label, key)
+            ok, grew = _collection_append_only(base_vals[0], head_vals[0])
+            if not ok:
+                return False, False, "%s existing assignment %s modified" % (scope_label, key)
+            added_any = added_any or grew
+        else:
+            if len(head_vals) != len(base_vals) or [_dump(v) for v in base_vals] != [_dump(v) for v in head_vals]:
+                return False, False, "%s repeated assignment %s modified or re-assigned" % (scope_label, key)
+
+    # 3. Verify all existing imports and other statements are preserved without non-whitelisted additions.
+    for imp_key, count in base_imports.items():
+        if head_imports.get(imp_key, 0) < count:
+            return False, False, "%s existing import modified or removed" % scope_label
     for raw_key, count in base_other_counts.items():
         if head_other_counts.get(raw_key, 0) < count:
             return False, False, "%s existing statement modified or removed" % scope_label
+    for raw_key, count in head_other_counts.items():
+        if count > base_other_counts.get(raw_key, 0):
+            return False, False, "%s introduces disallowed non-whitelisted statement" % scope_label
 
-    if (len(head_funcs) > len(base_func_names)
-            or len(head_classes) > len(base_class_names)
-            or len(head_assigns) > len(base_assign_keys)
-            or sum(head_other_counts.values()) > sum(base_other_counts.values())):
+    # 4. Strictly whitelist all newly added imports, assignments, functions, and classes.
+    for imp_key, count in head_imports.items():
+        if count <= base_imports.get(imp_key, 0):
+            continue
+        imp_stmt = head_import_stmts[imp_key]
+        if isinstance(imp_stmt, ast.ImportFrom) and any(a.name == "*" for a in imp_stmt.names):
+            return False, False, "%s introduces wildcard import" % scope_label
+        for name in _stmt_bound_names(imp_stmt):
+            if name in base_defined_names or name in _FORBIDDEN_ASSIGN_NAMES or name in _FORBIDDEN_HOOK_NAMES:
+                return False, False, "%s new import shadows existing or reserved symbol %s" % (scope_label, name)
+
+    for key, head_entries in head_assigns.items():
+        if key in base_assigns:
+            continue
+        if len(head_entries) != 1:
+            return False, False, "%s new assignment %s is duplicated" % (scope_label, key)
+        stmt, value = head_entries[0]
+        target_name = _new_assign_target_name(stmt)
+        if target_name is None:
+            return False, False, "%s introduces non-simple assignment target %s" % (scope_label, key)
+        if (target_name in base_defined_names or target_name in _FORBIDDEN_ASSIGN_NAMES
+                or target_name in _FORBIDDEN_HOOK_NAMES or _is_dunder(target_name)):
+            return False, False, "%s introduces forbidden or shadowing assignment %s" % (scope_label, target_name)
+        if isinstance(stmt, ast.AnnAssign) and not _is_safe_annotation(stmt.annotation):
+            return False, False, "%s new assignment %s has unsafe annotation" % (scope_label, target_name)
+        if not _is_pure_data_expr(value):
+            return False, False, "%s new assignment %s is not a pure constant" % (scope_label, target_name)
+        added_any = True
+
+    for name, fn_list in head_funcs.items():
+        if name in base_func_names:
+            continue
+        if len(fn_list) != 1:
+            return False, False, "%s new function %s is duplicated" % (scope_label, name)
+        fn = fn_list[0]
+        assert isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+        if (name in base_defined_names or name in _FORBIDDEN_HOOK_NAMES
+                or name.startswith("pytest_") or _is_dunder(name)):
+            return False, False, "%s introduces forbidden or shadowing function %s" % (scope_label, name)
+        if in_class and name.startswith(("assert", "fail", "skip", "setUp", "tearDown", "setup_", "teardown_")):
+            return False, False, "%s introduces forbidden test-class hook/assertion override %s" % (scope_label, name)
+        if not all(_decorator_is_safe(d, local_defs, import_aliases) for d in fn.decorator_list):
+            return False, False, "%s new function %s has unsafe/autouse decorator" % (scope_label, name)
+        sig_err = _validate_function_signature(fn, scope_label)
+        if sig_err:
+            return False, False, sig_err
+        added_any = True
+
+    for name, cls_list in head_classes.items():
+        if name in base_class_names:
+            continue
+        if len(cls_list) != 1:
+            return False, False, "%s new class %s is duplicated" % (scope_label, name)
+        cls = cls_list[0]
+        if name in base_defined_names or _is_dunder(name):
+            return False, False, "%s new class %s shadows existing or reserved symbol" % (scope_label, name)
+        hdr_err = _validate_class_header(cls, scope_label, local_defs, import_aliases)
+        if hdr_err:
+            return False, False, hdr_err
+        err = _validate_new_class_body(cls.body, "%s.%s" % (scope_label, name), local_defs, import_aliases)
+        if err:
+            return False, False, err
         added_any = True
 
     return True, added_any, "python-ast append-only"
+
+
+def _strip_strings_and_line_comments(
+    line: str,
+    is_shell: bool,
+    *,
+    is_go: bool = False,
+    is_rust: bool = False,
+    quote: Optional[str] = None,
+) -> Tuple[str, Optional[str], bool]:
+    """Scan *line* carrying quote state across lines; return (code_only, quote_after, bad_unterminated)."""
+    out: List[str] = []
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote is not None:
+            no_escape = (is_shell and quote == "'") or (is_go and quote == "`")
+            if escaped:
+                escaped = False
+            elif ch == "\\" and not no_escape:
+                escaped = True
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if not is_shell and ch == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        if is_shell and ch == "#" and (i == 0 or line[i - 1].isspace()):
+            break
+        if ch == "'" and is_rust:
+            # Rust char literal ('x' / '\n') vs lifetime ('a): only consume closed char literals.
+            if i + 2 < n and line[i + 1] != "\\" and line[i + 2] == "'":
+                out.append(" ")
+                i += 3
+                continue
+            if i + 3 < n and line[i + 1] == "\\" and line[i + 3] == "'":
+                out.append(" ")
+                i += 4
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if ch in ('"', "'", "`"):
+            quote = ch
+            out.append(" ")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    bad_unterminated = (not is_shell) and (quote in ('"', "'"))
+    return "".join(out), quote, bad_unterminated
+
+
+def _check_non_python_hunk(hunk_lines: Sequence[str], path: str) -> Optional[str]:
+    is_shell = path.endswith(".sh")
+    is_go = path.endswith(".go")
+    is_rust = path.endswith(".rs")
+    brace = paren = bracket = 0
+    sh_if = sh_case = sh_do = 0
+    quote: Optional[str] = None
+    heredoc_delim: Optional[str] = None
+    last_code = ""
+    for raw in hunk_lines:
+        if heredoc_delim is not None:
+            if raw.strip() == heredoc_delim:
+                heredoc_delim = None
+            continue
+        if _SKIP_LINE_RE.search(raw):
+            return "non-python diff introduces skip/only/ignore marker"
+        if _BLOCK_COMMENT_RE.search(raw):
+            return "non-python diff introduces block comment delimiter"
+        cleaned, quote, bad_unterminated = _strip_strings_and_line_comments(
+            raw, is_shell=is_shell, is_go=is_go, is_rust=is_rust, quote=quote,
+        )
+        if bad_unterminated:
+            return "non-python diff introduces unterminated single-line string literal"
+        stripped = cleaned.strip()
+        if not stripped:
+            continue
+        if is_shell and quote is None:
+            hm = _SHELL_HEREDOC_RE.search(stripped)
+            if hm:
+                heredoc_delim = hm.group(1)
+        if brace == 0 and paren == 0 and bracket == 0 and _DEPTH0_EXIT_RE.match(stripped):
+            return "non-python diff introduces top-level return/exit"
+        for ch in cleaned:
+            if ch == "{":
+                brace += 1
+            elif ch == "}":
+                brace -= 1
+            elif ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren -= 1
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket -= 1
+            if brace < 0 or paren < 0 or bracket < 0:
+                return "non-python diff introduces unbalanced closing block delimiter"
+        if is_shell:
+            tokens = re.findall(r"\b(?:if|fi|case|esac|do|done)\b", stripped)
+            for tok in tokens:
+                if tok == "if":
+                    sh_if += 1
+                elif tok == "fi":
+                    sh_if -= 1
+                elif tok == "case":
+                    sh_case += 1
+                elif tok == "esac":
+                    sh_case -= 1
+                elif tok == "do":
+                    sh_do += 1
+                elif tok == "done":
+                    sh_do -= 1
+                if sh_if < 0 or sh_case < 0 or sh_do < 0:
+                    return "non-python shell diff introduces unbalanced control-flow block"
+        last_code = stripped
+    if quote is not None:
+        return "non-python diff introduces unterminated string/template literal"
+    if heredoc_delim is not None:
+        return "non-python shell diff introduces unterminated heredoc"
+    if brace != 0 or paren != 0 or bracket != 0 or sh_if != 0 or sh_case != 0 or sh_do != 0:
+        return "non-python diff introduces unbalanced block/control-flow wrapper"
+    if last_code and _DANGLING_CONTROL_RE.search(last_code):
+        return "non-python diff introduces control-flow wrapper around existing lines"
+    return None
 
 
 def is_append_only_change(repo: Path, base: str, head: str, path: str) -> Tuple[bool, str]:
@@ -322,18 +875,32 @@ def is_append_only_change(repo: Path, base: str, head: str, path: str) -> Tuple[
     diff = _git(repo, "diff", "-U0", base, head, "--", path, check=False)
     if diff.returncode != 0:
         return False, "git diff failed for %s" % path
-    added_lines: List[str] = []
+    in_hunk = False
+    hunks: List[List[str]] = []
+    current_hunk: List[str] = []
     for line in diff.stdout.splitlines():
-        if line.startswith(("--- ", "+++ ", "@@ ", "diff ", "index ")):
+        if line.startswith("@@ "):
+            if current_hunk:
+                hunks.append(current_hunk)
+                current_hunk = []
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if line.startswith("\\"):
             continue
         if line.startswith("-"):
             return False, "non-python diff removes or modifies existing lines"
         if line.startswith("+"):
-            added_lines.append(line[1:])
-    if not added_lines:
+            current_hunk.append(line[1:])
+    if current_hunk:
+        hunks.append(current_hunk)
+    if not hunks:
         return False, "non-python diff has no additions"
-    if any(_SKIP_LINE_RE.search(line) for line in added_lines):
-        return False, "non-python diff introduces skip/ignore marker"
+    for hunk_lines in hunks:
+        err = _check_non_python_hunk(hunk_lines, path)
+        if err is not None:
+            return False, err
     return True, "non-python pure-addition diff"
 
 
@@ -830,18 +1397,29 @@ def check_quarantine_diff(
     if base_text is not None:
         try:
             base_entries = parse_quarantine_entries(base_text)
-        except (ValueError, agents_config.ConfigError):
-            base_entries = []
+        except (ValueError, agents_config.ConfigError) as exc:
+            return [{"check": "quarantine-clock", "level": "FAIL",
+                     "msg": "cannot parse %s at base %s: %s" % (quarantine_path, base[:8], exc)}]
 
-    base_by_name = {str(e.get("name") or ""): e for e in base_entries if e.get("name")}
-    head_names = {str(e.get("name") or "") for e in head_entries if e.get("name")}
-    removed_overdue_sigs: Dict[str, Tuple[str, _dt.date]] = {}
+    base_by_name = {
+        str(e.get("name") or "").strip(): e
+        for e in base_entries
+        if str(e.get("name") or "").strip()
+    }
+    head_names = {
+        str(e.get("name") or "").strip()
+        for e in head_entries
+        if str(e.get("name") or "").strip()
+    }
+    removed_sigs: Dict[str, Tuple[str, _dt.date]] = {}
     for b_name, b_entry in base_by_name.items():
         if b_name not in head_names:
             b_date, _ = _entry_date(b_entry)
             sig = str(b_entry.get("signature") or "").strip()
-            if b_date and sig and (today - b_date).days > max_age_days:
-                removed_overdue_sigs[sig] = (b_name, b_date)
+            if b_date and sig:
+                prev = removed_sigs.get(sig)
+                if prev is None or b_date < prev[1]:
+                    removed_sigs[sig] = (b_name, b_date)
 
     for entry in head_entries:
         name = str(entry.get("name") or "").strip()
@@ -878,16 +1456,27 @@ def check_quarantine_diff(
                     "msg": "new quarantine entry %s must use immutable registered-at (not only first-seen)" % name,
                 })
             sig = str(entry.get("signature") or "").strip()
-            if sig in removed_overdue_sigs:
-                old_name, old_date = removed_overdue_sigs[sig]
+            if sig in removed_sigs:
+                old_name, old_date = removed_sigs[sig]
                 if h_date > old_date:
                     items.append({
                         "check": "quarantine-clock",
                         "level": "FAIL",
-                        "msg": "quarantine clock reset evasion: %s re-inserts overdue signature from %s (%s -> %s)" % (
+                        "msg": "quarantine clock reset evasion: %s re-inserts signature from %s with newer date (%s -> %s)" % (
                             name, old_name, old_date.isoformat(), h_date.isoformat()),
                     })
     return items
+
+
+def _parse_frontmatter_text(text: str) -> Optional[Dict[str, Any]]:
+    match = re.match(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", text, re.S)
+    if not match:
+        return None
+    try:
+        parsed = agents_config.parse_yaml_subset(match.group(1))
+    except agents_config.ConfigError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def _candidate_test_token(name: str) -> Optional[str]:
@@ -917,6 +1506,7 @@ def check_quarantine_file(
         return [{"check": "quarantine", "level": "FAIL",
                  "msg": "cannot parse %s at %s: %s" % (quarantine_path, head[:8], exc)}]
 
+    head_is_commit = _git(repo, "rev-parse", "--verify", "--quiet", head + "^{commit}", check=False).returncode == 0
     items: List[Dict[str, str]] = []
     for entry in entries:
         name = str(entry.get("name") or "").strip()
@@ -935,6 +1525,13 @@ def check_quarantine_file(
                     "level": "WARN",
                     "msg": "quarantine entry %s uses legacy first-seen=%s; migrate to immutable registered-at" % (
                         name, eff_date.isoformat()),
+                })
+            if eff_date > today:
+                items.append({
+                    "check": "quarantine",
+                    "level": "FAIL",
+                    "msg": "quarantine entry %s has future %s=%s (today=%s)" % (
+                        name, field_used, eff_date.isoformat(), today.isoformat()),
                 })
             age = (today - eff_date).days
             if age > max_age_days:
@@ -958,19 +1555,29 @@ def check_quarantine_file(
         dest = str(entry.get("destination") or "")
         for match in _LOCAL_MD_PATH_RE.finditer(dest):
             rel = match.group(1)
-            local_file = repo / rel
-            if local_file.is_file():
-                try:
-                    fm = agents_config.read_frontmatter(local_file)
-                    status = str(fm.get("status") or "").strip().lower()
-                    if status in ("done", "cancelled"):
-                        items.append({
-                            "check": "quarantine",
-                            "level": "FAIL",
-                            "msg": "quarantine entry %s destination %s is already %s" % (name, rel, status),
-                        })
-                except (agents_config.ConfigError, OSError, UnicodeError):
-                    pass
+            rel_path = Path(rel)
+            if rel_path.is_absolute() or ".." in rel_path.parts:
+                continue
+            fm: Optional[Dict[str, Any]] = None
+            if head_is_commit:
+                dest_blob = _git_blob(repo, head, rel)
+                if dest_blob is not None:
+                    fm = _parse_frontmatter_text(dest_blob)
+            else:
+                local_file = repo / rel
+                if local_file.is_file():
+                    try:
+                        fm = agents_config.read_frontmatter(local_file)
+                    except (agents_config.ConfigError, OSError, UnicodeError):
+                        fm = None
+            if fm is not None:
+                status = str(fm.get("status") or "").strip().lower()
+                if status in ("done", "cancelled"):
+                    items.append({
+                        "check": "quarantine",
+                        "level": "FAIL",
+                        "msg": "quarantine entry %s destination %s is already %s" % (name, rel, status),
+                    })
     return items
 
 
@@ -1067,9 +1674,10 @@ def check_candidate_hygiene(
                 "msg": "declared [删除] test still exists at candidate %s: %s" % (candidate[:8], path),
             })
 
-    # 2. No newly added file under transient_dir may remain at candidate HEAD
+    # 2. No newly added or renamed file under transient_dir may remain at candidate HEAD
     if transient_dir:
-        for path in added:
+        transient_candidates = list(added) + [entry["to"] for entry in renamed if entry.get("to")]
+        for path in sorted(set(transient_candidates)):
             if is_transient_path(path, transient_dir) and _git_path_exists(repo, candidate, path):
                 items.append({
                     "check": "test-hygiene",
@@ -1089,7 +1697,7 @@ def check_candidate_hygiene(
     classified = classify_test_changes(repo, review_base, candidate, files, verify_policy, spec_entries)
     if enforce:
         for item in classified["items"]:
-            if item["level"] in ("FAIL", "WARN") and item["check"] == "test-hygiene":
+            if item["level"] in ("FAIL", "WARN") and item["check"] in ("test-hygiene", "test-change"):
                 items.append(item)
 
     return {
@@ -1187,8 +1795,20 @@ def cli_check(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     if args.base:
         files = _diff_entries(repo, args.base, head)
         for f in files:
-            if f["status"] == "A" and _matches_test(f["path"], patterns):
-                added_paths.append(f["path"])
+            status = str(f.get("status") or "")
+            path = str(f.get("path") or "")
+            if status == "A" and _matches_test(path, patterns):
+                added_paths.append(path)
+            elif status.startswith("R"):
+                if transient_dir and is_transient_path(path, transient_dir) and _git_path_exists(repo, head, path):
+                    items.append({
+                        "check": "test-hygiene",
+                        "level": "FAIL",
+                        "msg": "renamed file enters transient-dir %s: %s -> %s" % (
+                            transient_dir, f.get("old_path") or "", path),
+                    })
+                if _matches_test(path, patterns):
+                    added_paths.append(path)
         if quarantine_file and any(f["path"] == quarantine_file or f.get("old_path") == quarantine_file for f in files):
             items.extend(check_quarantine_diff(repo, args.base, head, quarantine_file, max_age_days))
 

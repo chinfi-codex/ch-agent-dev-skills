@@ -801,35 +801,46 @@ def _placeholder(value):
     return not value or value.strip() in {"无", "…", "-", "N/A"} or "<" in value or "待核" in value
 
 
-def _resolve_evidence_file(impl_dir: Path, name: str, extra_dirs=None) -> Optional[Path]:
-    candidates = [impl_dir / name]
+def _resolve_evidence_file(impl_dir: Path, name: str, extra_dirs=None,
+                           *, strict_supervisor: bool = False) -> Optional[Path]:
+    candidates = []
     for extra in (extra_dirs or ()):
         candidates.append(Path(extra) / name)
-    # Also search campaign integration/raw/<gen>/<issue_id>/ when referencing
-    # supervisor candidate verification from feature-level conformance/review.
-    if name == "verification-supervisor.json" and impl_dir.parent.name == "impl":
-        integ_raw = impl_dir.parent.parent / "integration" / "raw"
-        if integ_raw.is_dir():
-            for match in sorted(integ_raw.glob("*/%s/%s" % (impl_dir.name, name)), reverse=True):
-                candidates.append(match)
-        integ_rounds = impl_dir.parent.parent / "integration"
-        if integ_rounds.is_dir():
-            for match in sorted(integ_rounds.glob("*/raw/*/%s/%s" % (impl_dir.name, name)), reverse=True):
-                candidates.append(match)
+    if not (strict_supervisor and name == "verification-supervisor.json"):
+        candidates.append(impl_dir / name)
+        # Backwards-compatible fallback when caller did not provide exact candidate-bound
+        # supervisor directories: search campaign integration/raw/<gen>/<issue_id>/.
+        if extra_dirs is None and name == "verification-supervisor.json" and impl_dir.parent.name == "impl":
+            integ_raw = impl_dir.parent.parent / "integration" / "raw"
+            if integ_raw.is_dir():
+                for match in sorted(integ_raw.glob("*/%s/%s" % (impl_dir.name, name)), reverse=True):
+                    candidates.append(match)
+            integ_rounds = impl_dir.parent.parent / "integration"
+            if integ_rounds.is_dir():
+                for match in sorted(integ_rounds.glob("*/raw/*/%s/%s" % (impl_dir.name, name)), reverse=True):
+                    candidates.append(match)
     for path in candidates:
         if path.is_file() and not path.is_symlink():
             return path
     return None
 
 
-def _evidence_pointer_problem(text, repo, impl_dir, extra_dirs=None):
+def _evidence_pointer_problem(text, repo, impl_dir, extra_dirs=None,
+                              *, strict_supervisor: bool = False):
     code = re.search(r"[A-Za-z0-9_./-]+\.[A-Za-z0-9]+:[A-Za-z_][\w.<>-]*", text)
-    test = re.search(r"(?:^|[\s`（(])((?:tests?/|[^\s`]+/tests?/|[^\s`]*test_[^\s`]+)[^\s`|,，;；]*)", text)
+    test = re.search(
+        r"(?:^|[\s`（(,，;；])("
+        r"(?:tests?/|[^\s`（(,，;；]+/(?:tests?|__tests__)/"
+        r"|[^\s`（(,，;；]*test_[^\s`（(,，;；]+"
+        r"|[^\s`（(,，;；]+(?:_test|\.(?:test|spec))\.[A-Za-z0-9_]+"
+        r")[^\s`|,，;；]*)",
+        text,
+    )
     evidence = re.search(r"(?:verification-(?:implementer|supervisor)\.json|evidence-[\w-]+\.md)(?:#[\w:.-]+)?", text)
     if not (code and test and evidence):
         return "missing code + test + verification evidence pointers"
     code_path = code.group(0).split(":", 1)[0]
-    test_path = test.group(1).strip("`.),，；;")
+    test_path = test.group(1).strip("`.),，；;）").split("::", 1)[0].strip("`.),，；;）")
     for path in (code_path, test_path):
         if Path(path).is_absolute() or ".." in Path(path).parts:
             return "evidence source path escapes repository: %s" % path
@@ -839,7 +850,8 @@ def _evidence_pointer_problem(text, repo, impl_dir, extra_dirs=None):
             return "evidence source path is absent at HEAD: %s" % path
     reference = evidence.group(0)
     name, _, fragment = reference.partition("#")
-    path = _resolve_evidence_file(impl_dir, name, extra_dirs=extra_dirs)
+    path = _resolve_evidence_file(impl_dir, name, extra_dirs=extra_dirs,
+                                  strict_supervisor=strict_supervisor)
     if path is None:
         return "evidence artifact is missing: %s" % name
     if fragment and name.startswith("verification-"):

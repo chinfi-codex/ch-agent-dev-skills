@@ -1632,8 +1632,13 @@ def _check_auto_pass(rep: Report, fdir: Path, item: dict, cand: dict, spec: dict
                 rep.add("evidence", "FAIL", f"{aid} 命令验收必须执行冻结计划中的原命令")
             if execution.get("generator") != "verify_issue":
                 rep.add("evidence", "FAIL", f"{aid} command 业务 AC 必须由 verify_issue 命令执行辅助生成")
-            if execution.get("exit") != 0 or isinstance(execution.get("exit"), bool) or execution.get("started") is not True:
-                rep.add("evidence", "FAIL", f"{aid} 命令验收通过须真实启动并记录 exit: 0")
+            spec_exit = (spec.get("assertions") or {}).get("exit", 0)
+            if isinstance(spec_exit, bool) or not isinstance(spec_exit, int):
+                rep.add("evidence", "FAIL", f"{aid} 冻结计划 assertions.exit 必须是整数")
+            elif (isinstance(execution.get("exit"), bool)
+                  or execution.get("exit") != spec_exit
+                  or execution.get("started") is not True):
+                rep.add("evidence", "FAIL", f"{aid} 命令验收通过须真实启动并记录 exit: {spec_exit}")
         elif executor == "browser-agent":
             if not execution.get("url"):
                 rep.add("evidence", "FAIL", f"{aid} 浏览器验收缺实际测试 URL")
@@ -1905,7 +1910,7 @@ def _coverage_table_rows(text: str):
 
 def _previous_covered_issues(integ: Path, receipt: dict, wanted: set) -> set:
     """Collect issues already verified as 已实现 from hash-bound prior review reports in the chain."""
-    covered = set()
+    decided = {}
     visited = set()
     current = receipt
     base = receipt.get("base")
@@ -1913,7 +1918,7 @@ def _previous_covered_issues(integ: Path, receipt: dict, wanted: set) -> set:
     feature = receipt.get("feature")
     while isinstance(current, dict) and current.get("review_scope") == "incremental":
         prev_meta = current.get("previous_receipt")
-        if not isinstance(prev_meta, dict) or not prev_meta.get("path"):
+        if not isinstance(prev_meta, dict) or not prev_meta.get("path") or not prev_meta.get("sha256"):
             break
         raw = Path(prev_meta["path"])
         prev_path = raw if raw.is_absolute() else (integ / raw)
@@ -1921,7 +1926,7 @@ def _previous_covered_issues(integ: Path, receipt: dict, wanted: set) -> set:
         if str(prev_path) in visited or not prev_path.is_file():
             break
         visited.add(str(prev_path))
-        if prev_meta.get("sha256") and sha256_file(prev_path) != prev_meta["sha256"]:
+        if sha256_file(prev_path) != prev_meta["sha256"]:
             break
         prev = load_json(prev_path)
         if (prev.get("base") != base or prev.get("plan_sha256") != plan_sha
@@ -1932,41 +1937,75 @@ def _previous_covered_issues(integ: Path, receipt: dict, wanted: set) -> set:
             rraw = Path(report_meta["path"])
             rpath = rraw if rraw.is_absolute() else (prev_path.parent / rraw)
             if rpath.is_file() and sha256_file(rpath) == report_meta["sha256"]:
+                per_issue = {}
                 for row in _coverage_table_rows(rpath.read_text(encoding="utf-8")):
                     if len(row) >= 6:
                         _, _, _, iid, decision, _ = row[:6]
-                        if iid in wanted and decision == "已实现":
-                            covered.add(iid)
+                        if iid in wanted:
+                            per_issue.setdefault(iid, []).append(decision)
+                for iid, decisions in per_issue.items():
+                    if iid not in decided:
+                        decided[iid] = bool(decisions) and all(d == "已实现" for d in decisions)
         current = prev
-    return covered
+    return {iid for iid, ok in decided.items() if ok}
 
 
-def _conformance_satisfied_for_report(integ: Path, cand: dict, conformance: dict, review: dict) -> bool:
+def _conformance_satisfied_for_report(integ: Path, cand: dict, conformance: dict, review: dict,
+                                      cfg: Optional[dict] = None) -> bool:
     if conformance.get("verdict") == "conform":
         return True
     if review.get("verdict") not in ("pass", "pass-with-notes"):
         return False
     report_path = _unified_review_report_path(integ)
-    if report_path is not None and _coverage_table_rows(report_path.read_text(encoding="utf-8")):
-        return True
+    wanted = {str(item.get("id")) for item in cand.get("issues") or []}
     if review.get("review_scope") == "incremental":
-        wanted = {str(item.get("id")) for item in cand.get("issues") or []}
-        if wanted and _previous_covered_issues(integ, review, wanted) >= wanted:
+        handoff_path = integ / REVIEW_HANDOFF
+        if not handoff_path.is_file() or handoff_path.is_symlink():
+            return False
+        try:
+            handoff = json.loads(handoff_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        rec = handoff.get("review_scope_recommendation") if isinstance(handoff, dict) else None
+        if (not isinstance(handoff, dict)
+                or handoff.get("candidate") != cand.get("candidate")
+                or handoff.get("candidate_tree") != cand.get("candidate_tree")
+                or not isinstance(rec, dict)
+                or not isinstance(rec.get("affected_issues"), list)):
+            return False
+        if report_path is not None and _coverage_table_rows(report_path.read_text(encoding="utf-8")):
             return True
+        inherited = _previous_covered_issues(integ, review, wanted)
+        affected = {str(x) for x in rec.get("affected_issues") or ()} & wanted
+        if wanted and inherited >= wanted and not affected:
+            return True
+    elif report_path is not None and _coverage_table_rows(report_path.read_text(encoding="utf-8")):
+        return True
+    if (report_path is not None
+            and isinstance(cfg, dict)
+            and str(cfg.get("repo-level") or "B").upper() == "C"
+            and len(wanted) <= 1):
+        return True
     return False
 
 
-def render_report(fdir: Path, integ: Path, cand: dict, plan: dict, *, validation: Optional[Report] = None) -> str:
+def render_report(fdir: Path, integ: Path, cand: dict, plan: dict, *,
+                  validation: Optional[Report] = None, cfg: Optional[dict] = None) -> str:
     results = load_json(integ / "business-results.json")
     if validation is None:
         validation = Report()
         _check_results(validation, fdir, results, plan, cand, "verify")
+    if cfg is None:
+        try:
+            cfg = load_config(fdir)
+        except InputError:
+            cfg = {}
     material_invalid = any(i["level"] == "FAIL" and i["check"] != "coverage" for i in validation.items)
     evidence = yaml_head(integ / "evidence.md")
     conformance = yaml_head(integ / "conformance-feature.md")
     confirmation = yaml_head(integ / "confirmation.md")
     review = load_json(integ / FEATURE_REVIEW_RECEIPT)
-    if not conformance and _conformance_satisfied_for_report(integ, cand, conformance, review):
+    if not conformance and _conformance_satisfied_for_report(integ, cand, conformance, review, cfg=cfg):
         conformance = {"verdict": "conform"}
     candidate_verification = load_json(integ / CANDIDATE_VERIFICATION)
     items = _result_map(results)
@@ -2331,9 +2370,55 @@ def _check_confirmation(rep: Report, integ: Path, cand: dict):
             rep.add("confirmation", "FAIL", f"merge-main 不包含 {forbidden} 授权")
 
 
+def _bound_candidate_verification(integ: Optional[Path], cand: Optional[dict]) -> Optional[dict]:
+    """Return candidate-verification.json only when it matches the frozen candidate."""
+    if integ is None or not isinstance(cand, dict) or not cand.get("candidate"):
+        return None
+    cv_path = integ / CANDIDATE_VERIFICATION
+    if not cv_path.is_file() or cv_path.is_symlink():
+        return None
+    cv = load_json(cv_path)
+    if not isinstance(cv, dict):
+        return None
+    if (cv.get("candidate") != cand.get("candidate")
+            or cv.get("candidate_tree") != cand.get("candidate_tree")
+            or cv.get("main_head") != cand.get("main_head")
+            or cv.get("plan_sha256") != (cand.get("acceptance_plan") or {}).get("sha256")):
+        return None
+    return cv
+
+
+def _candidate_supervisor_binding(integ: Optional[Path], cand: Optional[dict], issue_id: str,
+                                  *, cv: Optional[dict] = None):
+    """Resolve (extra_dirs, strict_supervisor) for one issue from candidate-verification.json."""
+    if cv is None or integ is None or not isinstance(cand, dict):
+        return None, False
+    for entry in cv.get("issues") or []:
+        if not isinstance(entry, dict) or str(entry.get("issue") or "") != issue_id:
+            continue
+        if entry.get("head") != cand.get("candidate") or entry.get("tree") != cand.get("candidate_tree"):
+            return [], True
+        relative = entry.get("verification_path")
+        digest = entry.get("verification_sha256")
+        if not isinstance(relative, str) or not relative:
+            return [], True
+        rel = Path(relative)
+        if rel.is_absolute() or ".." in rel.parts:
+            return [], True
+        evidence = integ / rel
+        if not evidence.is_file() or evidence.is_symlink():
+            return [], True
+        if not isinstance(digest, str) or not digest or sha256_file(evidence) != digest:
+            return [], True
+        return [evidence.parent], True
+    return [], True
+
+
 def _validate_coverage_rows(rep: Report, rows, wanted: set, fdir: Path, repo: Path,
                             inherited_issues: Optional[set] = None,
-                            required_current_issues: Optional[set] = None):
+                            required_current_issues: Optional[set] = None,
+                            *, integ: Optional[Path] = None,
+                            cand: Optional[dict] = None):
     inherited = set(inherited_issues or ())
     required_now = set(required_current_issues or ())
     if not rows:
@@ -2341,6 +2426,7 @@ def _validate_coverage_rows(rep: Report, rows, wanted: set, fdir: Path, repo: Pa
             return
         rep.add("conformance-coverage", "FAIL", "Feature 级覆盖核对表为空；只有 YAML verdict 不能通过")
         return
+    bound_cv = _bound_candidate_verification(integ, cand)
     numbers = []
     covered_issues = set()
     for row in rows:
@@ -2360,7 +2446,10 @@ def _validate_coverage_rows(rep: Report, rows, wanted: set, fdir: Path, repo: Pa
         covered_issues.add(issue_id)
         if decision != "已实现":
             rep.add("conformance-coverage", "FAIL", f"feature coverage {number} 含未实现或语义偏差")
-        problem = _evidence_pointer_problem(evidence, repo, fdir / "impl" / issue_id)
+        extra_dirs, strict_supervisor = _candidate_supervisor_binding(integ, cand, issue_id, cv=bound_cv)
+        problem = _evidence_pointer_problem(evidence, repo, fdir / "impl" / issue_id,
+                                            extra_dirs=extra_dirs,
+                                            strict_supervisor=strict_supervisor)
         if _placeholder(evidence) or problem:
             rep.add("conformance-coverage", "FAIL", f"feature coverage {number} 证据无效：{problem}")
     if numbers and numbers != list(range(1, len(rows) + 1)):
@@ -2385,18 +2474,43 @@ def _check_feature_conformance(rep: Report, fdir: Path, integ: Path, repo: Path,
         if review_path is not None and review_receipt.get("verdict") in ("pass", "pass-with-notes"):
             rows = _coverage_table_rows(review_path.read_text(encoding="utf-8"))
             if review_receipt.get("review_scope") == "incremental":
+                handoff_path = integ / REVIEW_HANDOFF
+                if not handoff_path.is_file() or handoff_path.is_symlink():
+                    rep.add("conformance-coverage", "FAIL",
+                            f"增量复审覆盖核对缺少 {REVIEW_HANDOFF}，无法判定本轮受影响票")
+                    return
+                try:
+                    handoff = json.loads(handoff_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    rep.add("conformance-coverage", "FAIL",
+                            f"增量复审 {REVIEW_HANDOFF} 无法解析：{exc}")
+                    return
+                rec = handoff.get("review_scope_recommendation") if isinstance(handoff, dict) else None
+                if (not isinstance(handoff, dict)
+                        or handoff.get("candidate") != cand.get("candidate")
+                        or handoff.get("candidate_tree") != cand.get("candidate_tree")
+                        or not isinstance(rec, dict)
+                        or not isinstance(rec.get("affected_issues"), list)):
+                    rep.add("conformance-coverage", "FAIL",
+                            f"增量复审 {REVIEW_HANDOFF} 未绑定当前 candidate 或缺少合法 review_scope_recommendation")
+                    return
                 inherited = _previous_covered_issues(integ, review_receipt, wanted)
-                handoff = load_json(integ / REVIEW_HANDOFF)
-                rec = handoff.get("review_scope_recommendation") if handoff.get("candidate") == cand.get("candidate") else None
-                affected = set((rec or {}).get("affected_issues") or ()) & wanted
+                affected = {str(x) for x in rec.get("affected_issues") or ()} & wanted
                 required_now = (wanted - inherited) | affected
                 if rows or (inherited >= wanted and not required_now):
                     _validate_coverage_rows(rep, rows, wanted, fdir, repo,
                                             inherited_issues=inherited,
-                                            required_current_issues=required_now)
+                                            required_current_issues=required_now,
+                                            integ=integ, cand=cand)
+                    return
+                if not (str(cfg.get("repo-level") or "B").upper() == "C" and len(wanted) <= 1):
+                    _validate_coverage_rows(rep, rows, wanted, fdir, repo,
+                                            inherited_issues=inherited,
+                                            required_current_issues=required_now,
+                                            integ=integ, cand=cand)
                     return
             if rows:
-                _validate_coverage_rows(rep, rows, wanted, fdir, repo)
+                _validate_coverage_rows(rep, rows, wanted, fdir, repo, integ=integ, cand=cand)
                 return
             if str(cfg.get("repo-level") or "B").upper() == "C" and len(wanted) <= 1:
                 rep.add("conformance", "INFO", "repo-level C 单票轻量通道：已由独立评审覆盖，免独立 conformance 文件")
@@ -2448,7 +2562,7 @@ def _check_feature_conformance(rep: Report, fdir: Path, integ: Path, repo: Path,
     except (OSError, InputError) as exc:
         rep.add("conformance-coverage", "FAIL", str(exc))
         return
-    _validate_coverage_rows(rep, rows, wanted, fdir, repo)
+    _validate_coverage_rows(rep, rows, wanted, fdir, repo, integ=integ, cand=cand)
 
 
 def check(args) -> Report:
@@ -2509,7 +2623,8 @@ def check(args) -> Report:
     if plan:
         # Reuse precomputed validation when phase == verify to avoid running _check_results twice.
         expected_report = render_report(fdir, integ, cand, plan,
-                                        validation=results_rep if args.phase == "verify" else None)
+                                        validation=results_rep if args.phase == "verify" else None,
+                                        cfg=cfg)
         report_path = integ / "acceptance-report.md"
         if not report_path.is_file():
             rep.add("report", "FAIL", "acceptance-report.md 不存在：自动阶段后先生成报告，再进入人工或合并")
@@ -2987,24 +3102,28 @@ def run_command_ac(args) -> Report:
         rep.add("plan", "FAIL", "run-ac 只接受 command + 自动判定 AC")
         return rep
     subject = "%s:%s" % (cand.get("feature") or fdir.name, args.ac)
-    previous = []
-    try:
-        for manifest_path in sorted((integ / "raw").glob("*/" + GENERATION_MANIFEST)):
-            value = load_generation_manifest(manifest_path)
-            if value["subject"] == subject and value["status"] == "current":
-                previous.append((manifest_path, value))
-        if len(previous) > 1:
-            raise InputError("同一 AC 有多个 current generation")
-    except InputError as exc:
-        rep.add("manifest", "FAIL", str(exc))
+    spec_assertions = spec.get("assertions") or {}
+    expected_exit = spec_assertions.get("exit", 0)
+    if isinstance(expected_exit, bool) or not isinstance(expected_exit, int):
+        rep.add("plan", "FAIL", f"{args.ac} assertions.exit 必须是整数")
         return rep
+    if "output" in spec_assertions and spec_assertions["output"] is not None:
+        task_expected_output = str(spec_assertions["output"])
+    elif "contains" in spec_assertions and spec_assertions["contains"] is not None:
+        raw_contains = spec_assertions["contains"]
+        task_expected_output = (
+            str(raw_contains[0]) if isinstance(raw_contains, list) and raw_contains
+            else ("" if isinstance(raw_contains, list) else str(raw_contains))
+        )
+    else:
+        task_expected_output = ""
     generation = "%s-%s-%s" % (head, args.ac, uuid.uuid4().hex)
     generation_dir = integ / "raw" / generation
     try:
         vi = importlib.import_module("verify_issue")
         task = {
             "id": args.ac, "kind": "dod", "command": spec["command"], "cwd": ".",
-            "expected_exit": 0, "expected_output": str((spec.get("assertions") or {}).get("output", "")),
+            "expected_exit": expected_exit, "expected_output": task_expected_output,
             "categories": [], "environment": [], "quarantine": [], "test_paths": [],
         }
         record = vi._execute(task, runner="supervisor", repo=repo, impl_dir=integ,
@@ -3015,22 +3134,39 @@ def run_command_ac(args) -> Report:
         return rep
     raw = record["raw_log"]
     raw_path = integ / raw["path"]
+    raw_text = raw_path.read_text(encoding="utf-8", errors="replace")
     artifact = {
         "type": "raw", "path": raw_path.relative_to(fdir).as_posix(), "sha256": raw["sha256"],
         "candidate": head, "candidate_tree": tree, "generation": generation,
     }
     assertions = []
-    for kind, expected in (spec.get("assertions") or {}).items():
+    for kind, expected in spec_assertions.items():
         if kind == "exit":
             actual = record["actual_exit"]
-        elif kind in ("output", "contains"):
-            actual = record["output_matched"]
-            expected = True
+            ok = not isinstance(expected, bool) and isinstance(expected, int) and actual == expected
+            assertions.append({"type": kind, "expected": expected, "actual": actual,
+                               "status": "pass" if ok else "fail"})
+        elif kind == "output":
+            needle = "" if expected is None else str(expected)
+            matched = (not needle) or (needle in raw_text)
+            assertions.append({"type": kind, "expected": expected, "actual": matched,
+                               "status": "pass" if matched else "fail"})
+        elif kind == "contains":
+            if isinstance(expected, list):
+                matched = bool(expected) and all(
+                    isinstance(part, str) and bool(part) and part in raw_text for part in expected
+                )
+            else:
+                needle = "" if expected is None else str(expected)
+                matched = bool(needle) and (needle in raw_text)
+            assertions.append({"type": kind, "expected": expected, "actual": matched,
+                               "status": "pass" if matched else "fail"})
         else:
-            actual = None
-        assertions.append({"type": kind, "expected": expected, "actual": actual,
-                           "status": "pass" if actual == expected else "fail"})
-    passed = record["pass"] is True and assertions and all(a["status"] == "pass" for a in assertions)
+            assertions.append({"type": kind, "expected": expected, "actual": None,
+                               "status": "fail"})
+    passed = (record["started"] is True and not record.get("timed_out")
+              and record["pass"] is True and bool(assertions)
+              and all(a["status"] == "pass" for a in assertions))
     item = {
         "id": args.ac, "oracle": spec["oracle"], "executor": "command",
         "status": "pass" if passed else "fail",
@@ -3053,30 +3189,46 @@ def run_command_ac(args) -> Report:
         {"path": raw_path.relative_to(generation_dir).as_posix(), "kind": "raw",
          "sha256": raw["sha256"], "size": raw_path.stat().st_size},
     ]
-    manifest = {
-        "schema": GENERATION_SCHEMA, "subject": subject, "generation": generation,
-        "candidate_tree": tree, "status": "current", "created_at": record["ended_at"],
-        "artifacts": manifest_artifacts,
-    }
-    if previous:
-        manifest["supersedes"] = previous[0][1]["generation"]
-    manifest_path = generation_dir / GENERATION_MANIFEST
-    _atomic_json(manifest_path, manifest)
-    load_generation_manifest(manifest_path)
-    for previous_path, previous_value in previous:
-        previous_value["status"] = "superseded"
-        _atomic_json(previous_path, previous_value)
-    results_path = integ / "business-results.json"
-    results = load_json(results_path)
-    results.update({
-        "schema": RESULTS_SCHEMA, "candidate": head, "candidate_tree": tree,
-        "plan_sha256": cand["acceptance_plan"]["sha256"],
-        "environment": results.get("environment") or {"name": "integration-worktree"},
-    })
-    items = [x for x in results.get("items", []) if isinstance(x, dict) and x.get("id") != args.ac]
-    items.append(item)
-    results["items"] = sorted(items, key=lambda x: x.get("id", ""))
-    _atomic_json(results_path, results)
+    store = _module_state_store()
+    try:
+        with store.FileLock(integ / "business-results.lock"):
+            previous = []
+            for mpath in sorted((integ / "raw").glob("*/" + GENERATION_MANIFEST)):
+                value = load_generation_manifest(mpath)
+                if value["subject"] == subject and value["status"] == "current":
+                    previous.append((mpath, value))
+            if len(previous) > 1:
+                raise InputError("同一 AC 有多个 current generation")
+            manifest = {
+                "schema": GENERATION_SCHEMA, "subject": subject, "generation": generation,
+                "candidate_tree": tree, "status": "running", "created_at": record["ended_at"],
+                "artifacts": manifest_artifacts,
+            }
+            if previous:
+                manifest["supersedes"] = previous[0][1]["generation"]
+            manifest_path = generation_dir / GENERATION_MANIFEST
+            _atomic_json(manifest_path, manifest)
+            load_generation_manifest(manifest_path)
+            for previous_path, previous_value in previous:
+                previous_value["status"] = "superseded"
+                _atomic_json(previous_path, previous_value)
+            manifest["status"] = "current"
+            _atomic_json(manifest_path, manifest)
+            load_generation_manifest(manifest_path)
+            results_path = integ / "business-results.json"
+            results = load_json(results_path)
+            results.update({
+                "schema": RESULTS_SCHEMA, "candidate": head, "candidate_tree": tree,
+                "plan_sha256": cand["acceptance_plan"]["sha256"],
+                "environment": results.get("environment") or {"name": "integration-worktree"},
+            })
+            items = [x for x in results.get("items", []) if isinstance(x, dict) and x.get("id") != args.ac]
+            items.append(item)
+            results["items"] = sorted(items, key=lambda x: x.get("id", ""))
+            _atomic_json(results_path, results)
+    except (InputError, store.StateError) as exc:
+        rep.add("manifest", "FAIL", str(exc))
+        return rep
     rep.add("execution", "PASS" if passed else "FAIL",
             f"{args.ac} 实际 exit={record['actual_exit']}，generation={generation}，raw={artifact['path']}")
     return rep

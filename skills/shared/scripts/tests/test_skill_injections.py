@@ -11,6 +11,7 @@ SKILLS = Path(__file__).resolve().parents[3]
 REPO = SKILLS.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import agents_config as ac
 import feature_closeout as fc
 import spec_tree as st
 
@@ -188,6 +189,70 @@ class SkillInjectionTest(unittest.TestCase):
 
         quarantine = (SKILLS / "shared" / "templates" / "quarantine-list.yaml").read_text(encoding="utf-8")
         self.assertIn("registered-at:", quarantine)
+
+    def test_issue_template_frontmatter_parses_cleanly_and_points_to_step3(self):
+        issue_tpl = SKILLS / "shared" / "templates" / "issue.md"
+        text = issue_tpl.read_text(encoding="utf-8")
+        fm = ac.read_frontmatter(issue_tpl)
+        self.assertEqual(fm["issue-id"], "issue-001")
+        self.assertEqual(fm["status"], "proposed")
+        self.assertEqual(fm["declared-scope"], [])
+        self.assertIn("/implement Step 3", text)
+        self.assertNotIn("/implement Step 5", text)
+        # Writing-cost note must appear after closing frontmatter fence, never inside it.
+        first_fence = text.find("---")
+        second_fence = text.find("\n---", first_fence + 3)
+        self.assertGreater(second_fence, 0)
+        self.assertNotIn("> 写作成本", text[:second_fence])
+        self.assertIn("> 写作成本", text[second_fence:])
+
+    def test_scheme_b_sequential_run_candidate_before_ai_review_and_anchor_contract(self):
+        loop = (SKILLS / "shared" / "fragments" / "supervision-loop.md").read_text(encoding="utf-8")
+        modes = (SKILLS / "shared" / "references" / "closeout-modes.md").read_text(encoding="utf-8")
+        closeout_tpl = (SKILLS / "shared" / "templates" / "feature-closeout.md").read_text(encoding="utf-8")
+        implement = (SKILLS / "implement" / "SKILL.md.tmpl").read_text(encoding="utf-8")
+        ai_review = (SKILLS / "ai-review" / "SKILL.md.tmpl").read_text(encoding="utf-8")
+        review_tpl = (SKILLS / "shared" / "templates" / "dev-review-report.md").read_text(encoding="utf-8")
+
+        for doc in (loop, modes, closeout_tpl, implement):
+            self.assertNotIn("并行发起", doc)
+            self.assertNotIn("∥ run-candidate", doc)
+            self.assertNotIn("与独立评审并行", doc)
+            self.assertNotIn("与候选复跑并行", doc)
+
+        self.assertIn("freeze → run-candidate → 统一 /ai-review", implement)
+        self.assertIn("candidate-verification.json", ai_review)
+        self.assertIn("all-passed == true", ai_review)
+        self.assertIn("必须包含 `#`", ai_review)
+        self.assertIn("必须包含 `#`", review_tpl)
+        self.assertIn("candidate-verification.json", review_tpl)
+
+    def test_repo_fast_gate_uses_no_bytecode_flag_when_isolated(self):
+        cfg_path = REPO / "dev" / "agents-config.md"
+        if not cfg_path.is_file():
+            self.skipTest("dev/agents-config.md not present in checkout")
+        cfg = ac.load(cfg_path)
+        fast_cmd = cfg["quality-gate"]["fast"]
+        if "python3 -I" in fast_cmd:
+            self.assertRegex(fast_cmd, r"python3\s+(?:-[A-Za-z]*I[A-Za-z]*B|-[A-Za-z]*B[A-Za-z]*I|-I\s+-B|-B\s+-I)\b")
+
+    def test_host_dispatch_and_scoped_select_docs_aligned(self):
+        setup_dev = (SKILLS / "setup-dev" / "SKILL.md.tmpl").read_text(encoding="utf-8")
+        implement = (SKILLS / "implement" / "SKILL.md.tmpl").read_text(encoding="utf-8")
+        loop = (SKILLS / "shared" / "fragments" / "supervision-loop.md").read_text(encoding="utf-8")
+        modes = (SKILLS / "shared" / "references" / "closeout-modes.md").read_text(encoding="utf-8")
+
+        for host in ("codex", "claude-code", "zcode", "dsh", "antigravity", "orca"):
+            self.assertIn(host, setup_dev)
+        self.assertIn("render --check --config ./dev/agents-config.md --host", setup_dev)
+        self.assertIn("render --check --config ./dev/agents-config.md --host", implement)
+        self.assertIn("orca / antigravity", setup_dev)
+        self.assertIn("orca / antigravity", implement)
+        for doc in (loop, modes):
+            self.assertIn("scoped_select.py --repo", doc)
+            self.assertIn("--config ./dev/agents-config.md", doc)
+            self.assertIn("--test-dir", doc)
+            self.assertIn("--scan", doc)
 
 
 if __name__ == "__main__":

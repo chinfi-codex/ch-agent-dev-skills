@@ -131,17 +131,18 @@ python3 ../shared/scripts/arch_check.py validate --repo <项目根> --worktree -
 ## Step 0：候选校验与独立性核对
 
 1. 只接受 `integration/[round/]candidate.json`，校验 `candidate` / `candidate_tree` / `merge_base`、`acceptance-plan.yaml` SHA256 与集成 worktree 干净且与候选一致；若候选已前进或不干净，停止并要求重新 freeze。
-2. 运行 `agents_config.py validate` 与 dispatch 角色检查；确认评审者独立于主会话与**所有票** implementer（任一 session/agent 相同即拒）。
-3. **判定本轮评审范围（`full` vs `incremental`）**：读取同目录 `review-handoff.json` 的 `review_scope_recommendation`：
+2. **先核对候选复跑已全通过（顺序门：`freeze → verify_issue.py run-candidate → /ai-review`）**：校验同目录 `integration/[round/]candidate-verification.json` 存在、`all-passed == true`，且其 `candidate` / `candidate_tree` / `main_head` / `plan_sha256` 与冻结 `candidate.json` 一致、每票绑定的 `verification-supervisor.json` 可读；若缺失、过期或失败，**立即停止**并要求主会话先完成/修绿 `run-candidate`，不在红候选上浪费评审 token。
+3. 运行 `agents_config.py validate` 与 dispatch 角色检查；确认评审者独立于主会话与**所有票** implementer（任一 session/agent 相同即拒）。
+4. **判定本轮评审范围（`full` vs `incremental`）**：读取同目录 `review-handoff.json` 的 `review_scope_recommendation`：
    - 首轮（`round == 1`）或 `mode == "full"`（如 `main_head` 前进、`spec/plan/config` 变更、缺少上轮 receipt 等）：执行**全量评审**（`review_base..candidate`）。
    - 回修轮（`round > 1` 且 `mode == "incremental"`）：默认执行**受控增量复审**（`incremental_base..candidate`，其中 `incremental_base = previous.candidate`），聚焦上轮 open BLOCKER 闭环、修复票增量文件与受影响接缝；仅当改动触及核心契约或跨模块公共面时，评审员可主动升级为 `full`（禁止将 `full` 降级为 `incremental`）。
-4. 评审临时产物（OCR preview/rules/local JSON）只写主工作区 `integration/[round/]` 或临时目录，绝不写入集成 worktree。
+5. 评审临时产物（OCR preview/rules/local JSON）只写主工作区 `integration/[round/]` 或临时目录，绝不写入集成 worktree。
 
 ## Step 1：独立装载背景与需求清单
 
 - **全量（`full`）**：
   1. 读 feature 目录全部非 deferred 票、tech-spec（尤其 §3.2 架构边界、§3.6 承重决策、§4 约束与假设、§5 测试策略）、PRD / change-request 全部 AC、`acceptance-plan.yaml`、`GLOSSARY.md`、`docs/ARCHITECTURE.md`（存在规则变更时读 `docs/ARCH-CHECK.json`）及 `./docs/EXPERIENCE.md`「开发阶段经验」命中规则。
-  2. **反向枚举（先于读 impl-log）**：先不看各票 impl-log，从 PRD / change-request 全部 AC 与 tech-spec 行为点独立列出应交付需求清单，避免被实现方叙事带偏；再对照代码与 `verification-supervisor.json` 核验。
+  2. **反向枚举（先于读 impl-log）**：先不看各票 impl-log，从 PRD / change-request 全部 AC 与 tech-spec 行为点独立列出应交付需求清单，避免被实现方叙事带偏；再对照 candidate 代码、测试与已完成 `run-candidate`（`candidate-verification.json` 绑定）产出的每票 `verification-supervisor.json` 核验。
 - **增量复审（`incremental`）**：
   1. 读取 `review-handoff.json`（`open_findings`、`repairs`、`closure_rows`、`incremental_files`、`affected_issues`）与上轮评审报告/回执；仅按需读取新增修复票、受影响的 spec 节/AC 与接缝模块源码，不重读未改动老票全文。
   2. 独立核验每条上轮未闭环 BLOCKER 是否真正在代码中修复且无回归，同时对照新增修复票与受影响 AC 核对实现。
@@ -158,9 +159,9 @@ python3 ../shared/scripts/arch_check.py validate --repo <项目根> --worktree -
 
 不重复票级门禁机械检查，聚焦跨票语义与正确性：
 - **反向需求覆盖（合并原 conformance）**：
-  - `full` 模式：将 Step 1 枚举的每个 AC 与核心行为点逐条核对 candidate 代码、测试与 `verification-supervisor.json#DoD`，写入报告 `## 需求覆盖核对` 表（6 列：`# | 需求点 | 来源 | 票 | 判定 | 核对依据`），覆盖全部候选票。
+  - `full` 模式：将 Step 1 枚举的每个 AC 与核心行为点逐条核对 candidate 代码、测试与已完成 `run-candidate` 产出的 `verification-supervisor.json#DoD`，写入报告 `## 需求覆盖核对` 表（6 列：`# | 需求点 | 来源 | 票 | 判定 | 核对依据`），覆盖全部候选票。
   - `incremental` 模式：在 `## 需求覆盖核对` 表中核验**本轮新增/变更的修复票及受影响 AC/需求点**（未改动老票沿用上轮已通过报告的覆盖链），并在 findings 中逐条关闭上轮所有 open critical/high（缺任一原 BLOCKER 或未附闭合证据将被门禁拒绝）。
-  - 所有核验行不得留空或无有效证据指针；`未实现` 或 `语义偏差` 记为 BLOCKER。
+  - **字段机器契约**：`来源` 列**必须包含 `#` 节/AC 锚点**（如 `prd#AC-01`、`tech-spec#3.3`，与 `feature_closeout.py` 校验一致，缺少 `#` 将被门禁拒绝）；`核对依据` 列须同时给出 candidate 代码 `path:symbol`、测试路径（支持 `tests/`、`test_*`、`*_test.*`、`*.test.*`、`*.spec.*` 及 `::selector`）与 `candidate-verification.json` 绑定的 `verification-supervisor.json#DoD-N`；所有核验行不得留空或无有效证据指针；`未实现` 或 `语义偏差` 记为 BLOCKER。
 - **跨票接口与架构边界**：`arch_check.py check` 无 error；跨模块调用、错误语义、ownership 与并发契约未被拆票破坏；规则放宽/删除有明确依据；`docs/ARCHITECTURE.md` 无明显失真。
 - **测试质量、防膨胀与替代清理**：对照 `review-handoff.json` 的 `test_delta` / `test_disposition` 逐条复核 `declared-retire` 与 `contract-evolve`，确认现役行为覆盖守恒、无断言弱化；新增/纯追加测试具见红证据；拦截票号/阶段命名常驻文件、独立退役墓碑脚本（应入 `ARCH-CHECK.json` `lifecycle: removed`）、未清零 `[临时]` 残留与文档全文扫词脆弱断言；被替代旧实现与失效引用已清理、无双路径；派生物生成器洁净。
 - 性能/视觉无功能错误时记 Medium 建议，不作 BLOCKER。
@@ -182,7 +183,7 @@ python3 ../shared/scripts/arch_check.py validate --repo <项目根> --worktree -
 
 ## Step 5：BLOCKER 回修与复审
 
-BLOCKER 不回退已 merged 票，主会话开修复票（frontmatter `review-findings` 关联 finding id）合入集成分支并统一重新 freeze 后触发新一轮复审（`round` 递增并绑定 `previous_receipt_sha256`；当 `review-handoff.json` 判定 `review_scope_recommendation.mode == "incremental"` 时走增量复审，仅审查 `incremental_base..candidate` 与 BLOCKER 闭环）。
+BLOCKER 不回退已 merged 票，主会话开修复票（frontmatter `review-findings` 关联 finding id）合入集成分支后，按 **`freeze → verify_issue.py run-candidate（全通过）→ /ai-review`** 顺序触发新一轮复审（`round` 递增并绑定 `previous_receipt_sha256`；当 `review-handoff.json` 判定 `review_scope_recommendation.mode == "incremental"` 时走增量复审，仅审查 `incremental_base..candidate` 与 BLOCKER 闭环）。
 
 ## 硬约束
 
