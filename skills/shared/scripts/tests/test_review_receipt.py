@@ -386,6 +386,79 @@ class FeatureReviewReceiptTest(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(receipt["reviewer"]["session"], "review-session")
 
+    def test_incremental_re_review_carries_over_unchanged_and_enforces_blocker_closure(self):
+        # Round 1: full review with an open high BLOCKER F-1
+        blocker = {"id": "F-1", "severity": "high", "status": "open",
+                   "location": "src/b.py:1", "message": "boundary bug", "closure": ""}
+        first = self.feature / "integration/review-receipt-r1.json"
+        r1_head = self.candidate
+        receipt1, errors = self.create(output=first, verdict="blocked", findings=[blocker])
+        self.assertEqual(errors, [])
+        first_sha = hashlib.sha256(first.read_bytes()).hexdigest()
+
+        # Rework modifies src/b.py and adds src/c.py (src/a.py stays unchanged)
+        (self.root / "src/b.py").write_text("b = 2\n", encoding="utf-8")
+        (self.root / "src/c.py").write_text("c = 3\n", encoding="utf-8")
+        sh(self.root, "git", "add", "src/b.py", "src/c.py")
+        sh(self.root, "git", "commit", "-qm", "rework F-1")
+        self.candidate = sh(self.root, "git", "rev-parse", "HEAD")
+        self.tree = sh(self.root, "git", "rev-parse", "HEAD^{tree}")
+        self.write_process()
+        report_r2 = self.feature / "integration/feature-review-r2.md"
+        report_r2.write_text("# Feature review round 2 incremental\n", encoding="utf-8")
+
+        # Incremental preview covers ONLY incremental diff (src/b.py, src/c.py)
+        inc_preview = self.feature / "integration/ocr-preview-r2.json"
+        inc_preview.write_text(json.dumps({
+            "files": [
+                {"path": "src/b.py", "status": "reviewed", "reason": ""},
+                {"path": "src/c.py", "status": "reviewed", "reason": ""},
+            ]
+        }), encoding="utf-8")
+
+        # 1) Dropping unresolved BLOCKER F-1 must fail
+        second = self.feature / "integration/review-receipt-r2.json"
+        self.write_candidate(round=2, previous_receipt_sha256=first_sha,
+                             review_scope="incremental", incremental_base=r1_head,
+                             verdict="pass", findings=[])
+        _, dropped_errors = rr.create_feature_receipt(
+            self.feature, self.root, self.candidate_json, report=report_r2,
+            coverage_preview=inc_preview, output=second)
+        self.assertTrue(any("dropped unresolved previous BLOCKER: F-1" in e for e in dropped_errors), dropped_errors)
+
+        # 2) Closing F-1 with evidence succeeds; src/a.py is auto-carried-over
+        closed = dict(blocker, status="closed", closure="fixed in src/b.py + test in src/c.py")
+        self.write_candidate(round=2, previous_receipt_sha256=first_sha,
+                             review_scope="incremental", incremental_base=r1_head,
+                             verdict="pass", findings=[closed])
+        receipt2, errors = rr.create_feature_receipt(
+            self.feature, self.root, self.candidate_json, report=report_r2,
+            coverage_preview=inc_preview, output=second)
+        self.assertEqual(errors, [])
+        self.assertEqual(receipt2["review_scope"], "incremental")
+        self.assertEqual(receipt2["incremental_base"], r1_head)
+        self.assertEqual(receipt2["incremental_diff_sha256"],
+                         rr._feature_diff_sha(self.root, r1_head, self.candidate))
+        self.assertEqual((receipt2["total_files"], receipt2["reviewed_files"],
+                          receipt2["skipped_files"], receipt2["carried_over_files"]), (3, 2, 0, 1))
+        by_path = {e["path"]: e for e in receipt2["coverage"]["files"]}
+        self.assertEqual(by_path["src/a.py"]["status"], "carried-over")
+        self.assertEqual(by_path["src/b.py"]["status"], "reviewed")
+        self.assertEqual(by_path["src/c.py"]["status"], "reviewed")
+        self.assertEqual(self.validate(second), [])
+
+        # 3) Marking an incrementally changed file as carried-over must fail validation
+        tampered = json.loads(second.read_text(encoding="utf-8"))
+        for entry in tampered["coverage"]["files"]:
+            if entry["path"] == "src/b.py":
+                entry["status"] = "carried-over"
+                entry["reason"] = "fake"
+        tampered["reviewed_files"] = 1
+        tampered["carried_over_files"] = 2
+        second.write_text(json.dumps(tampered), encoding="utf-8")
+        tamper_errors = self.validate(second)
+        self.assertTrue(any("changed in incremental diff cannot be carried-over" in e for e in tamper_errors), tamper_errors)
+
 
 if __name__ == "__main__":
     unittest.main()

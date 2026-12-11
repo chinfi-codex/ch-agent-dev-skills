@@ -215,6 +215,7 @@ def _feature_review_metadata(raw, feature_dir: Path):
         meta = copy.deepcopy(raw["review"])
         for key in ("reviewer", "findings", "verdict", "trust", "attestation", "host_verification",
                     "review_round", "previous_receipt", "previous_receipt_sha256",
+                    "review_scope", "incremental_base",
                     "coverage", "coverage_preview", "preview", "process_check",
                     "process_check_review", "artifacts"):
             if key in raw and key not in meta:
@@ -268,7 +269,7 @@ def _feature_path(value, feature_dir: Path, candidate_path=None, label="path"):
     return (feature_dir / path).resolve()
 
 
-def _feature_preview_entries(value):
+def _feature_preview_entries(value, allow_carried_over=False):
     if isinstance(value, list):
         entries = value
     elif isinstance(value, dict):
@@ -296,6 +297,7 @@ def _feature_preview_entries(value):
                 raise ReceiptError("coverage preview contains an entry without path")
     else:
         raise ReceiptError("coverage preview files must be a list or mapping")
+    allowed_statuses = ("reviewed", "skipped", "carried-over") if allow_carried_over else ("reviewed", "skipped")
     for pair in pairs:
         if len(pair) == 2:
             path, status = pair
@@ -309,8 +311,8 @@ def _feature_preview_entries(value):
             raise ReceiptError("coverage preview contains an entry without path")
         if path.startswith("/") or ".." in Path(path).parts:
             raise ReceiptError("coverage preview path must be repository-relative: %s" % path)
-        if status not in ("reviewed", "skipped"):
-            raise ReceiptError("coverage preview status must be reviewed/skipped: %s" % path)
+        if status not in allowed_statuses:
+            raise ReceiptError("coverage preview status must be %s: %s" % ("/".join(allowed_statuses), path))
         if reason is None:
             reason = ""
         if not isinstance(reason, str):
@@ -322,7 +324,7 @@ def _feature_preview_entries(value):
 
 
 def _feature_coverage_entries(value):
-    return _feature_preview_entries(value)
+    return _feature_preview_entries(value, allow_carried_over=True)
 
 
 def _feature_coverage_key(entries):
@@ -330,14 +332,22 @@ def _feature_coverage_key(entries):
     return sorted((entry["path"], entry["status"]) for entry in entries)
 
 
-def _feature_coverage_value_errors(entries, changed):
+def _feature_coverage_value_errors(entries, changed, review_scope="full", incremental_changed=None):
     errors = []
     paths = [entry["path"] for entry in entries]
     if len(paths) != len(set(paths)):
         errors.append("receipt coverage contains duplicate paths")
+    inc_set = set(incremental_changed) if incremental_changed is not None else set()
     for entry in entries:
         if entry["status"] == "skipped" and not entry["reason"].strip():
             errors.append("skipped coverage lacks reason: %s" % entry["path"])
+        if entry["status"] == "carried-over":
+            if review_scope != "incremental":
+                errors.append("carried-over coverage is only allowed in incremental review: %s" % entry["path"])
+            elif not entry["reason"].strip():
+                errors.append("carried-over coverage lacks reason: %s" % entry["path"])
+            elif entry["path"] in inc_set:
+                errors.append("file changed in incremental diff cannot be carried-over: %s" % entry["path"])
     missing = sorted(set(changed) - set(paths))
     extra = sorted(set(paths) - set(changed))
     if missing or extra:
@@ -488,7 +498,10 @@ def _feature_review_action(receipt):
         "round": receipt["round"],
         "report_sha256": receipt["report_sha256"],
     }
-    return {
+    if receipt.get("review_scope") == "incremental":
+        context["review_scope"] = "incremental"
+        context["incremental_base"] = receipt.get("incremental_base")
+    action = {
         "review_id": "%s-r%s-%s" % (receipt["feature"].replace("/", "-"),
                                     receipt["round"], receipt["report_sha256"][:16]),
         "round": receipt["round"],
@@ -501,6 +514,10 @@ def _feature_review_action(receipt):
         "report_sha256": receipt["report_sha256"],
         "context_digest": _canonical_hash(context),
     }
+    if receipt.get("review_scope") == "incremental":
+        action["review_scope"] = "incremental"
+        action["incremental_base"] = receipt.get("incremental_base")
+    return action
 
 
 def _feature_native_implementer(receipt):
@@ -678,22 +695,43 @@ def _feature_artifact_errors(receipt, receipt_path: Path):
 
 def _feature_coverage_errors(receipt, repo: Path, receipt_path: Path):
     errors = []
+    review_scope = receipt.get("review_scope") or "full"
+    inc_base = receipt.get("incremental_base")
     entries = receipt["coverage"]["files"]
     paths = [entry["path"] for entry in entries]
     if len(paths) != len(set(paths)):
         errors.append("receipt coverage contains duplicate paths")
     reviewed = sum(entry["status"] == "reviewed" for entry in entries)
     skipped = sum(entry["status"] == "skipped" for entry in entries)
+    carried_over = sum(entry["status"] == "carried-over" for entry in entries)
     if (receipt["total_files"], receipt["reviewed_files"], receipt["skipped_files"]) != (
             len(entries), reviewed, skipped):
         errors.append("total/reviewed/skipped counts do not match coverage")
+    if (receipt.get("carried_over_files") or 0) != carried_over or (reviewed + skipped + carried_over) != len(entries):
+        errors.append("carried_over_files count does not match coverage")
     for entry in entries:
         if entry["status"] == "skipped" and not entry["reason"].strip():
             errors.append("skipped coverage lacks reason: %s" % entry["path"])
+        if entry["status"] == "carried-over":
+            if review_scope != "incremental":
+                errors.append("carried-over coverage is only allowed in incremental review: %s" % entry["path"])
+            elif not entry["reason"].strip():
+                errors.append("carried-over coverage lacks reason: %s" % entry["path"])
     try:
         actual_diff = _changed_paths(repo, receipt["base"], receipt["head"])
     except ReceiptError as exc:
         return errors + ["feature diff cannot be recomputed: %s" % exc]
+    inc_diff = None
+    if review_scope == "incremental" and isinstance(inc_base, str) and re.fullmatch(r"[0-9a-f]{40}", inc_base):
+        try:
+            inc_diff = _changed_paths(repo, inc_base, receipt["head"])
+        except ReceiptError as exc:
+            errors.append("incremental diff cannot be recomputed: %s" % exc)
+    if inc_diff is not None:
+        inc_set = set(inc_diff)
+        for entry in entries:
+            if entry["status"] == "carried-over" and entry["path"] in inc_set:
+                errors.append("file changed in incremental diff cannot be carried-over: %s" % entry["path"])
     missing = sorted(set(actual_diff) - set(paths))
     extra = sorted(set(paths) - set(actual_diff))
     if missing or extra:
@@ -705,12 +743,84 @@ def _feature_coverage_errors(receipt, repo: Path, receipt_path: Path):
             path = _artifact(preview["path"], receipt_path.parent)
             value = json.loads(path.read_text(encoding="utf-8"))
             preview_entries = _feature_preview_entries(value)
-            if _feature_coverage_key(preview_entries) != _feature_coverage_key(entries):
-                errors.append("coverage preview and coverage files disagree")
-            if sorted(entry["path"] for entry in preview_entries) != actual_diff:
-                errors.append("coverage preview does not equal the feature diff full set")
+            if review_scope == "incremental" and inc_diff is not None:
+                by_path = {entry["path"]: entry["status"] for entry in entries}
+                preview_paths = [entry["path"] for entry in preview_entries]
+                missing_inc = sorted(set(inc_diff) - set(preview_paths))
+                extra_full = sorted(set(preview_paths) - set(actual_diff))
+                if missing_inc or extra_full:
+                    errors.append("incremental coverage preview must cover incremental diff and stay within feature diff "
+                                  "(missing: %s; extra: %s)" % (", ".join(missing_inc) or "-", ", ".join(extra_full) or "-"))
+                for entry in preview_entries:
+                    if by_path.get(entry["path"]) != entry["status"]:
+                        errors.append("coverage preview and coverage files disagree on %s" % entry["path"])
+            else:
+                if _feature_coverage_key(preview_entries) != _feature_coverage_key(entries):
+                    errors.append("coverage preview and coverage files disagree")
+                if sorted(entry["path"] for entry in preview_entries) != actual_diff:
+                    errors.append("coverage preview does not equal the feature diff full set")
         except (OSError, ValueError, ReceiptError, KeyError) as exc:
             errors.append("coverage preview invalid: %s" % exc)
+    return errors
+
+
+def _feature_incremental_errors(receipt, repo: Path, receipt_path: Path):
+    errors = []
+    review_scope = receipt.get("review_scope") or "full"
+    inc_base = receipt.get("incremental_base")
+    inc_diff_sha = receipt.get("incremental_diff_sha256")
+    if review_scope == "full":
+        if inc_base is not None or inc_diff_sha is not None:
+            errors.append("full review must not set incremental_base or incremental_diff_sha256")
+        return errors
+    if receipt["round"] <= 1:
+        errors.append("incremental review requires round > 1")
+        return errors
+    if not isinstance(inc_base, str) or not re.fullmatch(r"[0-9a-f]{40}", inc_base):
+        errors.append("incremental review requires a full Git OID incremental_base")
+        return errors
+    if not isinstance(inc_diff_sha, str) or not HEX64.fullmatch(inc_diff_sha):
+        errors.append("incremental review requires incremental_diff_sha256")
+        return errors
+    previous = receipt.get("previous_receipt")
+    if not isinstance(previous, dict) or not previous.get("path"):
+        errors.append("incremental review requires a readable previous_receipt artifact")
+        return errors
+    try:
+        prev_path = _artifact(previous["path"], receipt_path.parent)
+        prev = json.loads(prev_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, KeyError) as exc:
+        return errors + ["incremental review cannot read previous receipt: %s" % exc]
+    if prev.get("head") != inc_base:
+        errors.append("incremental_base must equal previous_receipt.head")
+    if prev.get("base") != receipt["base"]:
+        errors.append("review_base/main_head changed since previous_receipt; full review is required")
+    if prev.get("plan_sha256") != receipt["plan_sha256"]:
+        errors.append("acceptance plan changed since previous_receipt; full review is required")
+    try:
+        ancestor = subprocess.run(
+            ["git", "-C", str(repo), "merge-base", "--is-ancestor", inc_base, receipt["head"]],
+            capture_output=True, text=True,
+        )
+        if ancestor.returncode != 0:
+            errors.append("incremental_base is not an ancestor of candidate; full review is required")
+        else:
+            if inc_diff_sha != _feature_diff_sha(repo, inc_base, receipt["head"]):
+                errors.append("incremental_diff_sha256 mismatch")
+    except (ReceiptError, OSError) as exc:
+        errors.append("incremental diff check failed: %s" % exc)
+    current_ids = {f["id"] for f in receipt.get("findings") or []}
+    for finding in prev.get("findings") or []:
+        if finding.get("severity") in ("critical", "high") and finding.get("status") != "closed":
+            if finding.get("id") not in current_ids:
+                errors.append("incremental review dropped unresolved previous BLOCKER: %s" % finding.get("id"))
+    prev_cov = {entry["path"]: entry for entry in ((prev.get("coverage") or {}).get("files") or [])}
+    for entry in receipt["coverage"]["files"]:
+        if entry["status"] != "carried-over":
+            continue
+        prior = prev_cov.get(entry["path"])
+        if prior is None or prior.get("status") not in ("reviewed", "carried-over"):
+            errors.append("carried-over file was not reviewed in previous receipt: %s" % entry["path"])
     return errors
 
 
@@ -841,6 +951,7 @@ def _validate_feature_receipt_value(receipt, feature_dir, repo, receipt_path, ca
         errors.extend(_feature_artifact_errors(receipt, receipt_path))
         errors.extend(_feature_coverage_errors(receipt, repo, receipt_path))
         errors.extend(_feature_previous_errors(receipt, receipt_path))
+        errors.extend(_feature_incremental_errors(receipt, repo, receipt_path))
         errors.extend(_feature_trust_errors(receipt, config, receipt_path, probes))
     except (ReceiptError, ImportError, KeyError, TypeError, ValueError, OSError,
             subprocess.SubprocessError) as exc:
@@ -893,7 +1004,8 @@ def _find_feature_receipt(feature_dir: Path, digest, exclude=None, extra_dirs=()
     return None
 
 
-def create_feature_receipt(feature_dir, repo, input_path, report, coverage_preview=None, output=None):
+def create_feature_receipt(feature_dir, repo, input_path, report, coverage_preview=None, output=None,
+                           review_scope=None, incremental_base=None):
     """Populate a whole-feature review receipt from integration/candidate.json.
 
     Review metadata (reviewer/findings/round/trust/...) may live beside the
@@ -965,41 +1077,9 @@ def create_feature_receipt(feature_dir, repo, input_path, report, coverage_previ
         if verdict not in ("pass", "pass-with-notes", "blocked"):
             errors.append("verdict must be pass/pass-with-notes/blocked")
 
-        declared_coverage = meta.get("coverage")
-        preview_value = coverage_preview if coverage_preview is not None else (
-            meta.get("coverage_preview", meta.get("preview")))
-        if preview_value is None and isinstance(declared_coverage, dict):
-            preview_value = declared_coverage.get("preview")
-        preview_artifact = None
-        preview_entries = None
-        if preview_value is not None:
-            path_like = (isinstance(preview_value, (str, Path))
-                         or (isinstance(preview_value, dict) and "path" in preview_value))
-            if path_like:
-                preview_path = _feature_path(preview_value, feature_dir, input_path,
-                                             "coverage preview")
-                try:
-                    loaded_preview = json.loads(preview_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError) as exc:
-                    raise ReceiptError("coverage preview is unreadable/invalid: %s" % exc)
-                preview_artifact = _artifact_record(preview_path)
-                preview_entries = _feature_preview_entries(loaded_preview)
-            else:
-                preview_entries = _feature_preview_entries(preview_value)
-        if isinstance(declared_coverage, dict) and "files" not in declared_coverage:
-            declared_coverage = None
-        if declared_coverage is not None:
-            coverage_entries = _feature_coverage_entries(declared_coverage)
-            if (preview_entries is not None
-                    and _feature_coverage_key(coverage_entries) != _feature_coverage_key(preview_entries)):
-                errors.append("coverage files do not match the coverage preview")
-        elif preview_entries is not None:
-            coverage_entries = preview_entries
-        else:
-            coverage_entries = [{"path": path, "status": "reviewed", "reason": ""}
-                                for path in changed]
-        coverage_entries = sorted(coverage_entries, key=lambda entry: entry["path"])
-        errors.extend(_feature_coverage_value_errors(coverage_entries, changed))
+        effective_scope = review_scope or meta.get("review_scope") or "full"
+        if effective_scope not in ("full", "incremental"):
+            errors.append("review_scope must be full or incremental")
 
         round_value = _feature_round(meta)
         previous_hash = meta.get("previous_receipt_sha256")
@@ -1008,6 +1088,7 @@ def create_feature_receipt(feature_dir, repo, input_path, report, coverage_previ
             previous_hash = previous_hash or previous_value
             previous_value = None
         previous_artifact = None
+        prev_receipt_data = None
         if round_value == 1:
             if previous_hash is not None or previous_value is not None:
                 errors.append("round 1 must not reference previous receipt")
@@ -1036,6 +1117,101 @@ def create_feature_receipt(feature_dir, repo, input_path, report, coverage_previ
                     output_path.stem, round_value - 1, previous_hash[:8]))
                 archive.write_bytes(output_path.read_bytes())
                 previous_artifact = _artifact_record(archive)
+            if previous_artifact is not None:
+                try:
+                    prev_receipt_data = json.loads(Path(previous_artifact["path"]).read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    prev_receipt_data = None
+
+        inc_base = None
+        inc_diff_sha = None
+        inc_changed = None
+        if effective_scope == "incremental":
+            if round_value <= 1:
+                errors.append("incremental review requires round > 1")
+            inc_base = incremental_base or meta.get("incremental_base")
+            if not inc_base and isinstance(prev_receipt_data, dict):
+                inc_base = prev_receipt_data.get("head")
+            if not isinstance(inc_base, str) or not re.fullmatch(r"[0-9a-f]{40}", inc_base):
+                errors.append("incremental review requires a full Git OID incremental_base")
+            else:
+                ancestor = subprocess.run(
+                    ["git", "-C", str(repo), "merge-base", "--is-ancestor", inc_base, head],
+                    capture_output=True, text=True,
+                )
+                if ancestor.returncode != 0:
+                    errors.append("incremental_base is not an ancestor of candidate; full review is required")
+                else:
+                    inc_diff_sha = _feature_diff_sha(repo, inc_base, head)
+                    inc_changed = _changed_paths(repo, inc_base, head)
+
+        declared_coverage = meta.get("coverage")
+        preview_value = coverage_preview if coverage_preview is not None else (
+            meta.get("coverage_preview", meta.get("preview")))
+        if preview_value is None and isinstance(declared_coverage, dict):
+            preview_value = declared_coverage.get("preview")
+        preview_artifact = None
+        preview_entries = None
+        if preview_value is not None:
+            path_like = (isinstance(preview_value, (str, Path))
+                         or (isinstance(preview_value, dict) and "path" in preview_value))
+            if path_like:
+                preview_path = _feature_path(preview_value, feature_dir, input_path,
+                                             "coverage preview")
+                try:
+                    loaded_preview = json.loads(preview_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise ReceiptError("coverage preview is unreadable/invalid: %s" % exc)
+                preview_artifact = _artifact_record(preview_path)
+                preview_entries = _feature_preview_entries(loaded_preview)
+            else:
+                preview_entries = _feature_preview_entries(preview_value)
+        if isinstance(declared_coverage, dict) and "files" not in declared_coverage:
+            declared_coverage = None
+        if declared_coverage is not None:
+            coverage_entries = _feature_coverage_entries(declared_coverage)
+            if preview_entries is not None:
+                if effective_scope == "incremental":
+                    by_path = {e["path"]: e["status"] for e in coverage_entries}
+                    for pe in preview_entries:
+                        if by_path.get(pe["path"]) != pe["status"]:
+                            errors.append("coverage files do not match the coverage preview on %s" % pe["path"])
+                elif _feature_coverage_key(coverage_entries) != _feature_coverage_key(preview_entries):
+                    errors.append("coverage files do not match the coverage preview")
+        elif preview_entries is not None:
+            coverage_entries = list(preview_entries)
+        else:
+            default_paths = inc_changed if (effective_scope == "incremental" and inc_changed is not None) else changed
+            coverage_entries = [{"path": path, "status": "reviewed", "reason": ""}
+                                for path in default_paths]
+
+        if effective_scope == "incremental" and inc_changed is not None and isinstance(prev_receipt_data, dict):
+            prev_cov = {e["path"]: e for e in ((prev_receipt_data.get("coverage") or {}).get("files") or [])}
+            existing_paths = {e["path"] for e in coverage_entries}
+            inc_set = set(inc_changed)
+            prev_round = prev_receipt_data.get("round")
+            for path in changed:
+                if path in existing_paths or path in inc_set:
+                    continue
+                prior = prev_cov.get(path)
+                if prior is None:
+                    continue
+                if prior.get("status") in ("reviewed", "carried-over"):
+                    coverage_entries.append({
+                        "path": path,
+                        "status": "carried-over",
+                        "reason": "unchanged since round %s (%s)" % (prev_round, inc_base[:8]),
+                    })
+                elif prior.get("status") == "skipped":
+                    coverage_entries.append({
+                        "path": path,
+                        "status": "skipped",
+                        "reason": prior.get("reason", ""),
+                    })
+
+        coverage_entries = sorted(coverage_entries, key=lambda entry: entry["path"])
+        errors.extend(_feature_coverage_value_errors(
+            coverage_entries, changed, review_scope=effective_scope, incremental_changed=inc_changed))
 
         report_artifact = _artifact_record(_feature_path(report, feature_dir, input_path, "report"))
         process_path = _feature_process_path(meta, candidate, feature_dir, input_path)
@@ -1115,6 +1291,13 @@ def create_feature_receipt(feature_dir, repo, input_path, report, coverage_previ
             "artifacts": {"report": report_artifact, "process_check": process_artifact},
             "created_at": _now(),
         }
+        if effective_scope == "incremental":
+            receipt["review_scope"] = "incremental"
+            receipt["incremental_base"] = inc_base
+            receipt["incremental_diff_sha256"] = inc_diff_sha
+            receipt["carried_over_files"] = sum(entry["status"] == "carried-over" for entry in coverage_entries)
+        elif "review_scope" in meta or review_scope is not None:
+            receipt["review_scope"] = "full"
         if stacked:
             receipt["stack_base"] = {key: stacked.get(key) for key in (
                 "predecessor_scope", "predecessor_ref", "commit", "tree",
@@ -1166,6 +1349,8 @@ def main(argv=None) -> int:
     create_feature.add_argument("--report", required=True)
     create_feature.add_argument("--coverage-preview")
     create_feature.add_argument("--output")
+    create_feature.add_argument("--review-scope", choices=("full", "incremental"))
+    create_feature.add_argument("--incremental-base")
     validate_feature = sub.add_parser("validate-feature")
     validate_feature.add_argument("--feature-dir", required=True)
     validate_feature.add_argument("--repo", required=True)
@@ -1175,7 +1360,8 @@ def main(argv=None) -> int:
         if args.command == "create-feature":
             receipt, errors = create_feature_receipt(
                 args.feature_dir, args.repo, args.candidate, args.report,
-                coverage_preview=args.coverage_preview, output=args.output)
+                coverage_preview=args.coverage_preview, output=args.output,
+                review_scope=args.review_scope, incremental_base=args.incremental_base)
         else:
             path = Path(args.receipt).resolve()
             receipt = json.loads(path.read_text(encoding="utf-8"))

@@ -23,7 +23,7 @@ effective-effort: high
 从 shared/scripts 执行（路径按实际安装位置解析）：
 
 ```text
-python3 -I orca_review.py scope --candidate <candidate.json> --round <评审轮次> --worktree <集成工作区>
+python3 -I orca_review.py scope --candidate <candidate.json> --round <评审轮次> --worktree <集成工作区> [--review-scope incremental --incremental-base <上轮candidate>]
 ```
 
 将输出的唯一 `AGENT_DEV_REVIEW_SCOPE:` 行原样加入评审 task spec。scope 固定 role、feature、head、tree、base、轮次、工作区。正文仍须给全部票、验收计划与 /ai-review 指引。角色由原生 Task 的派发契约证明，不冒充 Antigravity 自带角色元数据。
@@ -35,7 +35,7 @@ python3 -I orca_review.py scope --candidate <candidate.json> --round <评审轮�
 报告写完且内容固定后执行：
 
 ```text
-python3 -I orca_review.py result --candidate <candidate.json> --round <同一轮次> --report <feature-review.md>
+python3 -I orca_review.py result --candidate <candidate.json> --round <同一轮次> --report <feature-review[-rN].md> [--review-scope incremental --incremental-base <上轮candidate>]
 ```
 
 worker 将输出的唯一 `AGENT_DEV_REVIEW_RESULT:` 行放入原生 worker_done 的 body（使用 body-file，不改变正文）。该行绑定报告哈希和 feature receipt 的 context digest。失败仍如实回报失败，不为了取回执改为 succeeded。评审结果有阻塞问题也应在报告中如实列出，项目门禁决定是否可交付。

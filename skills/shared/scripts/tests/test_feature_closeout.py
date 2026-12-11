@@ -1529,6 +1529,111 @@ baseline_ac:
         self.assertIn("test_delta", handoff)
         self.assertEqual(handoff["test_delta"]["net_files"], 0)
 
+    def test_rework_freeze_recommends_incremental_and_check_verify_inherits_prior_coverage(self):
+        # Round 1 freeze -> full recommendation (initial-round)
+        self.assertEqual(self.freeze().returncode, 0)
+        self.assertEqual(self.handoff["review_scope_recommendation"]["mode"], "full")
+        self.assertIn("initial-round", self.handoff["review_scope_recommendation"]["full_fallback_reasons"])
+
+        # Round 1 unified feature-review.md covers issue-001, receipt has open BLOCKER F-1
+        blocker = {"id": "F-1", "severity": "high", "status": "open",
+                   "location": "src/a.py:1", "message": "fix boundary", "closure": ""}
+        old_cand = self.candidate
+        self.write_feature_gate(findings=[])
+        integ = self.fdir / "integration"
+        r1_report = integ / "feature-review.md"
+        r1_report.write_text(
+            "# Feature Review Round 1\n\n## 需求覆盖核对\n\n"
+            "| # | 需求点 | 来源 | 票 | 判定 | 核对依据 |\n"
+            "|---|---|---|---|---|---|\n"
+            "| 1 | 初始功能 | tech-spec#3 | issue-001 | 已实现 | `src/a.py:run` `src/test_a.py` `verification-supervisor.json#DoD-1` |\n",
+            encoding="utf-8",
+        )
+        # Re-create round 1 receipt bound to r1_report with blocked verdict
+        r1_receipt_path = integ / "feature-review-receipt.json"
+        r1_input_path = integ / "feature-review-input.json"
+        r1_input = json.loads(r1_input_path.read_text(encoding="utf-8"))
+        r1_input["verdict"] = "blocked"
+        r1_input["findings"] = [blocker]
+        r1_input_path.write_text(json.dumps(r1_input), encoding="utf-8")
+        _, errs = rr.create_feature_receipt(
+            self.fdir, self.wt, r1_input_path,
+            report=r1_report, output=r1_receipt_path,
+        )
+        self.assertEqual(errs, [])
+        r1_sha = hashlib.sha256(r1_receipt_path.read_bytes()).hexdigest()
+
+        # Rework adds issue-002 closing F-1
+        (self.wt / "src" / "repair.py").write_text("fixed = True\n", encoding="utf-8")
+        sh(self.wt, "add", "src/repair.py")
+        sh(self.wt, "commit", "-qm", "fix F-1")
+        repair_commit = sh(self.wt, "rev-parse", "HEAD")
+        self.add_repair_issue("issue-002", ["F-1"], repair_commit, evidence=True)
+
+        # Round 2 freeze -> recommends incremental
+        res2 = self.freeze()
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        rec = self.handoff["review_scope_recommendation"]
+        self.assertEqual(rec["mode"], "incremental")
+        self.assertEqual(rec["incremental_base"], old_cand["candidate"])
+        self.assertEqual(rec["incremental_files"], ["src/repair.py"])
+        self.assertEqual(rec["affected_issues"], ["issue-002"])
+        self.assertEqual([f["id"] for f in rec["open_findings"]], ["F-1"])
+
+        # Round 2 incremental review writes feature-review-r2.md covering ONLY issue-002
+        (self.fdir / "impl" / "issue-002" / "verification-supervisor.json").write_text(
+            (self.fdir / "impl" / "issue-001" / "verification-supervisor.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        r2_report = integ / "feature-review-r2.md"
+        r2_report.write_text(
+            "# Feature Review Round 2 (Incremental)\n\n## 需求覆盖核对\n\n"
+            "| # | 需求点 | 来源 | 票 | 判定 | 核对依据 |\n"
+            "|---|---|---|---|---|---|\n"
+            "| 1 | 修复 F-1 边界 | tech-spec#3 | issue-002 | 已实现 | `src/repair.py:fixed` `src/test_a.py` `verification-supervisor.json#DoD-1` |\n",
+            encoding="utf-8",
+        )
+        r2_preview = integ / "ocr-preview-r2.json"
+        r2_preview.write_text(json.dumps({"files": [{"path": "src/repair.py", "status": "reviewed", "reason": ""}]}), encoding="utf-8")
+        closed = dict(blocker, status="closed", closure="fixed in src/repair.py")
+        r2_input = dict(self.candidate)
+        r2_input.update({
+            "reviewer": r1_input["reviewer"],
+            "verdict": "pass",
+            "findings": [closed],
+            "review_round": 2,
+            "previous_receipt_sha256": r1_sha,
+            "review_scope": "incremental",
+            "incremental_base": old_cand["candidate"],
+            "trust": "operator-attested",
+            "attestation": {"operator": "tester", "statement": "independent r2", "confirmed_at": "2026-12-11T00:00:00Z"},
+        })
+        (integ / "review-input-r2.json").write_text(json.dumps(r2_input), encoding="utf-8")
+        r2_receipt, errs2 = rr.create_feature_receipt(
+            self.fdir, self.wt, integ / "review-input-r2.json",
+            report=r2_report, coverage_preview=r2_preview, output=r1_receipt_path,
+        )
+        self.assertEqual(errs2, [])
+        self.assertEqual(r2_receipt["review_scope"], "incremental")
+
+        # Unified conformance check passes via incremental inheritance (issue-001 from r1 + issue-002 from r2)
+        if (integ / "conformance-feature.md").exists():
+            (integ / "conformance-feature.md").unlink()
+        rep = fc.Report()
+        fc._check_feature_conformance(rep, self.fdir, integ, self.wt, self.candidate)
+        self.assertFalse(rep.failed, rep.items)
+
+        # Changing tech-spec forces fallback to full
+        spec_path = next(self.fdir.glob("*tech-spec*.md"))
+        spec_path.write_text(spec_path.read_text(encoding="utf-8") + "\n<!-- updated -->\n", encoding="utf-8")
+        (self.wt / "src" / "repair.py").write_text("fixed = 2\n", encoding="utf-8")
+        sh(self.wt, "commit", "-qam", "spec change follow-up")
+        res3 = self.freeze()
+        self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
+        rec3 = self.handoff["review_scope_recommendation"]
+        self.assertEqual(rec3["mode"], "full")
+        self.assertTrue(any(r.startswith("inputs-changed:") for r in rec3["full_fallback_reasons"]), rec3)
+
 
 if __name__ == "__main__":
     unittest.main()

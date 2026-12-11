@@ -37,6 +37,9 @@ REPRO_DIRS = {
     ".git", "node_modules", ".venv", "venv", "__pycache__",
     ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache", "dist", "build",
     ".next", ".turbo", "coverage", "wheelhouse", "keyring", "package-cache",
+    "target", ".gradle", "vendor", ".tox", ".nuxt", ".svelte-kit", "out",
+    ".idea", ".vscode", ".claude", ".codex", ".cursor", "tmp", ".tmp",
+    ".parcel-cache", ".eslintcache", ".tsbuildinfo",
 }
 REPRO_FILES = {".DS_Store", ".coverage"}
 DEV_CACHE_DIRS = {
@@ -489,17 +492,27 @@ def _ticket_target(repo, ticket, config):
     return ticket_context.target_branch(data, ticket.get("fm") or {}, ticket["feature_dir"])
 
 
-def _expected_branch(ticket):
-    explicit = str((ticket.get("fm") or {}).get("branch") or "").strip()
-    if explicit:
-        return explicit
+def _canonical_branch(ticket):
     return "feat/%s-%s" % (artifact_scope.branch_key(ticket["feature_dir"], (ticket.get("fm") or {}).get("feature-slug")), ticket["id"])
 
 
-def _branch_matches(ticket, name):
-    if name == _expected_branch(ticket):
+def _expected_branch(ticket, local_branches=None):
+    explicit = str((ticket.get("fm") or {}).get("branch") or "").strip()
+    canonical = _canonical_branch(ticket)
+    if explicit:
+        if local_branches is None or explicit in local_branches or canonical not in local_branches:
+            return explicit
+    return canonical
+
+
+def _issue_id_in_text(issue_id, text):
+    return bool(re.search(r"(?:^|[^A-Za-z0-9])" + re.escape(issue_id) + r"(?:$|[^A-Za-z0-9])", text))
+
+
+def _branch_matches(ticket, name, local_branches=None):
+    if name == _expected_branch(ticket, local_branches) or name == _canonical_branch(ticket):
         return True
-    if ticket["id"] not in name:
+    if not _issue_id_in_text(ticket["id"], name):
         return False
     if artifact_scope.campaign_id(ticket["feature_dir"]):
         return False
@@ -748,10 +761,11 @@ def make_plan(repo, ticket=None, feature_dir=None, intent="close", operation_id=
         target_oid = None
         candidate = None
         if ticket is not None:
-            branch_names = [name for name in resources["local_branches"] if _branch_matches(ticket, name)]
+            branch_names = [name for name in resources["local_branches"]
+                            if _branch_matches(ticket, name, resources["local_branches"])]
             if len(branch_names) > 1:
                 raise CleanupError("票对应多个本地分支，拒绝猜测唯一资源")
-            branch = branch_names[0] if branch_names else _expected_branch(ticket)
+            branch = branch_names[0] if branch_names else _expected_branch(ticket, resources["local_branches"])
             plan["branch"] = branch
             target = _ticket_target(repo, ticket, config)
             plan["target_branch"] = target
@@ -772,9 +786,13 @@ def make_plan(repo, ticket=None, feature_dir=None, intent="close", operation_id=
             worktrees = [item for item in resources["worktrees"] if item.get("branch_name") == branch]
             if len(worktrees) > 1:
                 raise CleanupError("同一票分支登记了多个 worktree，拒绝猜测")
+            expected_wt = str(artifact_scope.worktree_path(repo, ticket["feature_dir"], ticket["id"]).resolve())
+            is_campaign = bool(artifact_scope.campaign_id(ticket["feature_dir"]))
             ambiguous = [item for item in resources["worktrees"]
                          if item["branchless"] and not item["main"]
-                         and (ticket["id"] in item["path"] or item["path"] == str(Path(worktrees[0]["path"]) if worktrees else ""))]
+                         and (item["path"] == expected_wt
+                              or (worktrees and item["path"] == str(Path(worktrees[0]["path"])))
+                              or (not is_campaign and _issue_id_in_text(ticket["id"], item["path"])))]
             if ambiguous:
                 raise CleanupError("detached/branchless worktree 不能按票号猜测归属；仅 reconcile 可按 journal 恢复")
             remote_only = [] if local else [item for item in resources["remote_branches"].values()
@@ -1543,7 +1561,10 @@ def apply_operation(repo, operation_id, confirm):
             subject = auth["subject"]
             if subject["kind"] == "issue":
                 import progress
-                ticket = progress.find_ticket(repo, subject["id"], subject.get("key"))
+                ticket = (progress.find_ticket(repo, subject["issue_path"], subject.get("key"))
+                          if subject.get("issue_path") else None)
+                if not ticket:
+                    ticket = progress.find_ticket(repo, subject["id"], subject.get("key"))
                 if not ticket:
                     raise StaleOperation("授权票已不存在或不唯一")
                 rebuilt = make_plan(repo, ticket=ticket, intent=auth["intent"],

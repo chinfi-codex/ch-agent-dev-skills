@@ -28,6 +28,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
@@ -831,6 +832,24 @@ def _verify_ticket_merge(context, target, target_before, merge_commit, *, expect
 
 
 
+def _release_ticket_identity(root: Path, context, issue: Path) -> dict:
+    """Build exact canonical ticket dict matching progress.load_issues."""
+    fdir = (root / context["feature_dir"]).resolve()
+    fm = _issue_frontmatter(issue)
+    iid = context["issue_id"]
+    key = artifact_scope.scope_key(fdir) + "/" + issue.stem if artifact_scope.campaign_id(fdir) else issue.stem
+    return {
+        "id": iid,
+        "key": key,
+        "issue_path": str(issue.resolve()),
+        "title": str(fm.get("title") or iid),
+        "status": str(fm.get("status") or "merged"),
+        "feature": artifact_scope.scope_key(fdir),
+        "feature_dir": str(fdir),
+        "fm": fm,
+    }
+
+
 def _release_ticket_worktree(root: Path, context, issue) -> dict:
     """After `merged`, salvage .logs etc. and remove the ticket worktree; branch stays.
 
@@ -847,33 +866,35 @@ def _release_ticket_worktree(root: Path, context, issue) -> dict:
             return {"status": "skipped",
                     "reason": "no registered worktree (sandbox host or already released)"}
         progress = _module("progress")
-        fdir = (root / context["feature_dir"]).resolve()
-        ticket = None
-        # Resolve exact ticket within this campaign directory first (avoids
-        # multi-campaign issue-001 ambiguity across sibling campaigns).
-        if hasattr(progress, "scan_tickets"):
-            for item in progress.scan_tickets(root):
-                path = item.get("path")
-                if path and Path(path).resolve() == Path(issue).resolve():
-                    ticket = item
-                    break
+        issue_path = Path(issue).resolve()
+        ticket = progress.find_ticket(root, str(issue_path))
         if ticket is None:
-            ticket = progress.find_ticket(root, str(issue)) or progress.find_ticket(root, context["issue_id"])
-        if not ticket:
-            return {"status": "blocked", "reason": "ticket not uniquely resolvable for release"}
+            ticket = _release_ticket_identity(root, context, issue_path)
         pc = _module("progress_cleanup")
-        plan = pc.make_plan(repo=root, ticket=ticket, intent="release-worktree")
-        if plan.get("state") == "nothing-to-release":
-            return {"status": "skipped", "reason": plan.get("reason")}
-        if not plan.get("eligible"):
-            return {"status": "blocked", "reason": plan.get("reason") or plan.get("error")}
-        result = pc.apply_operation(root, plan["operation_id"], plan["confirm"])
-        return {"status": "released" if result.get("ok") and result.get("worktree_removed")
-                else result.get("state", "needs-attention"),
-                "operation_id": plan["operation_id"], "state": result.get("state"),
-                "branch_retained": result.get("branch_retained"),
-                "salvage_dir": result.get("salvage_dir"),
-                "warnings": result.get("warnings") or []}
+        last_error = None
+        for attempt in range(3):
+            plan = pc.make_plan(repo=root, ticket=ticket, intent="release-worktree")
+            if plan.get("state") == "nothing-to-release":
+                return {"status": "skipped", "reason": plan.get("reason")}
+            if not plan.get("eligible"):
+                return {"status": "blocked", "reason": plan.get("reason") or plan.get("error")}
+            try:
+                result = pc.apply_operation(root, plan["operation_id"], plan["confirm"])
+                return {"status": "released" if result.get("ok") and result.get("worktree_removed")
+                        else result.get("state", "needs-attention"),
+                        "operation_id": plan["operation_id"], "state": result.get("state"),
+                        "branch_retained": result.get("branch_retained"),
+                        "salvage_dir": result.get("salvage_dir"),
+                        "warnings": result.get("warnings") or []}
+            except pc.StaleOperation as exc:
+                last_error = exc
+            except pc.CleanupError as exc:
+                if getattr(exc, "code", None) != "conflict":
+                    raise
+                last_error = exc
+            if attempt < 2:
+                time.sleep(0.2 * (attempt + 1))
+        return {"status": "failed", "reason": str(last_error)}
     except Exception as exc:  # release is post-transaction; never fail the merge
         return {"status": "failed", "reason": str(exc)}
 
@@ -1829,6 +1850,15 @@ def main(argv=None):
             print(json.dumps(shown, ensure_ascii=False, sort_keys=True, indent=2, default=str))
         else:
             print(json.dumps(shown, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str))
+        release_info = result.get("release") if isinstance(result, dict) else None
+        if isinstance(release_info, dict) and release_info.get("status") not in (None, "released", "skipped"):
+            reason = release_info.get("reason") or "; ".join(release_info.get("warnings") or []) or release_info.get("state")
+            print(
+                "delivery: warning: ticket merged, but worktree release %s (%s); "
+                "recover via progress.py reconcile --kind cleanup --apply"
+                % (release_info.get("status"), reason),
+                file=sys.stderr,
+            )
         return 0
     except (DeliveryError, ValueError, OSError, subprocess.SubprocessError) as exc:
         print("delivery: %s" % exc, file=sys.stderr)

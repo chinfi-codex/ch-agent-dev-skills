@@ -30,6 +30,14 @@
     "total_files": {"type": "integer", "minimum": 0},
     "reviewed_files": {"type": "integer", "minimum": 0},
     "skipped_files": {"type": "integer", "minimum": 0},
+    "carried_over_files": {"type": "integer", "minimum": 0},
+    "review_scope": {"enum": ["full", "incremental"]},
+    "incremental_base": {
+      "anyOf": [{"type": "null"}, {"type": "string", "format": "git-sha"}]
+    },
+    "incremental_diff_sha256": {
+      "anyOf": [{"type": "null"}, {"type": "string", "format": "sha256"}]
+    },
     "coverage": {
       "type": "object",
       "additionalProperties": false,
@@ -135,7 +143,7 @@
       "required": ["path", "status", "reason"],
       "properties": {
         "path": {"type": "string", "minLength": 1},
-        "status": {"enum": ["reviewed", "skipped"]},
+        "status": {"enum": ["reviewed", "skipped", "carried-over"]},
         "reason": {"type": "string"}
       }
     },
@@ -182,7 +190,11 @@
         "main_head": {"type": "string", "format": "git-sha"},
         "issue": {"type": "string", "minLength": 1},
         "report_sha256": {"type": "string", "format": "sha256"},
-        "context_digest": {"type": "string", "format": "sha256"}
+        "context_digest": {"type": "string", "format": "sha256"},
+        "review_scope": {"enum": ["full", "incremental"]},
+        "incremental_base": {
+          "anyOf": [{"type": "null"}, {"type": "string", "format": "git-sha"}]
+        }
       }
     },
     "finding": {

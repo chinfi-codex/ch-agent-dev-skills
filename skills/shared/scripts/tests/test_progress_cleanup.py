@@ -742,5 +742,51 @@ integration-runtime:
         self.assertEqual(applied.returncode, 0, applied.stderr + applied.stdout)
         self.assertEqual(json.loads(applied.stdout)["state"], "completed")
 
+    def test_release_worktree_avoids_prefix_and_cross_campaign_false_blocks(self):
+        # 1) Legacy issue-001 must not collide with feat/slug-issue-001a
+        branch, wt, _, _ = self.merged_worktree()
+        oid = self.git("rev-parse", "main").stdout.strip()
+        self.git("update-ref", "refs/heads/feat/slug-issue-001a", oid)
+        plan = self.plan(status="merged", intent="release-worktree")
+        self.assertTrue(plan["eligible"], plan.get("reason"))
+        self.assertEqual(plan["branch"], branch)
+
+        # 2) Same filename stem in a sibling legacy feature must not break apply_operation
+        sibling = self.repo / "dev" / "features" / "other" / "sib"
+        (sibling / "issues").mkdir(parents=True, exist_ok=True)
+        (sibling / "issues" / "issue-001-sample.md").write_text(
+            "---\nissue-id: issue-001\nfeature-slug: sib\nstatus: merged\n---\n# sib\n",
+            encoding="utf-8",
+        )
+        result = self.apply(plan)
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(wt.exists())
+
+        # 3) Campaign release-worktree must not be blocked by detached worktree in another campaign
+        camp_a = self.repo / "dev" / "features" / "mod" / "feat" / "campaigns" / "camp-a"
+        (camp_a / "issues").mkdir(parents=True, exist_ok=True)
+        camp_issue = camp_a / "issues" / "issue-001-a.md"
+        camp_issue.write_text(
+            "---\nissue-id: issue-001\nfeature-slug: feat\ncampaign-id: camp-a\nstatus: merged\n---\n# a\n",
+            encoding="utf-8",
+        )
+        integ_branch = "feat/mod/feat/camp-a"
+        self.git("branch", integ_branch, "main")
+        camp_branch = "feat/mod/feat/camp-a-issue-001"
+        camp_wt = self.repo / ".worktrees" / "mod" / "feat" / "camp-a" / "issue-001"
+        self.git("worktree", "add", "-q", "-b", camp_branch, str(camp_wt), integ_branch)
+        os.symlink(os.path.relpath(self.repo / "dev", camp_wt), camp_wt / "dev")
+        # Stale detached worktree in sibling campaign camp-b with same issue-001 name
+        stale_wt = self.repo / ".worktrees" / "mod" / "feat" / "camp-b" / "issue-001"
+        self.git("worktree", "add", "-q", "--detach", str(stale_wt), "main")
+        ticket = progress.find_ticket(self.repo, str(camp_issue))
+        self.assertIsNotNone(ticket)
+        camp_plan = pc.make_plan(self.repo, ticket=ticket, intent="release-worktree")
+        self.assertTrue(camp_plan["eligible"], camp_plan.get("reason"))
+        camp_res = pc.apply_operation(self.repo, camp_plan["operation_id"], camp_plan["confirm"])
+        self.assertTrue(camp_res["ok"], camp_res)
+        self.assertFalse(camp_wt.exists())
+        self.assertTrue(stale_wt.exists())
+
 if __name__ == "__main__":
     unittest.main()

@@ -112,3 +112,21 @@ class OrcaReviewTest(unittest.TestCase):
             self.assertTrue(orca_review.resource_blockers(['/tmp/probe']))
         with patch.object(orca_review, 'query', side_effect=ValueError('offline')):
             self.assertTrue(orca_review.resource_blockers(['/tmp/probe']))
+
+    def test_incremental_scope_and_result_binding_must_match(self):
+        inc_base = 'a' * 40
+        inc_binding = dict(self.binding, round=2, review_scope='incremental', incremental_base=inc_base)
+        self.task['spec'] = 'AGENT_DEV_REVIEW_SCOPE:' + json.dumps(dict(inc_binding, role='review', worktree='/tmp/probe'))
+        self.task['result'] = json.dumps({'provenance': 'worker_report', 'outcome': 'succeeded',
+                                          'reportedBy': 'handle', 'completedBy': 'handle',
+                                          'body': 'AGENT_DEV_REVIEW_RESULT:' + json.dumps(inc_binding)})
+        record = orca_review.read(self.identity, fixture())
+        self.assertEqual(record['review']['review_scope'], 'incremental')
+        self.assertEqual(record['review']['incremental_base'], inc_base)
+
+        bad_binding = dict(inc_binding, incremental_base='b' * 40)
+        self.task['result'] = json.dumps({'provenance': 'worker_report', 'outcome': 'succeeded',
+                                          'reportedBy': 'handle', 'completedBy': 'handle',
+                                          'body': 'AGENT_DEV_REVIEW_RESULT:' + json.dumps(bad_binding)})
+        with self.assertRaisesRegex(ValueError, 'incremental_base'):
+            orca_review.read(self.identity, fixture())

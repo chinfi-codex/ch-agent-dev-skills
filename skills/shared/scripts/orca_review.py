@@ -79,6 +79,11 @@ def _read(reviewer, config):
     for key in ('head', 'tree', 'feature', 'round', 'main_head'):
         if not spec.get(key) or spec[key] != binding.get(key):
             raise ValueError('Orca frozen scope mismatch: ' + key)
+    if spec.get('review_scope') or binding.get('review_scope'):
+        if spec.get('review_scope') != binding.get('review_scope'):
+            raise ValueError('Orca frozen scope mismatch: review_scope')
+        if spec.get('incremental_base') != binding.get('incremental_base'):
+            raise ValueError('Orca frozen scope mismatch: incremental_base')
     if not binding.get('report_sha256'):
         raise ValueError('Orca report hash missing')
     from host_adapters import _review_binding
@@ -119,17 +124,34 @@ def main():
     parser.add_argument('--round', type=int, default=1)
     parser.add_argument('--report', type=Path)
     parser.add_argument('--worktree', type=Path)
+    parser.add_argument('--review-scope', choices=('full', 'incremental'), default='full')
+    parser.add_argument('--incremental-base')
     args = parser.parse_args()
     candidate = json.loads(args.candidate.read_text())
+    incremental_base = args.incremental_base
+    if args.review_scope == 'incremental' and not incremental_base:
+        handoff_path = args.candidate.parent / 'review-handoff.json'
+        if handoff_path.is_file():
+            handoff = json.loads(handoff_path.read_text())
+            rec = handoff.get('review_scope_recommendation') or {}
+            incremental_base = rec.get('incremental_base') or (handoff.get('previous') or {}).get('candidate')
+        if not incremental_base:
+            parser.error('incremental review-scope requires --incremental-base or sibling review-handoff.json')
     value = {'feature': candidate['feature'], 'head': candidate['candidate'],
              'tree': candidate['candidate_tree'], 'base': candidate.get('review_base', candidate['main_head']),
              'round': args.round}
+    if args.review_scope == 'incremental':
+        value['review_scope'] = 'incremental'
+        value['incremental_base'] = incremental_base
     if args.action == 'scope':
         if args.worktree is None:
             parser.error('scope requires --worktree')
         marker_value = {'role': 'review', 'feature': value['feature'], 'head': value['head'],
                         'tree': value['tree'], 'main_head': value['base'], 'round': value['round'],
                         'worktree': str(args.worktree.resolve())}
+        if args.review_scope == 'incremental':
+            marker_value['review_scope'] = 'incremental'
+            marker_value['incremental_base'] = incremental_base
         prefix = 'AGENT_DEV_REVIEW_SCOPE:'
     else:
         if args.report is None:

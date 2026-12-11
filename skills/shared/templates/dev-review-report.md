@@ -8,6 +8,7 @@
 | 固定 base / merge base | `<review_base>` / `<candidate.merge_base>` |
 | 候选 HEAD / tree | `<candidate.candidate>` / `<candidate.candidate_tree>` |
 | diff / plan 哈希 | `<diff_sha256>` / `<candidate.acceptance_plan.sha256>` |
+| 评审范围 | `full`（`review_base..candidate`） / `incremental`（`incremental_base..candidate`，未改文件 `carried-over` 继承自上轮） |
 | 评审引擎与模式 | open-code-review（ocr），`delegate` / `local` / `ci` |
 | 全部实现者 | `<issue → host:session/agent>` |
 | 评审者与信任级别 | `<host:session/agent>`；`host-verified` / `session-isolated` / `operator-attested`；回执 `integration/[round/]feature-review-receipt.json` |
@@ -18,7 +19,8 @@
 ```yaml
 total_files: N
 reviewed_files: N
-skipped_files: N     # 每个附原因
+skipped_files: N       # 每个附原因
+carried_over_files: 0  # 仅 incremental 复审轮：未改动文件沿用上轮覆盖
 coverage_rate: N%
 ```
 

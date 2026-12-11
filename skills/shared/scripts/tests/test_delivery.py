@@ -391,6 +391,40 @@ cases:
         events = [json.loads(line) for line in (self.fdir / "progress.jsonl").read_text().splitlines()]
         self.assertEqual(sum(e.get("event") == "close-clean" for e in events), 0)
 
+    def test_merge_release_retries_transient_lock_conflict_and_warns_cli_on_block(self):
+        self.prepare()
+        import progress_cleanup as pc
+        real_apply = pc.apply_operation
+        calls = {"n": 0}
+
+        def flaky_apply(repo, op_id, confirm):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise pc.CleanupError("另一清理/恢复操作持有仓库锁", code="conflict")
+            return real_apply(repo, op_id, confirm)
+
+        with mock.patch.object(pc, "apply_operation", side_effect=flaky_apply), \
+             mock.patch("delivery.time.sleep"):
+            result = self.merge()
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(result["release"]["status"], "released")
+        self.assertFalse(self.source.exists())
+
+    def test_merge_cli_emits_stderr_warning_when_release_blocked(self):
+        self.prepare()
+        import io
+        import contextlib
+        buf_out, buf_err = io.StringIO(), io.StringIO()
+        with mock.patch.object(delivery, "_run_ticket_gate",
+                               return_value={"head": self.context["source_head"]}), \
+             mock.patch.object(delivery, "_release_ticket_worktree",
+                               return_value={"status": "blocked", "reason": "simulated lock"}), \
+             contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+            code = delivery.main(["merge", "--context", str(self.context_path)])
+        self.assertEqual(code, 0, buf_err.getvalue())
+        self.assertIn("worktree release blocked", buf_err.getvalue())
+        self.assertEqual(json.loads(buf_out.getvalue())["release"]["status"], "blocked")
+
     def test_merge_replay_after_accepted_finalize_is_idempotent(self):
         self.prepare()
         result = self.merge()

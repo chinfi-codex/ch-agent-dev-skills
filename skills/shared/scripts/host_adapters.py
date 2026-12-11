@@ -276,6 +276,7 @@ def _review_binding(*values):
     keys = (
         "review_id", "round", "issue", "feature", "head", "tree",
         "report_sha256", "context_digest", "repo", "worktree", "stack_base",
+        "review_scope", "incremental_base",
     )
     result = {}
     for value in values:

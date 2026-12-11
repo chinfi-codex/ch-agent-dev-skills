@@ -981,7 +981,8 @@ def _previous_candidate(old: dict):
         raise InputError("old candidate.issues 非法")
     return {
         "candidate": old["candidate"], "candidate_tree": old["candidate_tree"],
-        "main_head": old["main_head"], "plan_sha256": plan_sha,
+        "main_head": old["main_head"], "review_base": _review_base(old),
+        "plan_sha256": plan_sha,
         "issues": copy.deepcopy(issues),
     }
 
@@ -1091,6 +1092,46 @@ def _input_changes(current, previous):
             for key, value in current.items()}
 
 
+def _review_scope_recommendation(repo: Path, cand: dict, previous, input_changes: dict,
+                                 changes, findings: list) -> dict:
+    """Deterministically decide whether rework round can run incremental review or must fall back to full."""
+    reasons = []
+    if previous is None:
+        reasons.append("initial-round")
+    else:
+        if not previous.get("receipt"):
+            reasons.append("missing-previous-receipt")
+        if previous.get("main_head") != cand.get("main_head"):
+            reasons.append("main-head-changed")
+        prev_review_base = previous.get("review_base") or previous.get("main_head")
+        if prev_review_base != _review_base(cand):
+            reasons.append("review-base-changed")
+        changed_inputs = sorted(k for k in ("spec", "plan", "config") if input_changes.get(k) != "unchanged")
+        if changed_inputs:
+            reasons.append("inputs-changed:" + ",".join(changed_inputs))
+        if not subprocess_run_ancestor(repo, previous["candidate"], cand["candidate"]):
+            reasons.append("non-ancestor-candidate")
+        if (changes or {}).get("removed"):
+            reasons.append("tickets-removed")
+        if not ((previous.get("incremental_diff") or {}).get("files") or []):
+            reasons.append("empty-incremental-diff")
+    mode = "incremental" if not reasons else "full"
+    open_findings = [copy.deepcopy(f) for f in findings
+                     if f.get("severity") in ("critical", "high") and f.get("status") != "closed"]
+    affected_issues = sorted(
+        set((changes or {}).get("added") or [])
+        | {str(item.get("id")) for item in (changes or {}).get("changed") or [] if item.get("id")}
+    )
+    return {
+        "mode": mode,
+        "incremental_base": previous["candidate"] if mode == "incremental" else None,
+        "incremental_files": list((previous.get("incremental_diff") or {}).get("files") or []) if previous else [],
+        "open_findings": open_findings,
+        "affected_issues": affected_issues,
+        "full_fallback_reasons": reasons,
+    }
+
+
 def build_review_handoff(fdir: Path, repo: Path, integ: Path, old: dict,
                          old_handoff: dict, cand: dict) -> dict:
     """Build deterministic review-location material; never a review verdict."""
@@ -1139,6 +1180,7 @@ def build_review_handoff(fdir: Path, repo: Path, integ: Path, old: dict,
             input_changes = _input_changes(current_inputs, {"inputs": old_handoff["inputs"]})
     else:
         input_changes = _input_changes(current_inputs, previous)
+    recommendation = _review_scope_recommendation(repo, cand, previous, input_changes, changes, findings)
     return {
         "schema": REVIEW_HANDOFF_SCHEMA,
         "purpose": "review-location-only",
@@ -1156,6 +1198,7 @@ def build_review_handoff(fdir: Path, repo: Path, integ: Path, old: dict,
         "previous": previous,
         "repairs": repairs,
         "closure_rows": closure_rows,
+        "review_scope_recommendation": recommendation,
         "test_delta": (cand.get("test_hygiene") or {}).get("test_delta"),
         "test_disposition": (cand.get("test_hygiene") or {}).get("test_disposition") or [],
     }
@@ -1860,6 +1903,44 @@ def _coverage_table_rows(text: str):
     return []
 
 
+def _previous_covered_issues(integ: Path, receipt: dict, wanted: set) -> set:
+    """Collect issues already verified as 已实现 from hash-bound prior review reports in the chain."""
+    covered = set()
+    visited = set()
+    current = receipt
+    base = receipt.get("base")
+    plan_sha = receipt.get("plan_sha256")
+    feature = receipt.get("feature")
+    while isinstance(current, dict) and current.get("review_scope") == "incremental":
+        prev_meta = current.get("previous_receipt")
+        if not isinstance(prev_meta, dict) or not prev_meta.get("path"):
+            break
+        raw = Path(prev_meta["path"])
+        prev_path = raw if raw.is_absolute() else (integ / raw)
+        prev_path = prev_path.resolve()
+        if str(prev_path) in visited or not prev_path.is_file():
+            break
+        visited.add(str(prev_path))
+        if prev_meta.get("sha256") and sha256_file(prev_path) != prev_meta["sha256"]:
+            break
+        prev = load_json(prev_path)
+        if (prev.get("base") != base or prev.get("plan_sha256") != plan_sha
+                or prev.get("feature") != feature):
+            break
+        report_meta = (prev.get("artifacts") or {}).get("report")
+        if isinstance(report_meta, dict) and report_meta.get("path") and report_meta.get("sha256"):
+            rraw = Path(report_meta["path"])
+            rpath = rraw if rraw.is_absolute() else (prev_path.parent / rraw)
+            if rpath.is_file() and sha256_file(rpath) == report_meta["sha256"]:
+                for row in _coverage_table_rows(rpath.read_text(encoding="utf-8")):
+                    if len(row) >= 6:
+                        _, _, _, iid, decision, _ = row[:6]
+                        if iid in wanted and decision == "已实现":
+                            covered.add(iid)
+        current = prev
+    return covered
+
+
 def _conformance_satisfied_for_report(integ: Path, cand: dict, conformance: dict, review: dict) -> bool:
     if conformance.get("verdict") == "conform":
         return True
@@ -1868,6 +1949,10 @@ def _conformance_satisfied_for_report(integ: Path, cand: dict, conformance: dict
     report_path = _unified_review_report_path(integ)
     if report_path is not None and _coverage_table_rows(report_path.read_text(encoding="utf-8")):
         return True
+    if review.get("review_scope") == "incremental":
+        wanted = {str(item.get("id")) for item in cand.get("issues") or []}
+        if wanted and _previous_covered_issues(integ, review, wanted) >= wanted:
+            return True
     return False
 
 
@@ -2246,8 +2331,14 @@ def _check_confirmation(rep: Report, integ: Path, cand: dict):
             rep.add("confirmation", "FAIL", f"merge-main 不包含 {forbidden} 授权")
 
 
-def _validate_coverage_rows(rep: Report, rows, wanted: set, fdir: Path, repo: Path):
+def _validate_coverage_rows(rep: Report, rows, wanted: set, fdir: Path, repo: Path,
+                            inherited_issues: Optional[set] = None,
+                            required_current_issues: Optional[set] = None):
+    inherited = set(inherited_issues or ())
+    required_now = set(required_current_issues or ())
     if not rows:
+        if inherited >= wanted and not required_now:
+            return
         rep.add("conformance-coverage", "FAIL", "Feature 级覆盖核对表为空；只有 YAML verdict 不能通过")
         return
     numbers = []
@@ -2274,7 +2365,10 @@ def _validate_coverage_rows(rep: Report, rows, wanted: set, fdir: Path, repo: Pa
             rep.add("conformance-coverage", "FAIL", f"feature coverage {number} 证据无效：{problem}")
     if numbers and numbers != list(range(1, len(rows) + 1)):
         rep.add("conformance-coverage", "FAIL", "feature coverage 编号必须连续且唯一")
-    missing_issues = wanted - covered_issues
+    missing_current = required_now - covered_issues
+    if missing_current:
+        rep.add("conformance-coverage", "FAIL", "增量复审覆盖表未核验本轮新增/改动票：" + ", ".join(sorted(missing_current)))
+    missing_issues = wanted - (covered_issues | inherited)
     if missing_issues:
         rep.add("conformance-coverage", "FAIL", "feature coverage 未覆盖全部 candidate 票：" + ", ".join(sorted(missing_issues)))
 
@@ -2290,6 +2384,17 @@ def _check_feature_conformance(rep: Report, fdir: Path, integ: Path, repo: Path,
         review_receipt = load_json(integ / FEATURE_REVIEW_RECEIPT)
         if review_path is not None and review_receipt.get("verdict") in ("pass", "pass-with-notes"):
             rows = _coverage_table_rows(review_path.read_text(encoding="utf-8"))
+            if review_receipt.get("review_scope") == "incremental":
+                inherited = _previous_covered_issues(integ, review_receipt, wanted)
+                handoff = load_json(integ / REVIEW_HANDOFF)
+                rec = handoff.get("review_scope_recommendation") if handoff.get("candidate") == cand.get("candidate") else None
+                affected = set((rec or {}).get("affected_issues") or ()) & wanted
+                required_now = (wanted - inherited) | affected
+                if rows or (inherited >= wanted and not required_now):
+                    _validate_coverage_rows(rep, rows, wanted, fdir, repo,
+                                            inherited_issues=inherited,
+                                            required_current_issues=required_now)
+                    return
             if rows:
                 _validate_coverage_rows(rep, rows, wanted, fdir, repo)
                 return

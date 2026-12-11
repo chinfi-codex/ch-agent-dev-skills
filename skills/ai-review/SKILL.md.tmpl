@@ -51,46 +51,57 @@ allowed-tools:
 
 1. 只接受 `integration/[round/]candidate.json`，校验 `candidate` / `candidate_tree` / `merge_base`、`acceptance-plan.yaml` SHA256 与集成 worktree 干净且与候选一致；若候选已前进或不干净，停止并要求重新 freeze。
 2. 运行 `agents_config.py validate` 与 dispatch 角色检查；确认评审者独立于主会话与**所有票** implementer（任一 session/agent 相同即拒）。
-3. **复审增量聚焦**：若同目录存在 `review-handoff.json`，读取候选增量、上轮 findings 与修复票提交，优先核验闭合项与修复引入的回归（仍须确认整份候选无新 BLOCKER，不盲继承旧通过结论）。
+3. **判定本轮评审范围（`full` vs `incremental`）**：读取同目录 `review-handoff.json` 的 `review_scope_recommendation`：
+   - 首轮（`round == 1`）或 `mode == "full"`（如 `main_head` 前进、`spec/plan/config` 变更、缺少上轮 receipt 等）：执行**全量评审**（`review_base..candidate`）。
+   - 回修轮（`round > 1` 且 `mode == "incremental"`）：默认执行**受控增量复审**（`incremental_base..candidate`，其中 `incremental_base = previous.candidate`），聚焦上轮 open BLOCKER 闭环、修复票增量文件与受影响接缝；仅当改动触及核心契约或跨模块公共面时，评审员可主动升级为 `full`（禁止将 `full` 降级为 `incremental`）。
 4. 评审临时产物（OCR preview/rules/local JSON）只写主工作区 `integration/[round/]` 或临时目录，绝不写入集成 worktree。
 
-## Step 1：独立装载背景与反向枚举需求
+## Step 1：独立装载背景与需求清单
 
-1. 读 feature 目录全部非 deferred 票、tech-spec（尤其 §3.2 架构边界、§3.6 承重决策、§4 约束与假设、§5 测试策略）、PRD / change-request 全部 AC、`acceptance-plan.yaml`、`GLOSSARY.md`、`docs/ARCHITECTURE.md`（存在规则变更时读 `docs/ARCH-CHECK.json`）及 `./docs/EXPERIENCE.md`「开发阶段经验」命中规则。
-2. **反向枚举（先于读 impl-log）**：先不看各票 impl-log，从 PRD / change-request 全部 AC 与 tech-spec 行为点独立列出应交付需求清单，避免被实现方叙事带偏；再对照代码与 `verification-supervisor.json` 核验。
-3. 缺少唯一 feature 或关键输入时，返回未持久化 human-decision 请求，不伪造报告。
+- **全量（`full`）**：
+  1. 读 feature 目录全部非 deferred 票、tech-spec（尤其 §3.2 架构边界、§3.6 承重决策、§4 约束与假设、§5 测试策略）、PRD / change-request 全部 AC、`acceptance-plan.yaml`、`GLOSSARY.md`、`docs/ARCHITECTURE.md`（存在规则变更时读 `docs/ARCH-CHECK.json`）及 `./docs/EXPERIENCE.md`「开发阶段经验」命中规则。
+  2. **反向枚举（先于读 impl-log）**：先不看各票 impl-log，从 PRD / change-request 全部 AC 与 tech-spec 行为点独立列出应交付需求清单，避免被实现方叙事带偏；再对照代码与 `verification-supervisor.json` 核验。
+- **增量复审（`incremental`）**：
+  1. 读取 `review-handoff.json`（`open_findings`、`repairs`、`closure_rows`、`incremental_files`、`affected_issues`）与上轮评审报告/回执；仅按需读取新增修复票、受影响的 spec 节/AC 与接缝模块源码，不重读未改动老票全文。
+  2. 独立核验每条上轮未闭环 BLOCKER 是否真正在代码中修复且无回归，同时对照新增修复票与受影响 AC 核对实现。
+- 缺少唯一 feature 或关键输入时，返回未持久化 human-decision 请求，不伪造报告。
 
-## Step 2：按模式执行全量 Diff 评审
+## Step 2：按模式执行 Diff 评审（全量或增量）
 
-- **delegate（默认）**：运行 `ocr delegate preview --from <review_base> --to <candidate> --format json` 与 `ocr delegate rule --format json <paths...>`；逐文件评审 diff（每个文件须记为 `reviewed` 或带原因 `skipped`），跨票接口、共享状态、顺序依赖与重复实现整体研判；首轮一次列全 BLOCKER。
-- **local**：`ocr review --from <review_base> --to <candidate> --background-file <PRD/spec> --format json --output <主工作区 ocr-feature-result.json>`。
+令 `diff_from = review_base`（`full` 模式）或 `incremental_base`（`incremental` 模式）：
+- **delegate（默认）**：运行 `ocr delegate preview --from <diff_from> --to <candidate> --format json` 与 `ocr delegate rule --format json <paths...>`；逐文件评审 diff（每个文件须记为 `reviewed` 或带原因 `skipped`）。`incremental` 模式下只需评审 `incremental_base..candidate` 改动文件及主动扩展核查的受影响接缝文件，未改动文件由 `review_receipt.py` 从 `previous_receipt` 自动继承为 `carried-over`；首轮一次列全 BLOCKER。
+- **local**：`ocr review --from <diff_from> --to <candidate> --background-file <PRD/spec> --format json --output <主工作区 ocr-feature-result.json>`。
 - **ci**：读取 provider CI artifact `.ocr/ocr-result.json` 与 MR discussions。
 
-## Step 3：整需求语义与反向覆盖核对
+## Step 3：语义与反向覆盖核对
 
 不重复票级门禁机械检查，聚焦跨票语义与正确性：
-- **反向需求覆盖（合并原 conformance）**：将 Step 1 枚举的每个 AC 与核心行为点逐条核对 candidate 代码、测试与 `verification-supervisor.json#DoD`，写入报告 `## 需求覆盖核对` 表（6 列：`# | 需求点 | 来源 | 票 | 判定 | 核对依据`），覆盖全部候选票，不得留空或无有效证据指针。`未实现` 或 `语义偏差` 记为 BLOCKER。
+- **反向需求覆盖（合并原 conformance）**：
+  - `full` 模式：将 Step 1 枚举的每个 AC 与核心行为点逐条核对 candidate 代码、测试与 `verification-supervisor.json#DoD`，写入报告 `## 需求覆盖核对` 表（6 列：`# | 需求点 | 来源 | 票 | 判定 | 核对依据`），覆盖全部候选票。
+  - `incremental` 模式：在 `## 需求覆盖核对` 表中核验**本轮新增/变更的修复票及受影响 AC/需求点**（未改动老票沿用上轮已通过报告的覆盖链），并在 findings 中逐条关闭上轮所有 open critical/high（缺任一原 BLOCKER 或未附闭合证据将被门禁拒绝）。
+  - 所有核验行不得留空或无有效证据指针；`未实现` 或 `语义偏差` 记为 BLOCKER。
 - **跨票接口与架构边界**：`arch_check.py check` 无 error；跨模块调用、错误语义、ownership 与并发契约未被拆票破坏；规则放宽/删除有明确依据；`docs/ARCHITECTURE.md` 无明显失真。
 - **测试质量、防膨胀与替代清理**：对照 `review-handoff.json` 的 `test_delta` / `test_disposition` 逐条复核 `declared-retire` 与 `contract-evolve`，确认现役行为覆盖守恒、无断言弱化；新增/纯追加测试具见红证据；拦截票号/阶段命名常驻文件、独立退役墓碑脚本（应入 `ARCH-CHECK.json` `lifecycle: removed`）、未清零 `[临时]` 残留与文档全文扫词脆弱断言；被替代旧实现与失效引用已清理、无双路径；派生物生成器洁净。
 - 性能/视觉无功能错误时记 Medium 建议，不作 BLOCKER。
 
 ## Step 4：产出统一报告与 Receipt 输入
 
-1. 读 `../shared/templates/dev-review-report.md`，写入 `integration/[round/]feature-review.md`（包含 `total/reviewed/skipped` 统计、findings 原样映射、`## 需求覆盖核对` 表与 BLOCKER 清单）。
-2. 结论判定：无 BLOCKER 且需求覆盖全部 `已实现` → `pass`（仅 Medium/Low → `pass-with-notes`）；任一 critical/high 或覆盖缺失/偏差 → `blocked`。
-3. 返回结构化 receipt 输入 JSON，由调用方执行 `review_receipt.py create-feature`（**本 skill 不直接写 receipt**）：
+1. 读 `../shared/templates/dev-review-report.md`，写入报告：首轮写 `integration/[round/]feature-review.md`，**复审轮（`round > 1`）写 `integration/[round/]feature-review-r<N>.md`**（保留上轮报告原文件以供增量覆盖链哈希校验），包含 `total/reviewed/skipped`（增量含 `carried-over`）统计、findings 原样映射、`## 需求覆盖核对` 表与 BLOCKER 清单。
+2. 结论判定：无 BLOCKER（含上轮遗留 BLOCKER 全部 `closed`）且需求覆盖全部 `已实现` → `pass`（仅 Medium/Low → `pass-with-notes`）；任一 critical/high 未闭合或覆盖缺失/偏差 → `blocked`。
+3. 返回结构化 receipt 输入 JSON（增量轮注明 `review_scope: "incremental"` 与 `incremental_base`），由调用方执行 `review_receipt.py create-feature`（**本 skill 不直接写 receipt**）：
    ```bash
    python3 ../shared/scripts/review_receipt.py create-feature \
      --feature-dir <主工作区 feature 目录> --repo <集成 worktree> \
-     --input <评审结构化结果.json> --report <feature-review.md> \
+     --input <评审结构化结果.json> --report <feature-review[-rN].md> \
      --coverage-preview <OCR preview.json> \
+     [--review-scope incremental --incremental-base <previous.candidate>] \
      --output <integration/[round/]feature-review-receipt.json>
    ```
    信任模式按配置支持 `host-verified`（Orca 实时会话验证）、`session-isolated`（客观会话/角色隔离）或 `operator-attested`（人工独立对话证明）。
 
 ## Step 5：BLOCKER 回修与复审
 
-BLOCKER 不回退已 merged 票，主会话开修复票（frontmatter `review-findings` 关联 finding id）合入集成分支并统一重新 freeze 后触发新一轮复审（`round` 递增并绑定 `previous_receipt_sha256`）。
+BLOCKER 不回退已 merged 票，主会话开修复票（frontmatter `review-findings` 关联 finding id）合入集成分支并统一重新 freeze 后触发新一轮复审（`round` 递增并绑定 `previous_receipt_sha256`；当 `review-handoff.json` 判定 `review_scope_recommendation.mode == "incremental"` 时走增量复审，仅审查 `incremental_base..candidate` 与 BLOCKER 闭环）。
 
 ## 硬约束
 
