@@ -1258,8 +1258,103 @@ def _fold_block_lines(block_lines: List[str], style: str) -> str:
     return "".join(pieces)
 
 
+def _is_seq_item(stripped: str) -> bool:
+    return stripped == "-" or stripped.startswith("- ")
+
+
+def _empty_mapping_key_col(raw: str) -> Optional[int]:
+    stripped = raw.lstrip(" ")
+    if not stripped or stripped.startswith("#"):
+        return None
+    indent = len(raw) - len(stripped)
+    if stripped.startswith("- "):
+        rest = stripped[2:]
+        colon = agents_config._mapping_colon(rest)
+        if colon >= 0 and agents_config._strip_comment(rest[colon + 1:]).strip() == "":
+            return indent + 2
+        return None
+    colon = agents_config._mapping_colon(stripped)
+    if colon >= 0 and agents_config._strip_comment(stripped[colon + 1:]).strip() == "":
+        return indent
+    return None
+
+
+def _indent_same_level_sequences(lines: List[str]) -> List[str]:
+    """Shift YAML 1.2 same-indent block sequences under mapping keys right by 2 spaces."""
+    out: List[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        raw = lines[i]
+        out.append(raw)
+        key_col = _empty_mapping_key_col(raw)
+        i += 1
+        if key_col is None:
+            continue
+        # Peek past blank/comment lines to check for a same-indent sequence item.
+        j = i
+        while j < n and (not lines[j].strip() or lines[j].lstrip(" ").startswith("#")):
+            j += 1
+        if j >= n:
+            continue
+        nxt_stripped = lines[j].lstrip(" ")
+        nxt_indent = len(lines[j]) - len(nxt_stripped)
+        if nxt_indent != key_col or not _is_seq_item(nxt_stripped):
+            continue
+        # Collect the full sequence at key_col (items at key_col + nested lines > key_col).
+        k = j
+        while k < n:
+            line = lines[k]
+            s = line.lstrip(" ")
+            if not s or s.startswith("#"):
+                k += 1
+                continue
+            ind = len(line) - len(s)
+            if ind > key_col or (ind == key_col and _is_seq_item(s)):
+                k += 1
+                continue
+            break
+        # Keep intervening blank/comment lines before the sequence untouched.
+        out.extend(lines[i:j])
+        shifted = [("  " + line if line.strip() else line) for line in lines[j:k]]
+        out.extend(_indent_same_level_sequences(shifted))
+        i = k
+    return out
+
+
+def _flow_balanced(text: str) -> bool:
+    depth = 0
+    quote = None
+    idx = 0
+    while idx < len(text):
+        ch = text[idx]
+        if quote == "'":
+            if ch == "'":
+                if idx + 1 < len(text) and text[idx + 1] == "'":
+                    idx += 2
+                    continue
+                quote = None
+        elif quote == '"':
+            if ch == "\\":
+                idx += 2
+                continue
+            if ch == '"':
+                quote = None
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch in "[{":
+                depth += 1
+            elif ch in "]}":
+                depth -= 1
+        idx += 1
+    return quote is None and depth <= 0
+
+
 def _normalize_quarantine_yaml(text: str) -> str:
-    """Convert YAML block scalars (|, |-, |+, >, >-, >+) into JSON double-quoted strings."""
+    """Normalize YAML 1.2 constructs (block scalars, multiline scalars, same-indent sequences)
+    into the strict YAML subset accepted by agents_config.parse_yaml_subset.
+    """
     lines = text.splitlines()
     out: List[str] = []
     i = 0
@@ -1299,50 +1394,88 @@ def _normalize_quarantine_yaml(text: str) -> str:
                 prefix = raw[:indent + colon + 1] + " "
                 parent_indent = indent
         match = _BLOCK_HEADER_RE.fullmatch(rhs) if rhs else None
-        if not match or prefix is None:
-            out.append(raw)
-            i += 1
-            continue
-        style = match.group(1)
-        chomp = match.group(2) or match.group(5) or ""
-        explicit_digit = match.group(3) or match.group(4)
-        j = i + 1
-        collected: List[str] = []
-        while j < len(lines):
-            nxt = lines[j]
-            if not nxt.strip():
-                collected.append("")
-                j += 1
-                continue
-            nxt_indent = len(nxt) - len(nxt.lstrip(" "))
-            if nxt_indent > parent_indent:
-                collected.append(nxt)
-                j += 1
+        if match and prefix is not None:
+            style = match.group(1)
+            chomp = match.group(2) or match.group(5) or ""
+            explicit_digit = match.group(3) or match.group(4)
+            j = i + 1
+            collected: List[str] = []
+            while j < len(lines):
+                nxt = lines[j]
+                if not nxt.strip():
+                    collected.append("")
+                    j += 1
+                    continue
+                nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+                if nxt_indent > parent_indent:
+                    collected.append(nxt)
+                    j += 1
+                else:
+                    break
+            trailing_blanks = 0
+            while collected and collected[-1] == "":
+                collected.pop()
+                trailing_blanks += 1
+            if explicit_digit:
+                content_indent = parent_indent + int(explicit_digit)
             else:
-                break
-        trailing_blanks = 0
-        while collected and collected[-1] == "":
-            collected.pop()
-            trailing_blanks += 1
-        if explicit_digit:
-            content_indent = parent_indent + int(explicit_digit)
-        else:
-            indents = [len(x) - len(x.lstrip(" ")) for x in collected if x]
-            content_indent = min(indents) if indents else parent_indent
-        dedented = [
-            ("" if not x else x[min(content_indent, len(x) - len(x.lstrip(" "))):])
-            for x in collected
-        ]
-        body = _fold_block_lines(dedented, style)
-        if chomp == "-":
-            value = body
-        elif chomp == "+":
-            value = (body + "\n" * (1 + trailing_blanks)) if body else ("\n" * trailing_blanks)
-        else:
-            value = (body + "\n") if body else ""
-        out.append(prefix + json.dumps(value, ensure_ascii=False))
-        i = j
-    return "\n".join(out)
+                indents = [len(x) - len(x.lstrip(" ")) for x in collected if x]
+                content_indent = min(indents) if indents else parent_indent
+            dedented = [
+                ("" if not x else x[min(content_indent, len(x) - len(x.lstrip(" "))):])
+                for x in collected
+            ]
+            body = _fold_block_lines(dedented, style)
+            if chomp == "-":
+                value = body
+            elif chomp == "+":
+                value = (body + "\n" * (1 + trailing_blanks)) if body else ("\n" * trailing_blanks)
+            else:
+                value = (body + "\n") if body else ""
+            out.append(prefix + json.dumps(value, ensure_ascii=False))
+            i = j
+            continue
+        # Multi-line flow collection ([ ... ] or { ... })
+        if rhs and prefix is not None and rhs[0] in "[{" and not _flow_balanced(rhs):
+            parts = [rhs]
+            j = i + 1
+            while j < len(lines) and not _flow_balanced(" ".join(parts)):
+                piece = agents_config._strip_comment(lines[j]).strip()
+                if piece:
+                    parts.append(piece)
+                j += 1
+            out.append(prefix + " ".join(parts))
+            i = j
+            continue
+        # Multi-line wrapped plain scalar (e.g. yaml.safe_dump wrapping >80 cols)
+        if rhs and prefix is not None and rhs[0] not in ('"', "'", "[", "{", "|", ">", "&", "*", "!"):
+            j = i + 1
+            cont: List[str] = []
+            while j < len(lines):
+                nxt = lines[j]
+                if not nxt.strip():
+                    cont.append("")
+                    j += 1
+                    continue
+                nxt_stripped = nxt.lstrip(" ")
+                if nxt_stripped.startswith("#"):
+                    break
+                nxt_indent = len(nxt) - len(nxt_stripped)
+                if nxt_indent > parent_indent:
+                    cont.append(agents_config._strip_comment(nxt).strip())
+                    j += 1
+                else:
+                    break
+            while cont and cont[-1] == "":
+                cont.pop()
+            if cont:
+                folded = _fold_block_lines([rhs] + cont, ">")
+                out.append(prefix + json.dumps(folded, ensure_ascii=False))
+                i = j
+                continue
+        out.append(raw)
+        i += 1
+    return "\n".join(_indent_same_level_sequences(out))
 
 
 def parse_quarantine_entries(text: str) -> List[Dict[str, Any]]:

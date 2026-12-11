@@ -636,6 +636,41 @@ class TestHygieneEngineTest(unittest.TestCase):
         payload_bad = json.loads(cli_bad.stdout)
         self.assertTrue(any("forbidden name pattern" in i["msg"] for i in payload_bad["items"]), payload_bad["items"])
 
+    def test_parse_quarantine_supports_zero_indent_sequences_and_wrapped_scalars(self):
+        yaml_text = (
+            "generated: 2026-12-01\n"
+            "refresh-history:\n"
+            "- date: 2026-11-20\n"
+            "  note: |-\n"
+            "    history line 1\n"
+            "    history line 2\n"
+            "  tags:\n"
+            "  - alpha\n"
+            "  - beta\n"
+            "failures:\n"
+            "- name: unified_capability_010_smoke.py\n"
+            "  returncode: 1\n"
+            "  signature: AssertionError long message\n"
+            "    wrapped onto second line\n"
+            "  owner: alice\n"
+            "  registered-at: 2026-12-09\n"
+            "  labels: [\n"
+            "    flaky,\n"
+            "    env\n"
+            "  ]\n"
+            "- name: another_test.py\n"
+            "  returncode: 2\n"
+            "  signature: RuntimeError\n"
+            "  owner: bob\n"
+            "  registered-at: 2026-12-10\n"
+        )
+        entries = th.parse_quarantine_entries(yaml_text)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0]["name"], "unified_capability_010_smoke.py")
+        self.assertEqual(entries[0]["signature"], "AssertionError long message wrapped onto second line")
+        self.assertEqual(entries[0]["labels"], ["flaky", "env"])
+        self.assertEqual(entries[1]["name"], "another_test.py")
+
 
 if __name__ == "__main__":
     unittest.main()
